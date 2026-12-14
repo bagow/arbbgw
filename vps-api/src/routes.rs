@@ -170,22 +170,25 @@ pub async fn handle_get_logs(
         )
             .into_response();
     }
-    static LOGS_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
+    static LOGS_CACHE: OnceLock<Mutex<Option<(Instant, String, String)>>> = OnceLock::new();
     let cache = LOGS_CACHE.get_or_init(|| Mutex::new(None));
+    let mode = query.mode.clone().unwrap_or_default();
 
     {
         let guard = cache.lock().unwrap();
-        if let Some((ts, ref s)) = *guard {
-            if ts.elapsed().as_secs() < 3 {
+        if let Some((ts, ref cached_mode, ref s)) = *guard {
+            // The cache must be keyed by mode: a "trade" request otherwise
+            // receives the "simple" log tail.
+            if ts.elapsed().as_secs() < 3 && *cached_mode == mode {
                 return (StatusCode::OK, s.clone()).into_response();
             }
         }
     }
 
-    let mode = query.mode.unwrap_or_default();
     let n_lines = if mode == "trade" { "1000" } else { "1500" };
     let child = tokio::process::Command::new("journalctl")
         .args(["-u", "core-node", "-n", n_lines, "-r", "--no-pager"])
+        .kill_on_drop(true)
         .output();
 
     let result = tokio::time::timeout(std::time::Duration::from_millis(2000), child).await;
@@ -200,7 +203,7 @@ pub async fn handle_get_logs(
                 );
             }
             if let Ok(mut guard) = cache.lock() {
-                *guard = Some((Instant::now(), s.clone()));
+                *guard = Some((Instant::now(), mode.clone(), s.clone()));
             }
             (StatusCode::OK, s).into_response()
         }
@@ -208,7 +211,7 @@ pub async fn handle_get_logs(
             let fallback = cache
                 .lock()
                 .ok()
-                .and_then(|g| g.as_ref().map(|(_, s)| s.clone()))
+                .and_then(|g| g.as_ref().map(|(_, _, s)| s.clone()))
                 .unwrap_or_else(|| format!("Log read error: {}", e));
             (StatusCode::OK, fallback).into_response()
         }
@@ -217,7 +220,7 @@ pub async fn handle_get_logs(
             let fallback = cache
                 .lock()
                 .ok()
-                .and_then(|g| g.as_ref().map(|(_, s)| s.clone()))
+                .and_then(|g| g.as_ref().map(|(_, _, s)| s.clone()))
                 .unwrap_or_else(|| "⏳ Journal busy, refreshing in next cycle…".to_string());
             (StatusCode::OK, fallback).into_response()
         }
@@ -263,15 +266,22 @@ pub async fn handle_get_unified(
     let snapshot = state
         .db
         .call(|conn| {
-            let row: Result<String, rusqlite::Error> = conn.query_row(
-                "SELECT value FROM server_cache WHERE key = 'snapshot'",
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let row: Result<(String, i64), rusqlite::Error> = conn.query_row(
+                "SELECT value, COALESCE(expires_at,0) FROM server_cache WHERE key = 'snapshot'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             );
-            let val: serde_json::Value = if let Ok(v) = row {
-                serde_json::from_str(&v).unwrap_or(json!({}))
-            } else {
-                json!({})
+            // An expired cache row means the collector stopped publishing;
+            // serving it forever would show a frozen market as if it were live.
+            let val: serde_json::Value = match row {
+                Ok((v, expires)) if expires == 0 || expires > now => {
+                    serde_json::from_str(&v).unwrap_or(json!({}))
+                }
+                _ => json!({}),
             };
             Ok::<serde_json::Value, tokio_rusqlite::Error>(val)
         })
@@ -281,15 +291,20 @@ pub async fn handle_get_unified(
     let exchanges_raw = state
         .db
         .call(|conn| {
-            let row: Result<String, rusqlite::Error> = conn.query_row(
-                "SELECT value FROM server_cache WHERE key = 'exchange_maps'",
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let row: Result<(String, i64), rusqlite::Error> = conn.query_row(
+                "SELECT value, COALESCE(expires_at,0) FROM server_cache WHERE key = 'exchange_maps'",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             );
-            let val: serde_json::Value = if let Ok(v) = row {
-                serde_json::from_str(&v).unwrap_or(json!({}))
-            } else {
-                json!({})
+            let val: serde_json::Value = match row {
+                Ok((v, expires)) if expires == 0 || expires > now => {
+                    serde_json::from_str(&v).unwrap_or(json!({}))
+                }
+                _ => json!({}),
             };
             Ok::<serde_json::Value, tokio_rusqlite::Error>(val)
         })
@@ -369,10 +384,6 @@ pub async fn handle_get_unified(
                 let day_key = day_key.clone();
                 let current_balances = current_balances.clone();
                 move |conn| {
-                    let _: Result<usize, rusqlite::Error> = conn.execute(
-                        "CREATE TABLE IF NOT EXISTS server_cache (key TEXT PRIMARY KEY, value TEXT, expires_at INTEGER)",
-                        [],
-                    );
                     let row: Result<String, rusqlite::Error> = conn.query_row(
                         "SELECT value FROM server_cache WHERE key = ?",
                         [day_key.clone()],
@@ -1406,11 +1417,18 @@ pub async fn handle_get_klines(
     }
 
     let limit = limit.min(1500).max(1);
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0")
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .unwrap();
+    // One pooled client for every kline proxy request: rebuilding it per call
+    // opened a fresh TLS connection for each of the up-to-11 parallel requests.
+    static KLINE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let client = KLINE_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent("Mozilla/5.0")
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap()
+        })
+        .clone();
 
     let klines = match exchange.as_str() {
         "binance" => fetch_binance_klines(&client, &pair, &interval, limit, query.end_time).await,

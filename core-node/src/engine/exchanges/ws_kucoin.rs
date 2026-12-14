@@ -84,15 +84,3 @@ pub async fn send_kucoin_request(
 
     resp.json::<Value>().await.map_err(|e| format!("KuCoin parse error: {}", e))
 }
-
-/// Public (unauthenticated) request
-pub async fn send_kucoin_public(path: &str) -> Result<Value, String> {
-    let http = get_http();
-    let url = format!("https://api-futures.kucoin.com{}", path);
-    let resp = http.get(&url)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|e| format!("KuCoin public request error: {}", e))?;
-    resp.json::<Value>().await.map_err(|e| format!("KuCoin public parse: {}", e))
-}

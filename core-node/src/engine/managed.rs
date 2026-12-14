@@ -50,6 +50,13 @@ const KUCOIN_DEPTH_PREWARM_RETRY_MAX_MS: i64 = 30_000;
 const NORMAL_EXIT_PAIR_COOLDOWN_MS: i64 = 60_000;
 const RISK_EXIT_PAIR_COOLDOWN_MS: i64 = 30 * 60_000;
 const ENTRY_WIDENING_EPSILON_PCT: f64 = 0.000001;
+/// The supervisor runs every 10 ms while a trade is active, but an exchange
+/// order status does not change at that cadence. Without this bound every
+/// non-terminal order issues a REST query 100 times per second, which can
+/// exhaust venue rate limits (and the Binance weight budget) during a stuck
+/// order.
+const ORDER_RECONCILE_INTERVAL_MS: i64 = 250;
+static LAST_ORDER_RECONCILE: OnceLock<DashMap<String, i64>> = OnceLock::new();
 
 pub fn binance_depth_rest_fallback_metrics() -> (u64, u64) {
     (
@@ -751,6 +758,7 @@ async fn dispatch_prepared(
     )
     .await
 }
+#[cfg(test)]
 async fn submit_using(
     j: &Journal,
     o: &JournalOrder,
@@ -898,7 +906,7 @@ async fn enter(
             continue;
         }
         let cooldown = ctx.pair_cooldown.get(&s.pair).map(|v| *v).unwrap_or(0);
-        if super::utils::cooldown_active(cooldown, now_ms(), ts.pair_cooldown_ms) {
+        if super::utils::blocked_until_active(cooldown, now_ms()) {
             record_entry_decision(ctx, "rejected_pair_cooldown");
             continue;
         }
@@ -1241,7 +1249,8 @@ async fn enter(
                 return Ok(());
             }
             EntryReservation::PairLossQuarantine(losses) => {
-                ctx.pair_cooldown.insert(s.pair.clone(), now_ms());
+                ctx.pair_cooldown
+                    .insert(s.pair.clone(), now_ms() + ts.pair_cooldown_ms);
                 tracing::info!("[managed] Pair loss quarantine rejected {}: {} VERIFIED losses in the last 7d",s.pair,losses);
                 record_entry_decision(ctx, "rejected_pair_loss_quarantine");
                 continue;
@@ -1253,7 +1262,12 @@ async fn enter(
         };
         t.id=id; order_a.trade_id=id; order_b.trade_id=id;
         record_entry_decision(ctx, "trade_reserved_and_prepared");
-        let _guard = claim(ctx, id).ok_or_else(|| anyhow::anyhow!("Trade already being supervised"))?;
+        // The supervisor may observe the freshly committed row first. In that
+        // case it already owns the trade; failing here would kill the engine
+        // for a benign race.
+        let Some(_guard) = claim(ctx, id) else {
+            return Ok(());
+        };
         let dispatch_clock = std::time::Instant::now();
         let (fill_a, fill_b) = tokio::join!(
             async {
@@ -1292,7 +1306,7 @@ async fn enter(
                             .await
                         {
                             if obs.state != fill_a.state || obs.filled_quantity != fill_a.filled_quantity {
-                                let _ = j.observe(&order_a, obs.clone()).await;
+                                j.observe(&order_a, obs.clone()).await?;
                                 fill_a = obs;
                             }
                         }
@@ -1305,7 +1319,7 @@ async fn enter(
                             .await
                         {
                             if obs.state != fill_b.state || obs.filled_quantity != fill_b.filled_quantity {
-                                let _ = j.observe(&order_b, obs.clone()).await;
+                                j.observe(&order_b, obs.clone()).await?;
                                 fill_b = obs;
                             }
                         }
@@ -1385,6 +1399,11 @@ pub fn supervise(
             // the cadence of KuCoin's validated increment@10ms execution book.
             // The delay is measured from cycle start so DB/valuation work does
             // not accumulate on top of the intended reaction interval.
+            if !has_active_trades {
+                LAST_ORDER_RECONCILE
+                    .get_or_init(DashMap::new)
+                    .retain(|_, stamp| now_ms() - *stamp < 3_600_000);
+            }
             let cadence = if has_active_trades {
                 std::time::Duration::from_millis(10)
             } else {
@@ -1405,6 +1424,15 @@ async fn manage(
     let mut orders = j.orders(t.id).await?;
     for o in &orders {
         if !o.observation.state.terminal() {
+            let throttle = LAST_ORDER_RECONCILE.get_or_init(DashMap::new);
+            let now = now_ms();
+            if throttle
+                .get(&o.request.client_id)
+                .is_some_and(|last| now - *last < ORDER_RECONCILE_INTERVAL_MS)
+            {
+                continue;
+            }
+            throttle.insert(o.request.client_id.clone(), now);
             let conn =
                 get_connector(&o.exchange).ok_or_else(|| anyhow::anyhow!("Missing connector"))?;
             if let Ok(obs) = conn

@@ -185,7 +185,7 @@ pub fn spawn_exchange_maps_publisher(
 /// Initialize trade database schema and run migrations.
 pub async fn init_trades_db(db: &Connection) -> anyhow::Result<()> {
     db.call(|conn| {
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;")?;
         // 1. Create table if not exists
         conn.execute_batch(
             "

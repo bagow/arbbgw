@@ -93,19 +93,6 @@ pub fn mark_balance_low(exchange: &str, e_ctx: &EngineContext) {
     }
 }
 
-/// Deduct notional from cached margin balance after a successful trade open.
-pub fn deduct_cached_balance(
-    exchange: &str,
-    notional_usd: f64,
-    leverage: f64,
-    e_ctx: &EngineContext,
-) {
-    let required_margin = notional_usd / leverage.max(1.0);
-    if let Some(mut bal) = e_ctx.margin_balances.get_mut(exchange) {
-        *bal -= required_margin;
-    }
-}
-
 /// A centralized check that verifies the health of both exchanges before attempting a trade.
 /// It checks global bans and low balances. Does NOT check specific margins (done JIT in managers).
 /// Returns true if both exchanges are healthy and ready for trading.

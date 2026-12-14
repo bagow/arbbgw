@@ -1052,8 +1052,12 @@ async fn run_ws(
                                     };
                                     let Some(source_ms) = source_ms.filter(|t|(0..=750).contains(&(now_ms-*t))) else {continue;};
                                     if let Some(seq) = d.sequence {
-                                        if sequences.get(topic).map(|old|seq<=*old).unwrap_or(false) {continue;}
-                                        sequences.insert(topic.to_owned(),seq);
+                                        // A tickerV2 topic spans a chunk of symbols and the
+                                        // sequence is per symbol, so keying by topic alone
+                                        // dropped valid updates for every other symbol on it.
+                                        let seq_key = format!("{topic}:{raw_sym}");
+                                        if sequences.get(&seq_key).map(|old|seq<=*old).unwrap_or(false) {continue;}
+                                        sequences.insert(seq_key,seq);
                                     } else {continue;}
                                     if depth {
                                         let Some((bids, asks)) = validated_depth_snapshot(

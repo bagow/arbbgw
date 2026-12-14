@@ -1,8 +1,14 @@
 //! SQLite is the authority for order ownership and progress, including across restarts.
 use super::orders::{OrderObservation, OrderRequest, OrderState};
+use dashmap::DashMap;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use shared::{TradeSignal, TradingSettings};
+use std::sync::OnceLock;
 use tokio_rusqlite::{params, Connection};
+
+/// trade_id -> (last persisted ms, peak net percent since that write).
+static MARK_TO_MARKET_THROTTLE: OnceLock<DashMap<i64, (i64, f64)>> = OnceLock::new();
 
 pub const PAIR_LOSS_QUARANTINE_MS: i64 = 7 * 86_400_000;
 pub const PAIR_LOSS_QUARANTINE_THRESHOLD: i64 = 2;
@@ -60,6 +66,7 @@ impl Journal {
     pub async fn init(&self) -> anyhow::Result<()> {
         self.db.call(|c| {
             c.execute_batch("PRAGMA synchronous=FULL;
+              PRAGMA busy_timeout=5000;
               CREATE TABLE IF NOT EXISTS execution_plans(trade_id INTEGER PRIMARY KEY, plan TEXT NOT NULL);
               CREATE TABLE IF NOT EXISTS execution_orders(client_id TEXT PRIMARY KEY, trade_id INTEGER NOT NULL,
                 leg TEXT NOT NULL, exchange TEXT NOT NULL, request TEXT NOT NULL, observation TEXT NOT NULL,
@@ -82,6 +89,10 @@ impl Journal {
         }).await?;
         Ok(())
     }
+    /// Test-only reservation helper. Production uses
+    /// [`Self::reserve_and_prepare_entry`], which commits the risk checks,
+    /// both order identities and the send intents in one transaction.
+    #[cfg(test)]
     pub async fn reserve(&self, plan: Plan) -> anyhow::Result<Option<i64>> {
         let json = serde_json::to_string(&plan)?;
         let s = plan.signal;
@@ -171,14 +182,7 @@ impl Journal {
             Ok(EntryReservation::Reserved(id))
         }).await?)
     }
-    pub async fn daily_verified_pnl(&self, profile_id: &str) -> anyhow::Result<f64> {
-        let profile_id = profile_id.to_string();
-        let now = super::utils::now_ms();
-        let day_start = now - now.rem_euclid(86_400_000);
-        Ok(self.db.call(move |c| {
-            c.query_row("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND profile_id=? AND exit_time>=?",params![profile_id,day_start],|r|r.get(0)).map_err(Into::into)
-        }).await?)
-    }
+    #[cfg(test)]
     pub async fn recent_verified_pair_losses(&self, pair: &str) -> anyhow::Result<i64> {
         let pair = pair.to_string();
         let since = super::utils::now_ms() - PAIR_LOSS_QUARANTINE_MS;
@@ -233,6 +237,7 @@ impl Journal {
     /// synchronous transaction. Dual-leg entry uses this immediately before
     /// dispatch so neither leg can exist without the other after a crash, while
     /// avoiding four separate SQLite round trips on the latency-critical path.
+    #[cfg(test)]
     pub async fn prepare_batch_for_send(&self, orders: &[JournalOrder]) -> anyhow::Result<()> {
         if orders.is_empty() {
             anyhow::bail!("Cannot prepare an empty order batch");
@@ -278,10 +283,20 @@ impl Journal {
             let old:String=c.query_row("SELECT observation FROM execution_orders WHERE client_id=?",[&id],|r|r.get(0))?;
             // Parse errors are surfaced rather than silently replacing the authority.
             let prev:OrderObservation=serde_json::from_str(&old).map_err(|e|tokio_rusqlite::Error::Other(Box::new(e)))?;
+            // The supervisor polls non-terminal orders every 250 ms and append-
+            // only observations have no pruning. An unchanged receipt carries
+            // no new evidence, so do not grow the ledger with it.
+            if obs == prev {
+                return Ok(());
+            }
             if obs.filled_quantity+1e-10<prev.filled_quantity
-                || (prev.state.terminal() && obs.state != prev.state)
                 || (prev.order_id.is_some() && obs.order_id != prev.order_id)
-                || (prev.state.terminal() && (obs.filled_quantity-prev.filled_quantity).abs()>1e-10) {
+                || (prev.state.terminal() && !obs.state.terminal())
+            {
+                // Late fills after a terminal cancel acknowledgement are
+                // normal and must be persisted: rejecting them would understate
+                // owned exposure and PnL. Only regressions (shrinking fill,
+                // identity change, terminal -> live) are refused.
                 return Err(tokio_rusqlite::Error::Other("Regressive execution update".into()));
             }
             let tx=c.transaction()?;
@@ -363,13 +378,17 @@ impl Journal {
                 match owner {Ok(other) if other!=id=>return Err(tokio_rusqlite::Error::Other("Funding already belongs to another trade".into())),Err(rusqlite::Error::QueryReturnedNoRows)|Ok(_)=>{},Err(e)=>return Err(e.into())}
                 tx.execute("INSERT INTO funding_events(exchange,event_id,trade_id,time_ms,cost) VALUES(?,?,?,?,?) ON CONFLICT(exchange,event_id) DO UPDATE SET cost=excluded.cost,time_ms=excluded.time_ms",params![ex,event_id,id,time_ms,cost])?;
             }
-            let stored:i64=tx.query_row("SELECT COUNT(*) FROM funding_events WHERE trade_id=?",[id],|r|r.get(0))?;
-            if stored!=unique.len() as i64{return Err(tokio_rusqlite::Error::Other("Funding ledger lost previously observed events".into()));}
-            let funding=unique.values().map(|(_,cost)|cost).sum::<f64>();
             let (exa,exb):(String,String)=tx.query_row("SELECT exchange_a,exchange_b FROM trades WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-            let fa=unique.iter().filter(|((ex,_),_)|*ex==exa).map(|(_,(_,cost))|cost).sum::<f64>();
-            let fb=unique.iter().filter(|((ex,_),_)|*ex==exb).map(|(_,(_,cost))|cost).sum::<f64>();
-            let updated=tx.execute("UPDATE trades SET funding_cost=?,pnl=gross_pnl-commission_cost-?,accounting_status='VERIFIED',accounting_error=NULL,net_pnl_a=pnl_a-fee_a-?,net_pnl_b=pnl_b-fee_b-? WHERE id=? AND status='CLOSED' AND accounting_status='FUNDING_PENDING' AND gross_pnl IS NOT NULL",params![funding,funding,fa,fb,id])?;
+            // Sum every event ever attributed to this trade, not only the ones
+            // the exchange returned in this response. A retention window or a
+            // temporarily partial page must not invalidate durable evidence.
+            let funding:f64=tx.query_row("SELECT COALESCE(SUM(cost),0) FROM funding_events WHERE trade_id=?",[id],|r|r.get(0))?;
+            let fa:f64=tx.query_row("SELECT COALESCE(SUM(cost),0) FROM funding_events WHERE trade_id=? AND exchange=?",params![id,exa],|r|r.get(0))?;
+            let fb:f64=tx.query_row("SELECT COALESCE(SUM(cost),0) FROM funding_events WHERE trade_id=? AND exchange=?",params![id,exb],|r|r.get(0))?;
+            // Re-settling an already VERIFIED trade is idempotent: settlement
+            // re-projects first, and projection now preserves a verified PnL.
+            // FEES_PENDING stays excluded because its commission is incomplete.
+            let updated=tx.execute("UPDATE trades SET funding_cost=?,pnl=gross_pnl-commission_cost-?,accounting_status='VERIFIED',accounting_error=NULL,net_pnl_a=pnl_a-fee_a-?,net_pnl_b=pnl_b-fee_b-? WHERE id=? AND status='CLOSED' AND accounting_status IN ('FUNDING_PENDING','VERIFIED') AND gross_pnl IS NOT NULL",params![funding,funding,fa,fb,id])?;
             if updated!=1{return Err(tokio_rusqlite::Error::Other("Trade not ready for accounting settlement".into()));}
             tx.commit()?;Ok(())
         }).await?;
@@ -400,10 +419,33 @@ impl Journal {
         gross: f64,
         net_percent: f64,
     ) -> anyhow::Result<f64> {
-        Ok(self.db.call(move |c| {
-            c.execute("UPDATE trades SET last_price_a=?,last_price_b=?,curr_gross_pnl=?,peak_net_percent=MAX(peak_net_percent,?),current_net_estimate=?*entry_price_a*opened_qty_a/100.0,valuation_ms=? WHERE id=?",params![pa,pb,gross,net_percent,net_percent,super::utils::now_ms(),id])?;
+        // Supervision evaluates an owned position every 10 ms, but persisting
+        // every valuation fsyncs the WAL each time on the same DB thread the
+        // exit path needs. Keep the running peak in memory and persist at a
+        // bounded rate; the returned peak stays exact for trailing logic.
+        const PERSIST_INTERVAL_MS: i64 = 200;
+        let throttle = MARK_TO_MARKET_THROTTLE.get_or_init(DashMap::new);
+        let now = super::utils::now_ms();
+        let (persist, local_peak) = {
+            let mut entry = throttle.entry(id).or_insert((0, 0.0));
+            entry.1 = entry.1.max(net_percent);
+            let due = now.saturating_sub(entry.0) >= PERSIST_INTERVAL_MS;
+            if due {
+                entry.0 = now;
+            }
+            (due, entry.1)
+        };
+        if !persist {
+            return Ok(local_peak);
+        }
+        let peak = self.db.call(move |c| {
+            c.execute("UPDATE trades SET last_price_a=?,last_price_b=?,curr_gross_pnl=?,peak_net_percent=MAX(peak_net_percent,?),current_net_estimate=?*entry_price_a*opened_qty_a/100.0,valuation_ms=? WHERE id=?",params![pa,pb,gross,local_peak,local_peak,now,id])?;
             c.query_row("SELECT peak_net_percent FROM trades WHERE id=?",[id],|r|r.get(0)).map_err(Into::into)
-        }).await?)
+        }).await?;
+        if let Some(mut entry) = throttle.get_mut(&id) {
+            entry.1 = entry.1.max(peak);
+        }
+        Ok(peak)
     }
     pub async fn alert(&self, key: String, detail: String) -> anyhow::Result<()> {
         let now = super::utils::now_ms();
@@ -481,8 +523,38 @@ impl Journal {
         self.db.call(move |c| {
             let tx=c.transaction()?;
             tx.execute("UPDATE trades SET fee_a=?,fee_b=?,order_id_a=?,order_id_b=?,entry_spread=? WHERE id=?",params![a.fee,b.fee,id_a,id_b,spread,id])?;
-            tx.execute("UPDATE trades SET status=?,entry_price_a=?,entry_price_b=?,exit_price_a=?,exit_price_b=?,opened_qty_a=?,opened_qty_b=?,closed_qty_a=?,closed_qty_b=?,contracts_a=?,contracts_b=?,volume=?,commission_cost=?,gross_pnl=?,pnl_a=?,pnl_b=?,pnl=NULL,accounting_status=?,exit_time=CASE WHEN ? THEN COALESCE(exit_time,?) ELSE exit_time END WHERE id=?",params![status,a.entry_price(),b.entry_price(),a.exit_price(),b.exit_price(),a.opened,b.opened,a.closed,b.closed,a.opened/multa,b.opened/multb,a.entry_value.max(b.entry_value),fees,gross,if flat {Some(pa)}else{None},if flat {Some(pb)}else{None},accounting,flat,now,id])?;tx.commit()?;Ok(())
+            // Never erase an already verified result when this projection sees
+            // the same fills: settlement re-projects before settling, and a
+            // transient failure between the two must not hide the PnL from the
+            // daily-loss and unsettled-entry gates.
+            let previous: Option<(String, Option<f64>, Option<f64>, Option<f64>)> = tx
+                .query_row(
+                    "SELECT COALESCE(accounting_status,''),gross_pnl,commission_cost,pnl FROM trades WHERE id=?",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let keep_verified = previous.as_ref().is_some_and(|(status, pg, pf, pnl)| {
+                status == "VERIFIED"
+                    && pnl.is_some()
+                    && gross.zip(*pg).is_some_and(|(g, old)| (g - old).abs() < 1e-9)
+                    && pf.is_some_and(|old| (fees - old).abs() < 1e-9)
+            });
+            let (pnl_value, accounting_value) = if keep_verified {
+                (
+                    previous.as_ref().and_then(|p| p.3),
+                    "VERIFIED".to_string(),
+                )
+            } else {
+                (None, accounting.to_string())
+            };
+            tx.execute("UPDATE trades SET status=?,entry_price_a=?,entry_price_b=?,exit_price_a=?,exit_price_b=?,opened_qty_a=?,opened_qty_b=?,closed_qty_a=?,closed_qty_b=?,contracts_a=?,contracts_b=?,volume=?,commission_cost=?,gross_pnl=?,pnl_a=?,pnl_b=?,pnl=?,accounting_status=?,exit_time=CASE WHEN ? THEN COALESCE(exit_time,?) ELSE exit_time END WHERE id=?",params![status,a.entry_price(),b.entry_price(),a.exit_price(),b.exit_price(),a.opened,b.opened,a.closed,b.closed,a.opened/multa,b.opened/multb,a.entry_value.max(b.entry_value),fees,gross,if flat {Some(pa)}else{None},if flat {Some(pb)}else{None},pnl_value,accounting_value,flat,now,id])?;tx.commit()?;Ok(())
         }).await?;
+        if status == "CLOSED" || status == "CANCELLED" {
+            MARK_TO_MARKET_THROTTLE
+                .get_or_init(DashMap::new)
+                .remove(&t.id);
+        }
         Ok(())
     }
 }

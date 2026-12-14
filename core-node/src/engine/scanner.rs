@@ -302,7 +302,35 @@ pub fn generate_signals(
         LAST_DIAG_LOG.store(now, Ordering::Relaxed);
     }
 
-    for row in spreads.iter().take(ts.max_spreads_per_cycle as usize) {
+    let considered = spreads.len().min(ts.max_spreads_per_cycle.max(0) as usize);
+    let mut profile_window_rows = 0u64;
+    let mut funding_watch_rows = 0u64;
+    for row in spreads.iter().take(considered) {
+        // Funnel counters are accumulated in this single main pass instead of
+        // re-scanning the whole spread list with duplicated predicates.
+        let public_funding_edge = crate::engine::scanner_common::directional_funding_edge_pct(
+            &row.exchange_a,
+            &row.direction,
+            row.funding_a,
+            row.funding_b,
+        );
+        let funding_watch = public_funding_edge.is_some_and(|edge| {
+            edge >= crate::engine::scanner_common::FUNDING_CAPTURE_WATCH_EDGE_PCT
+        });
+        if funding_watch {
+            funding_watch_rows += 1;
+        }
+        if profiles.iter().any(|profile| {
+            profile.is_active
+                && !profile.disabled_exchanges.contains(&row.exchange_a)
+                && !profile.disabled_exchanges.contains(&row.exchange_b)
+                && row.spread >= profile.min_entry_spread
+                && row.spread <= profile.max_entry_spread
+                && row.vol_a >= profile.min_volume_millions * 1_000_000.0
+                && row.vol_b >= profile.min_volume_millions * 1_000_000.0
+        }) {
+            profile_window_rows += 1;
+        }
         if log_diag {
             tracing::debug!(
                 "[scanner] TRACE {} ({} vs {}) spread={:.4}% verified={} dir={}",
@@ -329,8 +357,11 @@ pub fn generate_signals(
             continue;
         }
 
+        // pair_cooldown stores absolute blocked-until deadlines (entry, close,
+        // loss quarantine). Re-reading them with a duration would double the
+        // quarantine once the deadline expires.
         let cd_pair = pair_cd.get(&row.pair).map(|v| *v).unwrap_or(0);
-        if cooldown_active(cd_pair, now, ts.pair_cooldown_ms) {
+        if crate::engine::utils::blocked_until_active(cd_pair, now) {
             if log_diag {
                 tracing::debug!("[scanner] TRACE {} → SKIP: pair cooldown", row.pair);
             }
@@ -352,25 +383,6 @@ pub fn generate_signals(
         let is_a_higher = row.direction.starts_with(&row.exchange_a);
         let entry_a = if is_a_higher { row.bid_a } else { row.ask_a };
 
-        // ── LIQUIDITY DEPTH FILTER ──
-        let data_a = prices
-            .get(&row.exchange_a)
-            .and_then(|m| m.get(&row.pair).cloned());
-        let data_b = prices
-            .get(&row.exchange_b)
-            .and_then(|m| m.get(&row.pair).cloned());
-
-
-        let public_funding_edge = crate::engine::scanner_common::directional_funding_edge_pct(
-            &row.exchange_a,
-            &row.direction,
-            row.funding_a,
-            row.funding_b,
-        );
-        let funding_watch = public_funding_edge.is_some_and(|edge| {
-            edge >= crate::engine::scanner_common::FUNDING_CAPTURE_WATCH_EDGE_PCT
-        });
-
         // Check if this spread is worth diagnosing (ordinary EMA window or a
         // material funding route which needs executable books before payment).
         let in_profile_window = profiles.iter().any(|p| {
@@ -389,6 +401,41 @@ pub fn generate_signals(
                 && row.vol_b >= profile.min_volume_millions * 1_000_000.0
         });
         let worth_diag = log_diag && in_profile_window;
+
+        // ── LIQUIDITY DEPTH FILTER ──
+        // Copy the top-of-book numbers out of each venue map so the DashMap
+        // guards never overlap: parking_lot read locks are fair, so a writer
+        // queued between two held reads could deadlock the engine.
+        let top_of_book = |exchange: &str| {
+            prices
+                .get(exchange)
+                .and_then(|map| map.get(&row.pair).map(|data| (data.bid, data.ask)))
+        };
+        match (top_of_book(&row.exchange_a), top_of_book(&row.exchange_b)) {
+            (Some((bid_a, ask_a)), Some((bid_b, ask_b))) => {
+                let intra_a = (ask_a - bid_a) / bid_a.max(1e-12) * 100.0;
+                let intra_b = (ask_b - bid_b) / bid_b.max(1e-12) * 100.0;
+                if intra_a > ts.intra_spread_max_pct || intra_b > ts.intra_spread_max_pct {
+                    if worth_diag {
+                        tracing::debug!("[scanner] REJECT {} spread={:.4}% -> intra_spread too wide ({:.2}%/{:.2}% > max {:.2}%)", row.pair, row.spread, intra_a, intra_b, ts.intra_spread_max_pct);
+                    }
+                    continue;
+                }
+            }
+            _ => {
+                if worth_diag {
+                    tracing::debug!(
+                        "[scanner] REJECT {} spread={:.4}% -> no price data for {}/{}",
+                        row.pair,
+                        row.spread,
+                        row.exchange_a,
+                        row.exchange_b
+                    );
+                }
+                continue;
+            }
+        }
+
 
         // Discovery quotes only nominate candidates. Do not create an order
         // signal until both venues have a fresh executable-depth snapshot. In
@@ -446,27 +493,31 @@ pub fn generate_signals(
             continue;
         }
 
-        if let (Some(ref da), Some(ref db)) = (&data_a, &data_b) {
-
-            let intra_a = (da.ask - da.bid) / da.bid.max(1e-12) * 100.0;
-            let intra_b = (db.ask - db.bid) / db.bid.max(1e-12) * 100.0;
-            if intra_a > ts.intra_spread_max_pct || intra_b > ts.intra_spread_max_pct {
+        // Re-check the intra-book width against the freshest top of book: a
+        // concurrent venue update may have widened it since the first check.
+        match (top_of_book(&row.exchange_a), top_of_book(&row.exchange_b)) {
+            (Some((bid_a, ask_a)), Some((bid_b, ask_b))) => {
+                let intra_a = (ask_a - bid_a) / bid_a.max(1e-12) * 100.0;
+                let intra_b = (ask_b - bid_b) / bid_b.max(1e-12) * 100.0;
+                if intra_a > ts.intra_spread_max_pct || intra_b > ts.intra_spread_max_pct {
+                    if worth_diag {
+                        tracing::debug!("[scanner] REJECT {} spread={:.4}% -> intra_spread too wide ({:.2}%/{:.2}% > max {:.2}%)", row.pair, row.spread, intra_a, intra_b, ts.intra_spread_max_pct);
+                    }
+                    continue;
+                }
+            }
+            _ => {
                 if worth_diag {
-                    tracing::debug!("[scanner] REJECT {} spread={:.4}% -> intra_spread too wide ({:.2}%/{:.2}% > max {:.2}%)", row.pair, row.spread, intra_a, intra_b, ts.intra_spread_max_pct);
+                    tracing::debug!(
+                        "[scanner] REJECT {} spread={:.4}% -> no price data for {}/{}",
+                        row.pair,
+                        row.spread,
+                        row.exchange_a,
+                        row.exchange_b
+                    );
                 }
                 continue;
             }
-        } else {
-            if worth_diag {
-                tracing::debug!(
-                    "[scanner] REJECT {} spread={:.4}% -> no price data for {}/{}",
-                    row.pair,
-                    row.spread,
-                    row.exchange_a,
-                    row.exchange_b
-                );
-            }
-            continue;
         }
 
         // ── BASE MODIFIERS ──
@@ -906,37 +957,6 @@ pub fn generate_signals(
         ready
     });
     confirmations.retain(|key, _| observed_confirmation_keys.contains(key));
-    let considered = spreads.len().min(ts.max_spreads_per_cycle.max(0) as usize);
-    let profile_window_rows = spreads
-        .iter()
-        .take(considered)
-        .filter(|row| {
-            profiles.iter().any(|profile| {
-                profile.is_active
-                    && !profile.disabled_exchanges.contains(&row.exchange_a)
-                    && !profile.disabled_exchanges.contains(&row.exchange_b)
-                    && row.spread >= profile.min_entry_spread
-                    && row.spread <= profile.max_entry_spread
-                    && row.vol_a >= profile.min_volume_millions * 1_000_000.0
-                    && row.vol_b >= profile.min_volume_millions * 1_000_000.0
-            })
-        })
-        .count();
-    let funding_watch_rows = spreads
-        .iter()
-        .take(considered)
-        .filter(|row| {
-            crate::engine::scanner_common::directional_funding_edge_pct(
-                &row.exchange_a,
-                &row.direction,
-                row.funding_a,
-                row.funding_b,
-            )
-            .is_some_and(|edge| {
-                edge >= crate::engine::scanner_common::FUNDING_CAPTURE_WATCH_EDGE_PCT
-            })
-        })
-        .count();
     let funding_capture_signals = signals
         .iter()
         .filter(|signal| signal.funding_capture)

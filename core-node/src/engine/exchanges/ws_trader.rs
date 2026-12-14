@@ -221,14 +221,17 @@ async fn ws_trader_loop(mut rx: mpsc::Receiver<QueuedRequest>, lane: WsLane) {
                     }
                 },
                 _=cleanup.tick()=>{
-                    let response_waiter_timed_out = pending.values().any(ResponseSender::is_closed);
+                    // A caller that timed out does not imply the socket is
+                    // broken. Drop only its waiter: reconnecting here would
+                    // discard every other in-flight request and order outcome.
+                    let timed_out = pending.values().filter(|sender| sender.is_closed()).count();
                     pending.retain(|_,sender|!sender.is_closed());
-                    if response_waiter_timed_out {
+                    if timed_out > 0 {
                         tracing::warn!(
-                            "[binance_ws] lane={} response waiter timed out; reconnecting stale request channel",
-                            lane.label()
+                            "[binance_ws] lane={} dropped {} timed-out waiter(s) without reconnecting",
+                            lane.label(),
+                            timed_out,
                         );
-                        break;
                     }
                     if last_received.elapsed()>tokio::time::Duration::from_secs(240){break;}
                 }

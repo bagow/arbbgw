@@ -911,7 +911,10 @@ fn apply_book_ticker(
     } else {
         received_ms
     };
-    if !(0..=10_000).contains(&(received_ms - event_ms)) {
+    // A ten-second-old discovery quote manufactures phantom spreads and churns
+    // L2 subscriptions; executable books are gated at 750 ms anyway. Keep a
+    // generous bound for slow discovery streams without accepting stale prices.
+    if !(0..=2_000).contains(&(received_ms - event_ms)) {
         return false;
     }
     // Second-precision ordering allowed an older WS/REST quote from the same
@@ -1223,13 +1226,22 @@ async fn run_dynamic_l2_depth_stream(
                         .collect();
                     wanted.sort_unstable();
                     wanted.dedup();
-                    wanted.truncate(MAX_DYNAMIC_DEPTH_SYMBOLS);
+                    // Refresh every still-wanted active symbol before admitting
+                    // new ones. Truncating first would let an alphabetical cutoff
+                    // silently expire an owned-position or candidate book that is
+                    // still wanted.
+                    for symbol in &wanted {
+                        if let Some(last_seen) = active.get_mut(symbol) {
+                            *last_seen = now;
+                        }
+                    }
 
                     let mut added = Vec::new();
                     for symbol in wanted {
-                        if let Some(last_seen) = active.get_mut(&symbol) {
-                            *last_seen = now;
-                        } else if active.len() < MAX_DYNAMIC_DEPTH_SYMBOLS {
+                        if active.len() >= MAX_DYNAMIC_DEPTH_SYMBOLS {
+                            break;
+                        }
+                        if !active.contains_key(&symbol) {
                             active.insert(symbol.clone(), now);
                             added.push(symbol);
                         }

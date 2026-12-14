@@ -29,13 +29,6 @@ fn get_exec_cache() -> Arc<dashmap::DashMap<String, (f64, f64, f64)>> {
     BYBIT_EXEC_CACHE.get_or_init(|| Arc::new(dashmap::DashMap::new())).clone()
 }
 
-/// Try to get cached execution fill data for an orderId.
-/// Returns Some((price, fee, exec_qty)) if execution report was received.
-pub fn get_cached_fill(order_id: &str) -> Option<(f64, f64, f64)> {
-    get_exec_cache().get(order_id).map(|v| *v)
-}
-
-
 pub fn get_or_init_bybit_ws(api_key: String, api_secret: String) -> mpsc::Sender<(Value, ResponseSender)> {
     BYBIT_WS_TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel(1000);

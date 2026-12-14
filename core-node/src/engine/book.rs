@@ -6,9 +6,6 @@ pub struct DepthQuote {
     /// requested quantity. An average price is not an executable limit.
     pub worst_price: f64,
 }
-pub fn vwap(bids: &[(f64, f64)], asks: &[(f64, f64)], buy: bool, quantity: f64) -> Option<f64> {
-    quote(bids, asks, buy, quantity).map(|q| q.vwap)
-}
 pub fn quote(
     bids: &[(f64, f64)],
     asks: &[(f64, f64)],
@@ -79,18 +76,18 @@ mod tests {
     }
     #[test]
     fn full_coverage_is_required() {
-        assert!(vwap(&[], &[(10.0, 9.99)], true, 10.0).is_none());
+        assert!(quote(&[], &[(10.0, 9.99)], true, 10.0).is_none());
     }
     #[test]
     fn sizes_are_base_units_without_a_second_contract_multiplier() {
         assert_eq!(
-            vwap(&[], &[(10.0, 2.0), (11.0, 2.0)], true, 4.0),
+            quote(&[], &[(10.0, 2.0), (11.0, 2.0)], true, 4.0).map(|q| q.vwap),
             Some(10.5)
         );
     }
     #[test]
     fn invalid_and_unsorted_books_are_rejected() {
-        assert!(vwap(&[], &[(10.0, 1.0), (9.0, 1.0)], true, 2.0).is_none());
-        assert!(vwap(&[], &[(f64::NAN, 10.0)], true, 1.0).is_none());
+        assert!(quote(&[], &[(10.0, 1.0), (9.0, 1.0)], true, 2.0).is_none());
+        assert!(quote(&[], &[(f64::NAN, 10.0)], true, 1.0).is_none());
     }
 }

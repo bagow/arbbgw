@@ -63,7 +63,7 @@ impl OrderRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrderObservation {
     pub order_id: Option<String>,
     pub state: OrderState,

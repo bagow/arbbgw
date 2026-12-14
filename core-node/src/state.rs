@@ -101,10 +101,6 @@ pub struct EngineContext {
     pub consecutive_failures: Arc<std::sync::atomic::AtomicU32>,
     /// Risk Kill-Switch: If true, engine stops opening new trades until manual reset.
     pub is_killed: Arc<std::sync::atomic::AtomicBool>,
-    /// Tracks consecutive high-latency occurrences for an exchange.
-    pub high_latency_strikes: Arc<DashMap<String, u32>>,
-    /// Market Regime Tracker: pair -> (price, timestamp_ms). Used to calculate spread velocity.
-    pub price_history: Arc<DashMap<String, (f64, i64)>>,
     /// Live L2 orderbook depth cache — updated by WS collectors in real-time.
     pub l2_books: L2OrderbookMap,
     /// Demand-driven L2 subscription set — keys like "bybit:HUSDT".
@@ -123,29 +119,8 @@ pub struct EngineContext {
     /// Cumulative managed-entry funnel since process start. Exposed by /health so
     /// production audits can distinguish "no signal" from a failed preflight.
     pub entry_decisions: Arc<DashMap<String, u64>>,
-    /// Per-trade MIRAGE cooldown: trade_id → last_mirage_log_ms.
-    /// Prevents logging MIRAGE spam (was 10+ per second, now max 1 per 10s).
-    pub mirage_cooldown: Arc<DashMap<i64, i64>>,
-    /// Position-sync confirmation counter: trade_id → (consecutive_miss_count, last_miss_timestamp_ms).
-    /// Requires 6 consecutive confirmations (within 30s window) before emergency close to avoid false positives.
-    pub position_missing_counter: Arc<DashMap<i64, (u32, i64)>>,
-    /// Asymmetric failure counter per pair: pair → (fail_count, first_fail_timestamp_ms).
-    /// Bans pair for 5 min after 3+ failures within 1 hour.
-    pub asymmetric_fail_counter: Arc<DashMap<String, (u32, i64)>>,
     /// Profiles DB connection — used for kill-switch status persistence in server_cache.
     pub profiles_db: Option<tokio_rusqlite::Connection>,
-    /// WS order channel unhealthy-until timestamp per exchange.
-    /// Set to `now + TTL_ms` on WS timeout/failure. Auto-recovers when timestamp expires.
-    /// Prevents firing trades on exchanges with recently broken WS order channels.
-    pub ws_order_unhealthy_until: Arc<DashMap<String, i64>>,
-    /// Per-trade consecutive L1 zero-spread confirmation counter: trade_id → (count, last_check_ms).
-    /// When L2 WS data is unavailable, require N consecutive L1 zero-spread polls
-    /// before allowing close. Prevents single-tick L1 flash closes.
-    pub zero_spread_confirms: Arc<DashMap<i64, (u32, i64)>>,
-    /// Per-exchange maker fee rates (e.g. "gate" → 0.00015).
-    pub maker_fee_rates: Arc<DashMap<String, f64>>,
-    /// Unhedged orphan position confirmation counter: "exchange:pair:side" → (count, last_seen_ms).
-    pub orphan_confirm_counter: Arc<DashMap<String, (u32, i64)>>,
 }
 
 impl Default for EngineContext {
@@ -175,8 +150,6 @@ impl Default for EngineContext {
             consecutive_trims: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             consecutive_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             is_killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            high_latency_strikes: Arc::new(DashMap::new()),
-            price_history: Arc::new(DashMap::new()),
             l2_books: Arc::new(DashMap::new()),
             l2_wanted: Arc::new(DashSet::new()),
             public_l2_warm_rows: Arc::new(DashMap::new()),
@@ -184,14 +157,7 @@ impl Default for EngineContext {
             diagnostic_l2_nominations: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             scanner_status: Arc::new(DashMap::new()),
             entry_decisions: Arc::new(DashMap::new()),
-            mirage_cooldown: Arc::new(DashMap::new()),
-            position_missing_counter: Arc::new(DashMap::new()),
-            asymmetric_fail_counter: Arc::new(DashMap::new()),
             profiles_db: None,
-            ws_order_unhealthy_until: Arc::new(DashMap::new()),
-            zero_spread_confirms: Arc::new(DashMap::new()),
-            maker_fee_rates: Arc::new(DashMap::new()),
-            orphan_confirm_counter: Arc::new(DashMap::new()),
         }
     }
 }

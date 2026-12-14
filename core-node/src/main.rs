@@ -315,16 +315,8 @@ fn prioritize_one_stable_warm_route(rows: &mut Vec<(&shared::SpreadRow, f64)>) {
 }
 
 mod collector {
-    pub mod ascendex;
     pub mod binance;
-    pub mod bingx;
-    pub mod bitget;
-    pub mod bitmex;
-    pub mod bybit;
-    pub mod gate;
     pub mod kucoin;
-    pub mod toobit;
-    pub mod xt;
 }
 
 mod engine;
@@ -812,11 +804,7 @@ async fn main() -> Result<()> {
                                 .get(&row.pair)
                                 .map(|value| *value)
                                 .unwrap_or(0);
-                            if engine::utils::cooldown_active(
-                                pair_cooldown,
-                                now_ms as i64,
-                                ts.pair_cooldown_ms,
-                            ) {
+                            if engine::utils::blocked_until_active(pair_cooldown, now_ms as i64) {
                                 continue;
                             }
                             let wanted_profile = real_profiles.iter().find(|profile| {
@@ -962,10 +950,9 @@ async fn main() -> Result<()> {
                                     t_e_ctx.specifications.contains_key(*key)
                                         && t_e_ctx.multipliers.contains_key(*key)
                                         && t_e_ctx.tick_sizes.contains_key(*key)
-                                }) && !engine::utils::cooldown_active(
+                                }) && !engine::utils::blocked_until_active(
                                     pair_cooldown,
                                     now_ms as i64,
-                                    ts.pair_cooldown_ms,
                                 )
                             })
                             .filter_map(|row| {
@@ -1068,11 +1055,7 @@ async fn main() -> Result<()> {
                                 .get(&row.pair)
                                 .map(|value| *value)
                                 .unwrap_or(0);
-                            if engine::utils::cooldown_active(
-                                pair_cooldown,
-                                now_ms as i64,
-                                ts.pair_cooldown_ms,
-                            ) {
+                            if engine::utils::blocked_until_active(pair_cooldown, now_ms as i64) {
                                 continue;
                             }
                             let fee_a = engine::utils::get_exchange_fee(

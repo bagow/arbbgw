@@ -61,14 +61,16 @@ static FIRST_SEEN: OnceLock<DashMap<String, ObservationQuality>> = OnceLock::new
 pub const DISCOVERY_PREWARM_RATIO: f64 = 0.4;
 const MAX_DISCOVERY_SOURCE_SKEW_MS: i64 = 3_000;
 
+/// Returns the executable spread for the selected direction, whether that
+/// direction is A→B (true) or B→A (false), and whether a funding watch drove
+/// the selection. The direction string is built only for rows that are
+/// actually emitted, so the per-pair hot path does not allocate.
 fn select_price_or_funding_direction(
-    name_a: &str,
-    name_b: &str,
     a_over_b: f64,
     b_over_a: f64,
     funding_a: f64,
     funding_b: f64,
-) -> (f64, String, bool) {
+) -> (f64, bool, bool) {
     let funding_diff_pct = (funding_a - funding_b).abs() * 100.0;
     let funding_watch = funding_a.is_finite()
         && funding_b.is_finite()
@@ -78,14 +80,14 @@ fn select_price_or_funding_direction(
             >= crate::engine::scanner_common::FUNDING_CAPTURE_WATCH_EDGE_PCT;
     if funding_watch {
         if funding_a >= funding_b {
-            (a_over_b, format!("{name_a}>{name_b}"), true)
+            (a_over_b, true, true)
         } else {
-            (b_over_a, format!("{name_b}>{name_a}"), true)
+            (b_over_a, false, true)
         }
     } else if a_over_b >= b_over_a {
-        (a_over_b, format!("{name_a}>{name_b}"), false)
+        (a_over_b, true, false)
     } else {
-        (b_over_a, format!("{name_b}>{name_a}"), false)
+        (b_over_a, false, false)
     }
 }
 
@@ -208,7 +210,18 @@ pub fn compute_spreads(
     let verified = VERIFIED_KEYS.get_or_init(|| DashSet::new());
     let historically_verified = HISTORICALLY_VERIFIED_KEYS.get_or_init(|| DashSet::new());
     let first_seen_map = FIRST_SEEN.get_or_init(|| DashMap::new());
-    let blacklist = ts.blacklist_vec();
+    let blacklist: std::collections::HashSet<String> =
+        ts.blacklist_vec().into_iter().collect();
+    // Case-insensitive membership without allocating per pair: symbols are
+    // normally already upper-case, so the exact hash probe hits first.
+    let is_blacklisted = |sym: &str| {
+        blacklist.contains(sym)
+            || blacklist
+                .iter()
+                .any(|bl| sym.eq_ignore_ascii_case(bl))
+    };
+    let max_stale = ts.stale_secs.min(5);
+    let max_intra_mult = 1.0 + ts.intra_spread_max_pct / 100.0;
     let mut rows = Vec::with_capacity(512);
 
     for i in 0..snapshot.len() {
@@ -224,7 +237,7 @@ pub fn compute_spreads(
 
                 cnt_total_pairs += 1;
 
-                if blacklist.iter().any(|bl| sym.eq_ignore_ascii_case(bl)) {
+                if is_blacklisted(sym) {
                     cnt_blacklist += 1;
                     continue;
                 }
@@ -245,7 +258,6 @@ pub fn compute_spreads(
                 {
                     continue;
                 }
-                let max_stale = ts.stale_secs.min(5);
                 if data_a.last_updated > 0
                     && now_secs.saturating_sub(data_a.last_updated) > max_stale
                 {
@@ -300,7 +312,6 @@ pub fn compute_spreads(
                     cnt_invalid_price += 1;
                     continue;
                 }
-                let max_intra_mult = 1.0 + ts.intra_spread_max_pct / 100.0;
                 if data_a.ask > data_a.bid * max_intra_mult
                     || data_b.ask > data_b.bid * max_intra_mult
                 {
@@ -338,9 +349,7 @@ pub fn compute_spreads(
                 // actual receive-funding direction, even when that means
                 // buying the higher-priced venue and the executable basis is
                 // negative. Final admission never counts that basis as profit.
-                let (spread, direction, funding_watch) = select_price_or_funding_direction(
-                    name_a,
-                    name_b,
+                let (spread, a_first, funding_watch) = select_price_or_funding_direction(
                     a_over_b,
                     b_over_a,
                     data_a.funding_rate,
@@ -350,9 +359,9 @@ pub fn compute_spreads(
                 // ── STRUCTURAL SPREAD (EXECUTABLE SPREAD EMA) ──
                 let is_a_first = name_a < name_b;
                 let (name1, name2) = if is_a_first {
-                    (name_a.clone(), name_b.clone())
+                    (name_a.as_str(), name_b.as_str())
                 } else {
-                    (name_b.clone(), name_a.clone())
+                    (name_b.as_str(), name_a.as_str())
                 };
                 let (data1, data2) = if is_a_first {
                     (&data_a, &data_b)
@@ -460,7 +469,7 @@ pub fn compute_spreads(
                     };
 
                 // Map EMA values to trade direction
-                let is_dir_1_over_2 = direction == format!("{name1}>{name2}");
+                let is_dir_1_over_2 = if is_a_first { a_first } else { !a_first };
 
                 let (structural_max, structural_min, last_cross) = if is_dir_1_over_2 {
                     (max_12, min_12, cross_12)
@@ -477,14 +486,20 @@ pub fn compute_spreads(
                 let has_structural_spread = (now_f64 - last_cross) > 86000.0;
 
                 let stamp = data_a.last_updated.min(data_b.last_updated) as f64;
-                if first_seen_map
-                    .entry(ema_key.clone())
-                    .or_default()
-                    .observe(stamp)
-                {
+                let observed_qualifies = match first_seen_map.get_mut(&ema_key) {
+                    Some(mut quality) => quality.observe(stamp),
+                    None => {
+                        let mut quality = ObservationQuality::default();
+                        let qualifies = quality.observe(stamp);
+                        first_seen_map.insert(ema_key.clone(), quality);
+                        qualifies
+                    }
+                };
+                let already_verified = verified.contains(&ema_key);
+                if observed_qualifies && !already_verified {
                     verified.insert(ema_key.clone());
                 }
-                let is_verified = verified.contains(&ema_key);
+                let is_verified = already_verified || observed_qualifies;
 
                 if (spread < ts.spread_threshold && !funding_watch)
                     || spread > ts.spread_max
@@ -524,7 +539,11 @@ pub fn compute_spreads(
                     structural_max,
                     structural_min,
                     spread: (spread * 10000.0).round() / 10000.0,
-                    direction,
+                    direction: if a_first {
+                        format!("{name_a}>{name_b}")
+                    } else {
+                        format!("{name_b}>{name_a}")
+                    },
                     has_structural_spread,
                     structural_verified: is_verified,
                 });
@@ -690,23 +709,16 @@ mod quality_tests {
 
     #[test]
     fn large_funding_difference_selects_the_receive_direction() {
-        let (spread, direction, funding_watch) = select_price_or_funding_direction(
-            "binance",
-            "kucoin",
-            0.2,
-            -0.3,
-            -0.004,
-            -0.001,
-        );
+        let (spread, a_first, funding_watch) =
+            select_price_or_funding_direction(0.2, -0.3, -0.004, -0.001);
         assert!(funding_watch);
-        assert_eq!(direction, "kucoin>binance");
+        assert!(!a_first, "direction must start at the higher-funding venue");
         assert_eq!(spread, -0.3);
 
-        let (_, direction, funding_watch) = select_price_or_funding_direction(
-            "binance", "kucoin", 0.2, -0.3, 0.0001, 0.0001,
-        );
+        let (_, a_first, funding_watch) =
+            select_price_or_funding_direction(0.2, -0.3, 0.0001, 0.0001);
         assert!(!funding_watch);
-        assert_eq!(direction, "binance>kucoin");
+        assert!(a_first);
     }
 
     #[test]

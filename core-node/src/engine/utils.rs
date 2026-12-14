@@ -41,6 +41,11 @@ pub fn local_timestamp_is_fresh(now: i64, updated: i64, max_age_ms: i64) -> bool
 /// Supports two contract modes:
 /// 1) `marker` = last event timestamp → active if `now - marker < cooldown_ms`
 /// 2) `marker` = blocked-until timestamp → active if `marker > now`
+///
+/// Mixing modes is a bug source: a blocked-until marker that has just expired
+/// would be re-interpreted as a last-event marker and stay active for another
+/// full window. Callers that store absolute deadlines must use
+/// [`blocked_until_active`] instead.
 pub fn cooldown_active(marker: i64, now: i64, cooldown_ms: i64) -> bool {
     if marker <= 0 {
         return false;
@@ -49,6 +54,12 @@ pub fn cooldown_active(marker: i64, now: i64, cooldown_ms: i64) -> bool {
         return true;
     }
     now - marker < cooldown_ms
+}
+
+/// Check an absolute "blocked until" marker (Unix ms). Always pair this with
+/// writers that store `now + ttl`, never with last-event markers.
+pub fn blocked_until_active(marker: i64, now: i64) -> bool {
+    marker > 0 && marker > now
 }
 
 /// Normalize exchange-specific symbol format to canonical form (e.g. "BTCUSDT").
@@ -98,24 +109,6 @@ pub fn get_exchange_fee(
         .unwrap_or(fallback)
 }
 
-/// Check if a position error indicates the position is already gone (liquidation/external close).
-pub fn is_position_missing_or_liquidated_error(err: &str) -> bool {
-    let s = err.to_lowercase();
-    s.contains("position not found")
-        || s.contains("no position")
-        || s.contains("no open position")
-        || s.contains("empty position")
-        || s.contains("empty_position")
-        || s.contains("reduce_exceeded")
-        || s.contains("reduce-exceeded")
-        || s.contains("position size is zero")
-        || s.contains("reduce-only")
-        || s.contains("liquidat")
-        || s.contains("fallback rejected")
-        || s.contains("22002")  // Bitget error code for "No position to close"
-        || s.contains("300009") // Kucoin error code for "No open positions to close"
-}
-
 /// Static liquidity ranking for exchanges.
 /// Lower = more liquid. Used to determine entry order (less liquid first).
 pub fn liquidity_rank(exchange: &str) -> u8 {
@@ -155,15 +148,6 @@ fn ws_connected_map() -> &'static DashMap<String, i64> {
 /// Called from ws_trader.rs, ws_gate.rs, ws_bybit.rs on reconnect.
 pub fn record_ws_connected(exchange: &str) {
     ws_connected_map().insert(exchange.to_string(), now_ms());
-}
-
-/// Check if a WS connection was established recently (within `freshness_ms`).
-/// Returns true if connection is TOO FRESH (should wait).
-pub fn is_ws_too_fresh(exchange: &str, freshness_ms: i64) -> bool {
-    if let Some(connected_at) = ws_connected_map().get(exchange) {
-        return now_ms() - *connected_at < freshness_ms;
-    }
-    false
 }
 
 #[cfg(test)]
@@ -213,6 +197,17 @@ mod tests {
     }
 
     #[test]
+    fn blocked_until_marker_never_extends_its_own_window() {
+        let now = 1_000_000;
+        assert!(blocked_until_active(now + 1, now));
+        assert!(!blocked_until_active(now, now));
+        // A just-expired absolute deadline must not look like a fresh
+        // last-event cooldown (the mixed-mode double count).
+        assert!(!blocked_until_active(now - 1, now));
+        assert!(!blocked_until_active(0, now));
+    }
+
+    #[test]
     fn local_freshness_accepts_bounded_concurrent_updates() {
         let now = 10_000;
         assert!(local_timestamp_is_fresh(now, now - 750, 750));
@@ -231,31 +226,6 @@ mod tests {
     }
 
     #[test]
-    fn detects_missing_position_errors_case_insensitively() {
-        assert!(is_position_missing_or_liquidated_error(
-            "Position not found"
-        ));
-        assert!(is_position_missing_or_liquidated_error("ORDER LIQUIDATED"));
-        assert!(is_position_missing_or_liquidated_error(
-            "bitget error 22002"
-        ));
-        assert!(is_position_missing_or_liquidated_error(
-            "code 300009 kucoin"
-        ));
-        assert!(is_position_missing_or_liquidated_error(
-            "Gate.io close order failed for XDCUSDT: REDUCE_EXCEEDED: empty position"
-        ));
-        // Не должно глотать ошибки, требующие реальной реакции.
-        assert!(!is_position_missing_or_liquidated_error(
-            "insufficient balance"
-        ));
-        assert!(!is_position_missing_or_liquidated_error(
-            "rate limit exceeded"
-        ));
-        assert!(!is_position_missing_or_liquidated_error("timeout"));
-    }
-
-    #[test]
     fn exchange_pair_key_is_stable() {
         assert_eq!(exchange_pair_key("gate", "BTCUSDT"), "gate:BTCUSDT");
     }
@@ -268,14 +238,6 @@ mod tests {
 
         ctx.fee_rates.insert("kucoin:BTCUSDT".into(), 0.0004);
         assert_eq!(get_exchange_fee("kucoin", "BTCUSDT", 0.0005, &ctx), 0.0004);
-    }
-
-    #[test]
-    fn ws_freshness_tracks_reconnects() {
-        record_ws_connected("test-freshness-ex");
-        assert!(is_ws_too_fresh("test-freshness-ex", 60_000));
-        assert!(!is_ws_too_fresh("test-freshness-ex", 0));
-        assert!(!is_ws_too_fresh("never-connected-ex", 60_000));
     }
 
     #[test]

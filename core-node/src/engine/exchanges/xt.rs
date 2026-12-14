@@ -2,7 +2,7 @@
 //! API v4: REST with HMAC-SHA256 auth
 //! Auth: sign = HMAC-SHA256(secret, "xt-validate-appkey=KEY&xt-validate-timestamp=TS&xt-validate-recvwindow=5000&xt-validate-algorithms=HmacSHA256&body=BODY")
 
-use crate::engine::exchanges::traits::{CloseReceipt, ExchangeConnector, PositionInfo};
+use crate::engine::exchanges::traits::{ExchangeConnector, PositionInfo};
 use crate::engine::real::ExchangeKeys;
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
@@ -10,7 +10,6 @@ use reqwest::Client;
 use serde_json::Value;
 use sha2::Sha256;
 use std::time::Duration;
-use tracing::{info, warn};
 
 pub struct XtConnector;
 
@@ -80,146 +79,8 @@ async fn xt_request(
     Ok(v)
 }
 
-fn fmt(v: f64) -> String {
-    format!("{:.8}", v).trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
 #[async_trait]
 impl ExchangeConnector for XtConnector {
-    fn name(&self) -> &'static str { "xt" }
-
-    async fn place_order(
-        &self,
-        http: &Client,
-        keys: &ExchangeKeys,
-        pair: &str,
-        is_buy: bool,
-        phys_amount: f64,
-        dry_run: bool,
-        target_price: f64,
-        use_ioc: bool,
-        _leverage: f64,
-        _multiplier: f64,
-        slippage_percent: f64,
-        _tick_size: f64,
-        api_timeout_ms: u64,
-    ) -> Result<(Option<String>, f64, f64), String> {
-        if dry_run {
-            return Ok((Some(format!("dry_xt_{}", now_ms())), 0.0, 0.0));
-        }
-        let sym = to_xt_symbol(pair);
-        let side = if is_buy { "BUY" } else { "SELL" };
-        let slip = slippage_percent / 100.0;
-        let raw_price = if is_buy { target_price * (1.0 + slip) } else { target_price * (1.0 - slip) };
-
-        let body = if use_ioc && raw_price > 0.0 {
-            serde_json::json!({
-                "symbol": sym, "side": side, "entrustType": "LIMIT",
-                "origQty": fmt(phys_amount), "price": fmt(raw_price),
-                "timeInForce": "IOC", "positionSide": if is_buy { "LONG" } else { "SHORT" }
-            }).to_string()
-        } else {
-            serde_json::json!({
-                "symbol": sym, "side": side, "entrustType": "MARKET",
-                "origQty": fmt(phys_amount),
-                "positionSide": if is_buy { "LONG" } else { "SHORT" }
-            }).to_string()
-        };
-
-        info!("[xt] place_order {} side={} qty={}", pair, side, fmt(phys_amount));
-        let v = xt_request(http, keys, "POST", "/future/trade/v1/entrust/create-plan", &body, api_timeout_ms).await?;
-        let oid = v["result"].as_str().map(|s| s.to_string());
-        if let Some(ref id) = oid {
-            info!("[xt] place_order {} → orderId={}", pair, id);
-            Ok((oid, 0.0, 0.0))
-        } else {
-            Err("XT: no orderId in response".to_string())
-        }
-    }
-
-    async fn close_position(
-        &self,
-        http: &Client,
-        keys: &ExchangeKeys,
-        pair: &str,
-        is_buy: bool,
-        phys_amount: f64,
-        dry_run: bool,
-        _leverage: f64,
-        target_price: f64,
-        use_ioc: bool,
-        slippage_percent: f64,
-        _multiplier: f64,
-        _tick_size: f64,
-        retries: u32,
-        delay_ms: u64,
-        api_timeout_ms: u64,
-    ) -> Result<CloseReceipt, String> {
-        if dry_run {
-            return Ok(CloseReceipt { final_price: target_price, total_fee: 0.0, closed_volume: phys_amount });
-        }
-        let sym = to_xt_symbol(pair);
-        // Closing: is_buy=true means BUY to close SHORT; is_buy=false means SELL to close LONG
-        let close_side = if is_buy { "BUY" } else { "SELL" };
-        let pos_side = if is_buy { "SHORT" } else { "LONG" };
-
-        for attempt in 0..retries {
-            let slip = slippage_percent / 100.0;
-            let raw_price = if is_buy { target_price * (1.0 + slip) } else { target_price * (1.0 - slip) };
-            let body = if use_ioc && raw_price > 0.0 {
-                serde_json::json!({
-                    "symbol": sym, "side": close_side, "entrustType": "LIMIT",
-                    "origQty": fmt(phys_amount), "price": fmt(raw_price),
-                    "timeInForce": "IOC", "positionSide": pos_side
-                }).to_string()
-            } else {
-                serde_json::json!({
-                    "symbol": sym, "side": close_side, "entrustType": "MARKET",
-                    "origQty": fmt(phys_amount), "positionSide": pos_side
-                }).to_string()
-            };
-            match xt_request(http, keys, "POST", "/future/trade/v1/entrust/create-plan", &body, api_timeout_ms).await {
-                Ok(v) => {
-                    let oid = v["result"].as_str().unwrap_or("?");
-                    info!("[xt] close {} attempt {} → orderId={}", pair, attempt, oid);
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    if let Ok((px, fee, filled)) = self.fetch_order(http, keys, pair, oid, 1.0).await {
-                        if filled > 0.0 {
-                            return Ok(CloseReceipt { final_price: px, total_fee: fee, closed_volume: filled });
-                        }
-                    }
-                }
-                Err(e) => { warn!("[xt] close {} attempt {} failed: {}", pair, attempt, e); }
-            }
-            if attempt + 1 < retries { tokio::time::sleep(Duration::from_millis(delay_ms)).await; }
-        }
-        // Fallback
-        let body = serde_json::json!({
-            "symbol": sym, "side": close_side, "entrustType": "MARKET",
-            "origQty": fmt(phys_amount), "positionSide": pos_side
-        }).to_string();
-        let v = xt_request(http, keys, "POST", "/future/trade/v1/entrust/create-plan", &body, api_timeout_ms)
-            .await.map_err(|e| format!("XT fallback close failed: {}", e))?;
-        let oid = v["result"].as_str().unwrap_or("?");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let (px, fee, filled) = self.fetch_order(http, keys, pair, oid, 1.0).await.unwrap_or((target_price, 0.0, phys_amount));
-        Ok(CloseReceipt { final_price: px, total_fee: fee, closed_volume: filled })
-    }
-
-    async fn trim_position(&self, http: &Client, keys: &ExchangeKeys, pair: &str, is_buy: bool, phys_excess: f64, dry_run: bool, multiplier: f64, tick_size: f64, fallback_price: f64, api_timeout_ms: u64) -> Result<CloseReceipt, String> {
-        self.close_position(http, keys, pair, is_buy, phys_excess, dry_run, 1.0, fallback_price, true, 0.0, multiplier, tick_size, 5, 100, api_timeout_ms).await
-    }
-
-    async fn fetch_order(&self, http: &Client, keys: &ExchangeKeys, _pair: &str, order_id: &str, _multiplier: f64) -> Result<(f64, f64, f64), String> {
-        if order_id.starts_with("dry_") { return Ok((0.0, 0.0, 0.0)); }
-        let path = format!("/future/trade/v1/entrust/detail?entrustId={}", order_id);
-        let v = xt_request(http, keys, "GET", &path, "", 10_000).await?;
-        let data = &v["result"];
-        let filled: f64 = data["dealQty"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-        let avg_price: f64 = data["avgPrice"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-        let fee: f64 = data["fee"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0).abs();
-        Ok((avg_price, fee, filled))
-    }
 
     async fn fetch_balances(&self, http: &Client, keys: &ExchangeKeys) -> Result<(f64, f64), String> {
         let parse_f64 = |v: &serde_json::Value| -> Option<f64> {

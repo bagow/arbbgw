@@ -18,13 +18,20 @@ const LOOKBACK_SECS: u64 = 86_400; // 24 hours
 const MAX_CONCURRENT: usize = 2;
 
 async fn wait_for_market_headroom(books: &L2OrderbookMap) {
+    // Bounded: on startup the BTC baseline or a KuCoin book may never become
+    // fresh (subscription failure, disabled venue, quiet market). Waiting
+    // forever would hold the warmup task and its fetch permits indefinitely.
+    let started = std::time::Instant::now();
+    let max_wait = std::time::Duration::from_secs(60);
     loop {
         let now = crate::engine::utils::now_ms();
         let binance_fresh = books.get("binance:BTCUSDT")
             .is_some_and(|book| (0..=750).contains(&(now - book.updated_ms)));
         let kucoin_fresh = books.iter().any(|book| book.key().starts_with("kucoin:")
             && (0..=750).contains(&(now - book.updated_ms)));
-        if binance_fresh && kucoin_fresh { return; }
+        if (binance_fresh && kucoin_fresh) || started.elapsed() >= max_wait {
+            return;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 }
@@ -389,8 +396,9 @@ pub async fn run(http: Client, prices: PriceMap, books: L2OrderbookMap, ts: shar
         let cache = candle_cache.clone();
         let books = books.clone();
         fetch_handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire().await.unwrap();
+            // Wait for market headroom before taking a scarce fetch permit.
             wait_for_market_headroom(&books).await;
+            let _permit = sem.acquire().await.unwrap();
             let candles = fetch_candles_for_with_retry(&http, &ex, &pair).await;
             if !candles.is_empty() {
                 cache.insert(format!("{}:{}", ex, pair), candles);
