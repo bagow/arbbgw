@@ -13,6 +13,7 @@ build/
 *.pem
 *.key
 secrets.json
+server-audit.json
 cex-keys.txt
 
 # Databases
