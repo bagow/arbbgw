@@ -107,7 +107,7 @@ fn confirmation_route(signal: &TradeSignal) -> (String, String, String) {
 }
 
 /// A pair of individually fresh books can still describe different market
-/// moments. With 100 ms venue feeds, 250 ms leaves room for normal phase
+/// moments. With 100 ms venue feeds, 400 ms leaves room for normal phase
 /// offset and network jitter while rejecting a quote assembled from a moving
 /// market and a lagging peer.
 pub(crate) const MAX_EXECUTION_BOOK_SKEW_MS: i64 = 400;
@@ -121,7 +121,12 @@ pub(crate) fn execution_books_are_fresh(
     let valid = |key: &str| {
         e_ctx.l2_books.get(key).is_some_and(|book| {
             let top = book.bids.first().zip(book.asks.first());
+            // `updated_ms` is exchange event time and the shared helper tolerates
+            // up to one second of future time for locally written stamps. Also
+            // bound the locally recorded receipt time so an exchange clock ahead
+            // of ours cannot keep an old book "fresh".
             local_timestamp_is_fresh(now_ms, book.updated_ms, 750)
+                && local_timestamp_is_fresh(now_ms, book.received_ms, 750)
                 && top.is_some_and(|(bid, ask)| {
                     [bid.0, bid.1, ask.0, ask.1]
                         .iter()

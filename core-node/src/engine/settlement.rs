@@ -12,7 +12,9 @@ const MIN_EXPECTED_FUNDING_LEDGER_USDT: f64 = 0.000_001;
 
 fn require_capture_funding_evidence(
     t: &ManagedTrade,
+    orders: &[super::journal::JournalOrder],
     events: &[(String, super::orders::FundingEvent)],
+    end_ms: i64,
 ) -> anyhow::Result<()> {
     if !t.plan.signal.funding_capture {
         return Ok(());
@@ -21,24 +23,27 @@ fn require_capture_funding_evidence(
         .plan
         .funding_settlement_ms
         .ok_or_else(|| anyhow::anyhow!("Funding capture has no durable settlement"))?;
-    for (leg, exchange, rate, notional) in [
-        (
-            "A",
-            &t.plan.signal.exchange_a,
-            t.plan.funding_rate_a,
-            t.plan.signal.actual_vol_a_usd,
-        ),
-        (
-            "B",
-            &t.plan.signal.exchange_b,
-            t.plan.funding_rate_b,
-            t.plan.signal.actual_vol_b_usd,
-        ),
+    // A capture that closed before the settlement never paid or received
+    // funding. Demanding a ledger event would keep it unverified forever and
+    // permanently block the profile.
+    if end_ms + FUNDING_EVENT_TIME_TOLERANCE_MS < settlement {
+        return Ok(());
+    }
+    for (leg, exchange, rate) in [
+        ("A", &t.plan.signal.exchange_a, t.plan.funding_rate_a),
+        ("B", &t.plan.signal.exchange_b, t.plan.funding_rate_b),
     ] {
+        // Use what actually filled: a rejected or partial leg has no funding
+        // ledger of its own, and the planned target would never be proven.
+        let totals = aggregate(orders, leg);
+        let notional = totals.entry_value;
+        if totals.opened <= 0.0 || notional <= 0.0 {
+            continue;
+        }
         let rate = rate.ok_or_else(|| {
             anyhow::anyhow!("Funding capture leg {leg} has no durable expected rate")
         })?;
-        if !rate.is_finite() || !notional.is_finite() || notional <= 0.0 {
+        if !rate.is_finite() || !notional.is_finite() {
             anyhow::bail!("Funding capture leg {leg} has invalid expected funding");
         }
         // Exchanges need not publish a ledger row if the rounded amount is
@@ -129,7 +134,7 @@ async fn reconcile(
             events.push((ex.clone(), e));
         }
     }
-    require_capture_funding_evidence(t, &events)?;
+    require_capture_funding_evidence(t, &orders, &events, end)?;
     j.project(t, &orders, true).await?;
     j.settle(t.id, events).await?;
     Ok(())
@@ -193,19 +198,48 @@ mod tests {
         }
     }
 
+    fn entry(leg: &str, exchange: &str, qty: f64, price: f64) -> super::super::journal::JournalOrder {
+        use super::super::orders::{OrderObservation, OrderRequest, OrderState};
+        super::super::journal::JournalOrder {
+            trade_id: 7,
+            leg: leg.into(),
+            exchange: exchange.into(),
+            request: OrderRequest {
+                client_id: format!("entry-{leg}"),
+                pair: "TESTUSDT".into(),
+                is_buy: leg == "B",
+                quantity: qty,
+                limit_price: price,
+                reduce_only: false,
+                multiplier: 1.0,
+                tick_size: 0.001,
+                leverage: 1.0,
+            },
+            observation: OrderObservation {
+                order_id: Some(format!("oid-{leg}")),
+                state: OrderState::Filled,
+                filled_quantity: qty,
+                average_price: Some(price),
+                fee: Some(0.001),
+            },
+        }
+    }
+
+    fn both_legs() -> Vec<super::super::journal::JournalOrder> {
+        vec![entry("A", "binance", 6.0, 1.0), entry("B", "kucoin", 6.0, 1.0)]
+    }
+
     #[test]
     fn capture_waits_for_each_material_funding_leg() {
         let trade = capture_trade();
-        let only_a = vec![(
-            "binance".into(),
-            event("a", 2_000_000, -0.012),
-        )];
-        assert!(require_capture_funding_evidence(&trade, &only_a).is_err());
+        let orders = both_legs();
+        let only_a = vec![("binance".into(), event("a", 2_000_000, -0.012))];
+        assert!(require_capture_funding_evidence(&trade, &orders, &only_a, 2_100_000).is_err());
         let both = vec![
             ("binance".into(), event("a", 2_000_000, -0.012)),
             ("kucoin".into(), event("b", 2_001_000, 0.0012)),
         ];
-        assert!(require_capture_funding_evidence(&trade, &both).is_ok());
+        assert!(require_capture_funding_evidence(&trade, &orders, &both, 2_100_000).is_ok());
     }
 
     #[test]
@@ -215,6 +249,24 @@ mod tests {
             ("binance".into(), event("old-a", 1_500_000, -0.012)),
             ("kucoin".into(), event("b", 2_000_000, 0.0012)),
         ];
-        assert!(require_capture_funding_evidence(&trade, &events).is_err());
+        assert!(require_capture_funding_evidence(&trade, &both_legs(), &events, 2_100_000).is_err());
+    }
+
+    #[test]
+    fn capture_closed_before_settlement_needs_no_ledger_event() {
+        let trade = capture_trade();
+        // Exit 200 s before settlement: no funding could have changed hands.
+        assert!(require_capture_funding_evidence(&trade, &both_legs(), &[], 1_800_000).is_ok());
+    }
+
+    #[test]
+    fn unfilled_leg_does_not_require_funding_evidence() {
+        let trade = capture_trade();
+        let orders = vec![
+            entry("A", "binance", 6.0, 1.0),
+            entry("B", "kucoin", 0.0, 1.0),
+        ];
+        let only_a = vec![("binance".into(), event("a", 2_000_000, -0.012))];
+        assert!(require_capture_funding_evidence(&trade, &orders, &only_a, 2_100_000).is_ok());
     }
 }

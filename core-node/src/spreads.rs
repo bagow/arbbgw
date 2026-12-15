@@ -222,6 +222,10 @@ pub fn compute_spreads(
     };
     let max_stale = ts.stale_secs.min(5);
     let max_intra_mult = 1.0 + ts.intra_spread_max_pct / 100.0;
+    // A NaN or non-positive tau (a DB value can parse as NaN) would make every
+    // EMA NaN; f64::max then launders it into a finite zero reserve. Treat it
+    // as no structural evidence instead.
+    let tau_valid = ts.ema_tau_secs.is_finite() && ts.ema_tau_secs > 0.0;
     let mut rows = Vec::with_capacity(512);
 
     for i in 0..snapshot.len() {
@@ -373,11 +377,9 @@ pub fn compute_spreads(
                 let exec_12 = ((data1.bid + data1.ask) / (data2.bid + data2.ask) - 1.0) * 100.0; // sell 1, buy 2
                 let exec_21 = ((data2.bid + data2.ask) / (data1.bid + data1.ask) - 1.0) * 100.0; // sell 2, buy 1
 
-                // Mid premiums — used ONLY for zero-crossing detection (direction stability)
+                // Mid prices are used only to reserve the crossing cost below.
                 let mid1 = (data1.bid + data1.ask) / 2.0;
                 let mid2 = (data2.bid + data2.ask) / 2.0;
-                let premium_1_over_2 = (mid1 - mid2) / mid2 * 100.0;
-                let premium_2_over_1 = (mid2 - mid1) / mid1 * 100.0;
 
                 let ema_key = format!("{}|{}|{}", sym, name1, name2);
                 let gap = ema_map
@@ -397,7 +399,7 @@ pub fn compute_spreads(
                     if let Some(mut entry) = ema_map.get_mut(&ema_key) {
                         let e = *entry;
                         let dt = (now_f64 - e.last_ts).max(0.0);
-                        let alpha = if dt > 0.0 {
+                        let alpha = if dt > 0.0 && tau_valid {
                             1.0 - (-dt / ts.ema_tau_secs).exp()
                         } else {
                             0.0
@@ -412,13 +414,14 @@ pub fn compute_spreads(
                         let new_max_21 = e.max_21.max(exec_21);
                         let new_min_21 = e.min_21.min(exec_21);
 
-                        // Zero-crossing still based on MID premium (direction stability check)
-                        let new_cross_12 = if premium_1_over_2 <= 0.0 {
+                        // Zero-crossing on the mid premium (identical to the
+                        // mid ratio tracked by the EMA; no separate division).
+                        let new_cross_12 = if exec_12 <= 0.0 {
                             now_f64
                         } else {
                             e.last_cross_12
                         };
-                        let new_cross_21 = if premium_2_over_1 <= 0.0 {
+                        let new_cross_21 = if exec_21 <= 0.0 {
                             now_f64
                         } else {
                             e.last_cross_21
@@ -483,7 +486,7 @@ pub fn compute_spreads(
                 let structural_spread =
                     (if is_dir_1_over_2 { ema_12 } else { ema_21 }).max(0.0) + close_cross_cost;
 
-                let has_structural_spread = (now_f64 - last_cross) > 86000.0;
+                let has_structural_spread = tau_valid && (now_f64 - last_cross) > 86000.0;
 
                 let stamp = data_a.last_updated.min(data_b.last_updated) as f64;
                 let observed_qualifies = match first_seen_map.get_mut(&ema_key) {
@@ -499,7 +502,7 @@ pub fn compute_spreads(
                 if observed_qualifies && !already_verified {
                     verified.insert(ema_key.clone());
                 }
-                let is_verified = already_verified || observed_qualifies;
+                let is_verified = tau_valid && (already_verified || observed_qualifies);
 
                 if (spread < ts.spread_threshold && !funding_watch)
                     || spread > ts.spread_max
@@ -675,6 +678,14 @@ pub fn warmup_ema_from_premiums(
             let alpha = 1.0 - (-(now - e.last_ts).max(0.0) / ts.ema_tau_secs).exp();
             e.ema_12 += alpha * (live.ema_12 - e.ema_12);
             e.ema_21 += alpha * (live.ema_21 - e.ema_21);
+            // Historical candles must never resurrect a 24h regime flag that
+            // the live feed already invalidated with a recent zero crossing.
+            e.last_cross_12 = e.last_cross_12.max(live.last_cross_12);
+            e.last_cross_21 = e.last_cross_21.max(live.last_cross_21);
+            e.max_12 = e.max_12.max(live.max_12);
+            e.min_12 = e.min_12.min(live.min_12);
+            e.max_21 = e.max_21.max(live.max_21);
+            e.min_21 = e.min_21.min(live.min_21);
         }
         e.last_ts = now;
         ema_map.insert(key.clone(), e);

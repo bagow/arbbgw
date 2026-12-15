@@ -29,7 +29,7 @@ static KUCOIN_DEPTH_PREWARM_INFLIGHT: OnceLock<DashSet<String>> = OnceLock::new(
 static KUCOIN_DEPTH_PREWARM_RETRY_AFTER: OnceLock<DashMap<String, i64>> = OnceLock::new();
 static LAST_KUCOIN_DEPTH_PREWARM: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
-const FEE_TTL_MS: i64 = 3_600_000;
+const FEE_TTL_MS: i64 = super::utils::FEE_TTL_MS;
 const OPEN_ORDERS_CLEAR_TTL_MS: i64 = 5_000;
 const CANDIDATE_PREWARM_INTERVAL_MS: i64 = 1_000;
 // A single transient venue timeout should not make a short-lived pair
@@ -1196,6 +1196,41 @@ async fn enter(
             record_entry_decision(ctx, "rejected_slippage_budget");
             continue;
         }
+        // The scanner's hard-stop gate used the configured slippage ceiling,
+        // but these IOC legs only get `half` of the remaining budget. Re-price
+        // the immediate liquidation on the fresh books with the actual
+        // allowance so an entry cannot start on its own stop boundary.
+        if !s.funding_capture && p.hard_stop_percent > 0.0 {
+            let key_a = format!("{}:{}", s.exchange_a, s.pair);
+            let key_b = format!("{}:{}", s.exchange_b, s.pair);
+            let initial_net = super::scanner::initial_l2_liquidation_net_pct(
+                ctx,
+                &key_a,
+                &key_b,
+                s.is_a_higher,
+                s.target_qty_a,
+                fee_a,
+                fee_b,
+                now_ms(),
+            );
+            if !initial_net.is_some_and(|value| {
+                super::scanner_common::hard_stop_entry_is_compatible(
+                    value,
+                    p.hard_stop_percent,
+                    half,
+                )
+            }) {
+                tracing::info!(
+                    "[managed] Hard-stop preflight rejected {}: initial_net={:?}% hard_stop={:.4}% ioc_budget={:.4}%",
+                    s.pair,
+                    initial_net.map(|value| (value * 10_000.0).round() / 10_000.0),
+                    p.hard_stop_percent,
+                    half,
+                );
+                record_entry_decision(ctx, "rejected_hard_stop_l2");
+                continue;
+            }
+        }
         // Re-read local authorization immediately before reserving exposure.
         let authorized = if let Some(db) = &ctx.profiles_db {
             let profile_id = s.profile_id.clone();
@@ -1464,11 +1499,14 @@ async fn manage(
     let manual = j.close_requested(t.id).await?;
     let closing = t.state != "OPEN" || manual;
     let elapsed = now_ms() - t.created_ms;
+    // A missing deadline is a legacy/deserialization case, not evidence that a
+    // funding boundary just passed. Treating it as due would market-close a
+    // restored position on the first tick; the holding-time limit still bounds
+    // the trade.
     let funding_due = t
         .plan
         .funding_deadline_ms
-        .map(|d| now_ms() >= d)
-        .unwrap_or(true);
+        .is_some_and(|d| now_ms() >= d);
     let timed =
         t.plan.settings.max_holding_time_ms > 0 && elapsed > t.plan.settings.max_holding_time_ms;
     let (quote_a, quote_b) = (
@@ -1503,7 +1541,12 @@ async fn manage(
     let mut profit = false;
     let mut hard_stop = false;
     let mut trailing_stop = false;
+    let mut exit_net_pct: Option<f64> = None;
     if let (Some(pa), Some(pb)) = (pxa, pxb) {
+        // Both legs must have real notional: `percent` divides by leg A's
+        // entry value, so a dust/partial hedge would amplify it to ~1e12 and
+        // persist an absurd trailing peak.
+        let balanced = a.entry_value > 1e-6 && b.entry_value > 1e-6;
         let pnl = super::pnl::calculate_gross_pnl(
             s.is_a_higher,
             a.entry_price(),
@@ -1524,50 +1567,57 @@ async fn manage(
                     .fee_with_reserve(super::utils::get_exchange_fee(&o.exchange, &s.pair, 0.001, ctx))
             })
             .sum();
-        let funding_credit_pct = if s.funding_capture
-            && t.plan
-                .funding_settlement_ms
-                .is_some_and(|settlement| now_ms() >= settlement)
-        {
-            s.expected_funding_pct
+        // Expected funding is deliberately excluded from the risk percentage:
+        // it is not settled cash, it can flip sign, and adding it masked hard
+        // stops and lifted the trailing peak. Actual funding is reconciled in
+        // the journal after settlement.
+        let percent = if balanced {
+            (pnl - entry_fees - reserve) / a.entry_value.max(1e-12) * 100.0
         } else {
             0.0
         };
-        let percent = (pnl - entry_fees - reserve) / a.entry_value.max(1e-12) * 100.0
-            + funding_credit_pct;
-        let peak = j.mark_to_market(t.id, pa, pb, pnl, percent).await?;
+        if balanced {
+            exit_net_pct = Some(percent);
+        }
+        let peak = if balanced {
+            j.mark_to_market(t.id, pa, pb, pnl, percent).await?
+        } else {
+            0.0
+        };
         // TP must remain profitable at both hard IOC limits, not merely at
         // their average prices. Otherwise a multi-level book creates partial
         // closes followed by an avoidable emergency market exit.
-        if let (Some(qa), Some(qb)) = (quote_a, quote_b) {
-            let worst_pnl = super::pnl::calculate_gross_pnl(
-                s.is_a_higher,
-                a.entry_price(),
-                b.entry_price(),
-                qa.worst_price,
-                qb.worst_price,
-                a.remaining(),
-                b.remaining(),
-            )
-            .gross_pnl;
-            let worst_reserve = a.remaining()
-                * qa.worst_price
-                * super::utils::get_exchange_fee(&s.exchange_a, &s.pair, 0.001, ctx)
-                + b.remaining()
-                    * qb.worst_price
-                    * super::utils::get_exchange_fee(&s.exchange_b, &s.pair, 0.001, ctx);
-            let worst_percent =
-                (worst_pnl - entry_fees - worst_reserve) / a.entry_value.max(1e-12) * 100.0;
-            profit = worst_percent >= t.plan.settings.take_profit_percent.max(0.05);
+        if balanced {
+            if let (Some(qa), Some(qb)) = (quote_a, quote_b) {
+                let worst_pnl = super::pnl::calculate_gross_pnl(
+                    s.is_a_higher,
+                    a.entry_price(),
+                    b.entry_price(),
+                    qa.worst_price,
+                    qb.worst_price,
+                    a.remaining(),
+                    b.remaining(),
+                )
+                .gross_pnl;
+                let worst_reserve = a.remaining()
+                    * qa.worst_price
+                    * super::utils::get_exchange_fee(&s.exchange_a, &s.pair, 0.001, ctx)
+                    + b.remaining()
+                        * qb.worst_price
+                        * super::utils::get_exchange_fee(&s.exchange_b, &s.pair, 0.001, ctx);
+                let worst_percent =
+                    (worst_pnl - entry_fees - worst_reserve) / a.entry_value.max(1e-12) * 100.0;
+                profit = worst_percent >= t.plan.settings.take_profit_percent.max(0.05);
+            }
+            hard_stop = t.plan.settings.hard_stop_percent > 0.0
+                && percent <= -t.plan.settings.hard_stop_percent;
+            trailing_stop = trailing_stop_reached(
+                percent,
+                peak,
+                t.plan.settings.trailing_activation_percent,
+                t.plan.settings.trailing_stop_percent,
+            );
         }
-        hard_stop = t.plan.settings.hard_stop_percent > 0.0
-            && percent <= -t.plan.settings.hard_stop_percent;
-        trailing_stop = trailing_stop_reached(
-            percent,
-            peak,
-            t.plan.settings.trailing_activation_percent,
-            t.plan.settings.trailing_stop_percent,
-        );
     }
     if !closing && !timed && !funding_due && !profit && !hard_stop && !trailing_stop {
         return Ok(());
@@ -1648,16 +1698,32 @@ async fn manage(
     if flat {
         ctx.pair_cooldown
             .insert(s.pair.clone(), now_ms() + pair_cooldown_after_close(reason));
-    }
-    if flat && !matches!(reason, "TP" | "MANUAL_CLOSE") && a.opened + b.opened > 0.0 {
-        let n = ctx.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
-        if n >= 5 {
-            kill(
-                ctx,
-                j,
-                "Five failed/risk exits; inspect ledger before resuming".into(),
-            )
-            .await;
+        // A scheduled or profitable exit is not a failure. Counting every
+        // non-TP exit here reached the kill switch after five benign time
+        // stops or funding captures; a TP now clears the streak.
+        if reason == "TP" {
+            ctx.consecutive_failures.store(0, Ordering::Release);
+        } else {
+            let scheduled = matches!(
+                reason,
+                "MANUAL_CLOSE" | "FUNDING_CAPTURE_COMPLETE" | "FUNDING_BOUNDARY"
+            );
+            let forced_risk_exit = matches!(
+                reason,
+                "HARD_STOP" | "TRAILING_STOP" | "PARTIAL_HEDGE" | "HEDGE_UNAVAILABLE"
+            );
+            let lost_money = exit_net_pct.map_or(true, |percent| percent < 0.0);
+            if !scheduled && a.opened + b.opened > 0.0 && (forced_risk_exit || lost_money) {
+                let n = ctx.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+                if n >= 5 {
+                    kill(
+                        ctx,
+                        j,
+                        "Five failed/risk exits; inspect ledger before resuming".into(),
+                    )
+                    .await;
+                }
+            }
         }
     }
     Ok(())

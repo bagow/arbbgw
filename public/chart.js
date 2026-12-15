@@ -445,7 +445,7 @@ function renderTable() {
         const minVol = (parseFloat(currentProfile.min_volume_millions) || 0) * 1_000_000;
         filtered = filtered.filter(r => {
             if (disabled.includes(r.exchangeA) || disabled.includes(r.exchangeB)) return false;
-            if (minVol > 0 && ((r.vol_a && r.vol_a < minVol) || (r.vol_b && r.vol_b < minVol))) return false;
+            if (minVol > 0 && ((r.volA ?? 0) < minVol || (r.volB ?? 0) < minVol)) return false;
             return true;
         });
     }
@@ -454,13 +454,15 @@ function renderTable() {
     const maxSpread = (parseFloat(currentProfile?.max_entry_spread) || 100);
 
     const sorted = [...filtered]
-        .map(r => { r.l1_deviation_pct = r.spread - Math.abs(r.structural_spread || 0); return r; })
-        .filter(r => r.l1_deviation_pct >= minCandidateDeviation && r.l1_deviation_pct <= maxSpread)
+        // Mirror the engine: admission is decided on the raw directional
+        // spread, not on the deviation from the structural baseline.
+        .map(r => { r.l1_deviation_pct = r.spread - (r.structural_spread || 0); return r; })
+        .filter(r => r.spread >= minCandidateDeviation && r.spread <= maxSpread)
         .sort((a, b) => {
             const av = a[scannerState.sortKey] ?? 0, bv = b[scannerState.sortKey] ?? 0;
             return typeof av === 'string' ? av.localeCompare(bv) * scannerState.sortDir : (av - bv) * scannerState.sortDir;
         });
-    const verifiedCount = sorted.filter(r => r.structural_verified !== false).length;
+    const verifiedCount = sorted.filter(r => r.structural_verified === true).length;
     pairCount && (pairCount.textContent = verifiedCount < sorted.length
         ? `${verifiedCount} baseline-verified / ${sorted.length} L1 candidates`
         : `${sorted.length} L1 candidates`);
@@ -473,7 +475,7 @@ function renderTable() {
         const key = rowKey(row);
         const tr = document.createElement('tr');
         if (key === scannerState.activeRowKey) tr.classList.add('active-row');
-        const isVerified = row.structural_verified !== false; // default true if missing
+        const isVerified = row.structural_verified === true; // absent field = not verified
         if (!isVerified) tr.style.opacity = '0.5';
         const sc = row.spread >= 0.5 ? 'spread--high' : row.spread >= 0.2 ? 'spread--medium' : 'spread--low';
         
@@ -1371,9 +1373,16 @@ async function loadScannerSettings(profileId = null) {
         const gRes = await authFetch(`${API_BASE}/api/trading/settings`);
         if (gRes.ok) {
             const gData = await gRes.json();
-            scannerState.threshold = parseFloat(gData.min_entry_spread) || 1;
-            scannerState.maxSpread = parseFloat(gData.max_entry_spread) || 10;
-            scannerState.refreshMs = Math.max(5, parseInt(gData.collector_interval_secs) || 5) * 1000;
+            // This route returns technical-settings rows as an array of
+            // {key,value}; reading it as an object silently forced defaults.
+            const rows = Array.isArray(gData) ? gData : [];
+            const num = key => {
+                const parsed = parseFloat(rows.find(row => row.key === key)?.value);
+                return Number.isFinite(parsed) ? parsed : null;
+            };
+            scannerState.threshold = num('min_entry_spread') ?? 1;
+            scannerState.maxSpread = num('max_entry_spread') ?? 10;
+            scannerState.refreshMs = Math.max(5, num('collector_interval_secs') ?? 5) * 1000;
             console.log(`Scanner: loaded global settings (min: ${scannerState.threshold}%)`);
         } else {
             console.warn('Scanner: global settings failed, using defaults');

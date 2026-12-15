@@ -52,8 +52,7 @@ impl OrderRequest {
             return Err("Invalid order quantity/price/specification".into());
         }
         let steps = self.quantity / self.multiplier;
-        if !steps.is_finite()
-            || (steps - steps.round()).abs() > 1e-8
+        if !contract_count_is_integral(steps)
             || (self.limit_price > 0.0
                 && bounded_price(self.limit_price, self.tick_size, self.is_buy) <= 0.0)
         {
@@ -133,6 +132,17 @@ pub fn bounded_price(price: f64, tick: f64, buy: bool) -> f64 {
     }
 }
 
+/// Contract counts are carried as f64. At ~1e9 steps the absolute error of an
+/// exact division is already ~1e-7, so a fixed 1e-8 tolerance rejects valid
+/// grids. Compare relative to the magnitude instead.
+pub fn contract_count_is_integral(steps: f64) -> bool {
+    if !steps.is_finite() {
+        return false;
+    }
+    let rounded = steps.round();
+    (steps - rounded).abs() <= 1e-12 * rounded.abs().max(1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +181,14 @@ mod tests {
         assert!(o.validate(&r).is_err());
         o.state = OrderState::Cancelled;
         assert!(o.validate(&r).is_ok());
+    }
+
+    #[test]
+    fn contract_grid_tolerance_scales_with_contract_count() {
+        assert!(contract_count_is_integral(1.0));
+        assert!(contract_count_is_integral(1_234_567_889.9999998));
+        assert!(!contract_count_is_integral(1.5));
+        assert!(!contract_count_is_integral(f64::NAN));
     }
 
     #[test]

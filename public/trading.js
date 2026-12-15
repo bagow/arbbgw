@@ -1832,11 +1832,67 @@ function formatCloseReasonInfo(t) {
             desc: 'При попытке закрытия одна из ног не была обнаружена в открытых позициях биржи.'
         };
     }
-    if (r === 'MANUAL') {
+    if (r === 'MANUAL' || r === 'MANUAL_CLOSE') {
         return {
             label: '👤 Вручную',
             badgeClass: 'badge-neutral',
             desc: 'Позиция закрыта пользователем вручную.'
+        };
+    }
+    if (r === 'HARD_STOP') {
+        return {
+            label: '🛑 Хард-стоп',
+            badgeClass: 'badge-short',
+            desc: 'Убыток позиции достиг жёсткого лимита — экстренное закрытие.'
+        };
+    }
+    if (r === 'TRAILING_STOP') {
+        return {
+            label: '📉 Трейлинг-стоп',
+            badgeClass: 'badge-short',
+            desc: 'Цена откатилась от пика прибыли на величину трейлинг-дистанции.'
+        };
+    }
+    if (r === 'FUNDING_BOUNDARY') {
+        return {
+            label: '⏳ Funding-граница',
+            badgeClass: 'badge-neutral',
+            desc: 'Закрытие перед ближайшим расчётом funding, чтобы не платить его.'
+        };
+    }
+    if (r === 'FUNDING_CAPTURE_COMPLETE') {
+        return {
+            label: '💰 Funding захвачен',
+            badgeClass: 'badge-long',
+            desc: 'Позиция удержана через расчёт funding и закрыта после выплаты.'
+        };
+    }
+    if (r === 'ENTRY_UNFILLED') {
+        return {
+            label: '⚪ Вход не исполнен',
+            badgeClass: 'badge-neutral',
+            desc: 'Ни одна нога не заполнилась — сделка отменена без риска.'
+        };
+    }
+    if (r === 'PARTIAL_HEDGE') {
+        return {
+            label: '⚠️ Частичный хедж',
+            badgeClass: 'badge-short',
+            desc: 'Ноги исполнились несимметрично — остаток нейтрализуется закрытием.'
+        };
+    }
+    if (r === 'INTERRUPTED_ENTRY') {
+        return {
+            label: '⚠️ Вход прерван',
+            badgeClass: 'badge-neutral',
+            desc: 'Вход не завершён (состояние восстановлено супервизором).'
+        };
+    }
+    if (r === 'EXPOSURE_MISMATCH') {
+        return {
+            label: '⚠️ Расхождение с биржей',
+            badgeClass: 'badge-short',
+            desc: 'Позиция в журнале не совпала с реальной позицией на бирже.'
         };
     }
     return {
@@ -1901,7 +1957,7 @@ function renderHistoryTable(profileId, history) {
                             ${t.close_error ? `<div class="td-line" style="color:var(--red);font-size:0.72rem;margin-top:2px;"><span>Ошибка:</span> <strong style="word-break:break-all;">${t.close_error}</strong></div>` : ''}
                             <div style="margin-top:10px;">
                                 <button type="button" class="trading-save-btn outline-btn" style="margin:0;width:100%;padding:8px;font-size:12px;" 
-                                    onclick='openModal({pair:"${t.pair}",exchangeA:"${t.exchange_a}",exchangeB:"${t.exchange_b}",priceA:${t.price_a},priceB:${t.price_b},spread:${t.entry_spread},volA:0,volB:0,direction:"${t.direction}",entryTime:${t.entry_time},exitTime:${t.exit_time}})'>📊 View Chart</button>
+                                    onclick='openModal({pair:"${t.pair}",exchangeA:"${t.exchange_a}",exchangeB:"${t.exchange_b}",priceA:${t.entry_price_a},priceB:${t.entry_price_b},spread:${t.entry_spread},volA:0,volB:0,direction:"${t.direction}",entryTime:${t.entry_time},exitTime:${t.exit_time}})'>📊 View Chart</button>
                             </div>
                         </div>
                     </div>

@@ -233,7 +233,7 @@ impl ExchangeConnector for KucoinConnector {
         )
         .await;
         let n = r.quantity / r.multiplier;
-        if (n - n.round()).abs() > 1e-8 {
+        if !crate::engine::orders::contract_count_is_integral(n) {
             return Err("Off-grid KuCoin quantity".into());
         }
         let mut body = json!({"clientOid":r.client_id,"symbol":managed_kucoin_symbol(&r.pair),"side":if r.is_buy{"buy"}else{"sell"},"type":if r.limit_price>0.0{"limit"}else{"market"},"size":n.round() as i64,"leverage":r.leverage.to_string(),"marginMode":"CROSS","reduceOnly":r.reduce_only});

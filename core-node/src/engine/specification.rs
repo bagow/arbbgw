@@ -101,8 +101,7 @@ impl Specification {
             && quantity * price >= self.min_notional
             && (step - self.quantity_step).abs() <= self.quantity_step * 1e-9
             && (tick - self.price_tick).abs() <= self.price_tick * 1e-9
-            && (quantity / self.quantity_step - (quantity / self.quantity_step).round()).abs()
-                <= 1e-8
+            && super::orders::contract_count_is_integral(quantity / self.quantity_step)
     }
 }
 #[cfg(test)]

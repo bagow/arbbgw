@@ -326,8 +326,8 @@ pub async fn handle_get_unified(
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, f64>(2)?,
-                r.get::<_, f64>(3)?,
+                r.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
+                r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
             ))
         }).map(|iter| iter.filter_map(|r| r.ok()).collect::<Vec<_>>()).unwrap_or_default();
 
@@ -532,12 +532,16 @@ pub async fn handle_get_unified(
         .unwrap_or_else(|| "real".into());
     let trade_db = state.real_db.clone();
 
+    // Active and history rows belong to the selected profile. Without the
+    // filter every tab showed the same global list, including other owners'
+    // trades, while the stats beside it were per-profile.
+    let active_pid = pid.clone();
     let active_trades = trade_db
-        .call(|conn| {
+        .call(move |conn| {
             let mut stmt =
-                conn.prepare("SELECT * FROM trades WHERE status IN ('ENTRY','RECONCILING','OPEN','CLOSING') ORDER BY entry_time DESC")?;
+                conn.prepare("SELECT * FROM trades WHERE status IN ('ENTRY','RECONCILING','OPEN','CLOSING') AND profile_id=? ORDER BY entry_time DESC")?;
             let items: Vec<_> = stmt
-                .query_map([], row_to_trade)?
+                .query_map([active_pid], row_to_trade)?
                 .filter_map(|r| r.ok())
                 .collect();
             Ok(items)
@@ -598,13 +602,14 @@ pub async fn handle_get_unified(
         })
         .collect();
 
+    let history_pid = pid.clone();
     let history_trades_raw = trade_db
-        .call(|conn| {
+        .call(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT * FROM trades WHERE status='CLOSED' ORDER BY exit_time DESC LIMIT 50",
+                "SELECT * FROM trades WHERE status='CLOSED' AND profile_id=? ORDER BY exit_time DESC LIMIT 50",
             )?;
             let items: Vec<_> = stmt
-                .query_map([], row_to_trade)?
+                .query_map([history_pid], row_to_trade)?
                 .filter_map(|r| {
                     if let Err(e) = &r {
                         tracing::error!("row_to_trade parse error: {:?}", e);

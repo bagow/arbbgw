@@ -89,7 +89,13 @@ pub fn symbols_match(a: &str, b: &str) -> bool {
 // value before that pair-specific request completes.
 const KUCOIN_TAKER_FEE_FALLBACK: f64 = 0.0006;
 
+/// Lifetime of a cached taker-fee rate. A stale rate silently changes the
+/// round-trip break-even, so readers must enforce this too, not only the
+/// candidate-preflight writer.
+pub const FEE_TTL_MS: i64 = 3_600_000;
+
 /// Get cached taker fee rate for an exchange (as fraction, e.g. 0.0005 = 0.05%).
+/// Falls back when the cached value is missing, stale, or implausible.
 pub fn get_exchange_fee(
     exchange: &str,
     pair: &str,
@@ -101,11 +107,20 @@ pub fn get_exchange_fee(
     } else {
         default_fee
     };
+    let key = exchange_pair_key(exchange, pair);
+    let now = now_ms();
+    let fresh = e_ctx
+        .fee_updated_ms
+        .get(&key)
+        .is_some_and(|stamp| now >= *stamp && now - *stamp <= FEE_TTL_MS);
+    if !fresh {
+        return fallback;
+    }
     e_ctx
         .fee_rates
-        .get(&exchange_pair_key(exchange, pair))
+        .get(&key)
         .map(|v| *v)
-        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 0.1)
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 0.01)
         .unwrap_or(fallback)
 }
 
@@ -237,7 +252,14 @@ mod tests {
         assert_eq!(get_exchange_fee("kucoin", "BTCUSDT", 0.0005, &ctx), 0.0006);
 
         ctx.fee_rates.insert("kucoin:BTCUSDT".into(), 0.0004);
+        // A rate without a timestamp is not authoritative.
+        assert_eq!(get_exchange_fee("kucoin", "BTCUSDT", 0.0005, &ctx), 0.0006);
+        ctx.fee_updated_ms.insert("kucoin:BTCUSDT".into(), now_ms());
         assert_eq!(get_exchange_fee("kucoin", "BTCUSDT", 0.0005, &ctx), 0.0004);
+        // Stale evidence falls back instead of silently lowering break-even.
+        ctx.fee_updated_ms
+            .insert("kucoin:BTCUSDT".into(), now_ms() - FEE_TTL_MS - 1);
+        assert_eq!(get_exchange_fee("kucoin", "BTCUSDT", 0.0005, &ctx), 0.0006);
     }
 
     #[test]

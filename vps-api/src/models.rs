@@ -48,6 +48,10 @@ pub struct SpreadRow {
     pub direction: String,
     #[serde(default)]
     pub has_structural_spread: bool,
+    /// Kept so the dashboard can tell verified baselines from warming ones;
+    /// dropping it made every ingested row look verified.
+    #[serde(default)]
+    pub structural_verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
