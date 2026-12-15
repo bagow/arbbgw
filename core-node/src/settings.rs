@@ -223,6 +223,15 @@ pub fn spawn_all_settings_refresher(
                             .store(0, std::sync::atomic::Ordering::Release);
                         // Clear all exchange cooldowns so trading resumes immediately
                         ctx.exchange_cooldown.clear();
+                        let _ = db
+                            .call(|c| {
+                                c.execute(
+                                    "DELETE FROM server_cache WHERE key='kill_switch_reason'",
+                                    [],
+                                )?;
+                                Ok(())
+                            })
+                            .await;
                         tracing::info!("[settings] ✅ KILL-SWITCH RESET by user via frontend Resume button. Engine resumed.");
                     }
                     KillSyncAction::None => {}

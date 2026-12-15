@@ -100,7 +100,9 @@ impl Journal {
         let max = plan.settings.max_active_trades;
         let daily_limit = plan.settings.daily_loss_limit_usdt;
         let exposure_limit = plan.settings.max_total_exposure_usdt;
-        let day_start = now - now.rem_euclid(86_400_000);
+        // Rolling 24h instead of a UTC calendar day: a loss just before
+        // midnight must not reset the budget at midnight.
+        let loss_window_start = now - 86_400_000;
         let pair_loss_start = now - PAIR_LOSS_QUARANTINE_MS;
         Ok(self.db.call(move |c| {
             let tx=c.transaction()?;
@@ -108,10 +110,13 @@ impl Journal {
             let same:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND pair=?",[&s.pair],|r|r.get(0))?;
             let unresolved:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status IN ('ENTRY','RECONCILING')",[],|r|r.get(0))?;
             let active_exposure:f64=tx.query_row("SELECT COALESCE(SUM(volume),0) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND profile_id=?",[&s.profile_id],|r|r.get(0))?;
-            let daily_pnl:f64=tx.query_row("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND profile_id=? AND exit_time>=?",params![s.profile_id,day_start],|r|r.get(0))?;
+            let daily_pnl:f64=tx.query_row("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND profile_id=? AND exit_time>=?",params![s.profile_id,loss_window_start],|r|r.get(0))?;
+            // Open positions can already be carrying a loss: reserve it so the
+            // budget is not spent twice.
+            let reserved_loss:f64=tx.query_row("SELECT COALESCE(SUM(MIN(COALESCE(current_net_estimate,0),0)),0) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND profile_id=?",[&s.profile_id],|r|r.get(0))?;
             let recent_pair_losses:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND pair=? AND pnl<0 AND exit_time>=? AND strategy_revision=?",params![s.pair,pair_loss_start,RISK_STRATEGY_REVISION],|r|r.get(0))?;
             let unsettled:i64=tx.query_row("SELECT COUNT(*) FROM trades t JOIN execution_plans p ON p.trade_id=t.id WHERE t.status='CLOSED' AND t.accounting_status!='VERIFIED' AND t.profile_id=?",[&s.profile_id],|r|r.get(0))?;
-            let loss_blocked=daily_limit>0.0 && daily_pnl<=-daily_limit;
+            let loss_blocked=daily_limit>0.0 && daily_pnl+reserved_loss<=-daily_limit;
             let pair_loss_blocked=recent_pair_losses>=PAIR_LOSS_QUARANTINE_THRESHOLD;
             let exposure_blocked=exposure_limit>0.0 && active_exposure+s.actual_vol_a_usd>exposure_limit+1e-9;
             if same>0 || blocked>=max || unresolved>0 || unsettled>0 || loss_blocked || pair_loss_blocked || exposure_blocked {return Ok(None);}
@@ -156,7 +161,9 @@ impl Journal {
         let max = plan.settings.max_active_trades;
         let daily_limit = plan.settings.daily_loss_limit_usdt;
         let exposure_limit = plan.settings.max_total_exposure_usdt;
-        let day_start = now - now.rem_euclid(86_400_000);
+        // Rolling 24h instead of a UTC calendar day: a loss just before
+        // midnight must not reset the budget at midnight.
+        let loss_window_start = now - 86_400_000;
         let pair_loss_start = now - PAIR_LOSS_QUARANTINE_MS;
         // Mirrors `accounting_due`'s retry horizon: after this period the
         // engine has already stopped attempting to verify the trade, so
@@ -168,7 +175,10 @@ impl Journal {
             let same:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND pair=?",[&s.pair],|r|r.get(0))?;
             let unresolved:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status IN ('ENTRY','RECONCILING')",[],|r|r.get(0))?;
             let active_exposure:f64=tx.query_row("SELECT COALESCE(SUM(volume),0) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND profile_id=?",[&s.profile_id],|r|r.get(0))?;
-            let daily_pnl:f64=tx.query_row("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND profile_id=? AND exit_time>=?",params![s.profile_id,day_start],|r|r.get(0))?;
+            let daily_pnl:f64=tx.query_row("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND profile_id=? AND exit_time>=?",params![s.profile_id,loss_window_start],|r|r.get(0))?;
+            // Open positions can already be carrying a loss: reserve it so the
+            // budget is not spent twice.
+            let reserved_loss:f64=tx.query_row("SELECT COALESCE(SUM(MIN(COALESCE(current_net_estimate,0),0)),0) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND profile_id=?",[&s.profile_id],|r|r.get(0))?;
             let recent_pair_losses:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND pair=? AND pnl<0 AND exit_time>=? AND strategy_revision=?",params![s.pair,pair_loss_start,RISK_STRATEGY_REVISION],|r|r.get(0))?;
             let unsettled:i64=tx.query_row("SELECT COUNT(*) FROM trades t JOIN execution_plans p ON p.trade_id=t.id WHERE t.status='CLOSED' AND t.accounting_status!='VERIFIED' AND t.profile_id=? AND COALESCE(t.exit_time,t.entry_time)>?",params![s.profile_id,accounting_horizon_start],|r|r.get(0))?;
             let abandoned:i64=tx.query_row("SELECT COUNT(*) FROM trades t JOIN execution_plans p ON p.trade_id=t.id WHERE t.status='CLOSED' AND t.accounting_status!='VERIFIED' AND t.profile_id=? AND COALESCE(t.exit_time,t.entry_time)<=?",params![s.profile_id,accounting_horizon_start],|r|r.get(0))?;
@@ -179,7 +189,7 @@ impl Journal {
                     tracing::warn!("[journal] {} closed trade(s) for profile {} exceeded the 7-day accounting horizon; they no longer block entries but their PnL stays unverified",abandoned,s.profile_id);
                 }
             }
-            if daily_limit>0.0 && daily_pnl<=-daily_limit { return Ok(EntryReservation::DailyLossLimit(daily_pnl)); }
+            if daily_limit>0.0 && daily_pnl+reserved_loss<=-daily_limit { return Ok(EntryReservation::DailyLossLimit(daily_pnl+reserved_loss)); }
             if recent_pair_losses>=PAIR_LOSS_QUARANTINE_THRESHOLD { return Ok(EntryReservation::PairLossQuarantine(recent_pair_losses)); }
             let exposure_blocked=exposure_limit>0.0 && active_exposure+s.actual_vol_a_usd>exposure_limit+1e-9;
             if same>0 || blocked>=max || unresolved>0 || unsettled>0 || exposure_blocked { return Ok(EntryReservation::Rejected); }

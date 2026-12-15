@@ -134,9 +134,16 @@ fn record_entry_decision(ctx: &EngineContext, decision: &'static str) {
 pub async fn kill(ctx: &EngineContext, j: &Journal, reason: String) {
     ctx.is_killed.store(true, Ordering::Release);
     tracing::error!("[managed] NEW ENTRIES HALTED: {}", reason);
+    let persisted_reason = reason.clone();
     let _ = j.alert("execution_integrity".into(), reason).await;
     if let Some(db) = &ctx.profiles_db {
-        if let Err(e)=db.call(|c|{c.execute("INSERT INTO server_cache(key,value,expires_at) VALUES('kill_switch_active','1',0) ON CONFLICT(key) DO UPDATE SET value='1'",[])?;Ok(())}).await {tracing::error!("Cannot persist kill switch: {}",e);}
+        if let Err(e)=db.call(move |c|{
+            c.execute("INSERT INTO server_cache(key,value,expires_at) VALUES('kill_switch_active','1',0) ON CONFLICT(key) DO UPDATE SET value='1'",[])?;
+            // Keep the cause next to the flag: an operator resuming hours later
+            // must not have to reconstruct it from the journal.
+            c.execute("INSERT INTO server_cache(key,value,expires_at) VALUES('kill_switch_reason',?,0) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&persisted_reason])?;
+            Ok(())
+        }).await {tracing::error!("Cannot persist kill switch: {}",e);}
     }
 }
 
