@@ -75,7 +75,8 @@ fn l1_lot_is_profile_compatible(
     multiplier_b: f64,
     volume_tolerance_pct: f64,
 ) -> bool {
-    let is_a_higher = row.direction.starts_with(&row.exchange_a);
+    let is_a_higher =
+        engine::scanner_common::direction_starts_at(&row.direction, &row.exchange_a);
     let entry_a = if is_a_higher { row.bid_a } else { row.ask_a };
     let entry_b = if is_a_higher { row.ask_b } else { row.bid_b };
     engine::scanner_common::compute_lot_size(
@@ -270,8 +271,9 @@ fn funding_capture_watch_matches(
     let configured_volume = profile.min_volume_millions * 1_000_000.0;
     profile.is_active
         && profile.strategy_type == "ema"
-        && profile.max_holding_time_ms
-            > engine::funding_guard::CAPTURE_EXIT_DELAY_MS + 60_000
+        && (profile.max_holding_time_ms == 0
+            || profile.max_holding_time_ms
+                > engine::funding_guard::CAPTURE_EXIT_DELAY_MS + 60_000)
         && !profile.disabled_exchanges.contains(&row.exchange_a)
         && !profile.disabled_exchanges.contains(&row.exchange_b)
         && row.spread.is_finite()

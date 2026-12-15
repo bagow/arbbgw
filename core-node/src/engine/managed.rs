@@ -57,6 +57,11 @@ const ENTRY_WIDENING_EPSILON_PCT: f64 = 0.000001;
 /// order.
 const ORDER_RECONCILE_INTERVAL_MS: i64 = 250;
 static LAST_ORDER_RECONCILE: OnceLock<DashMap<String, i64>> = OnceLock::new();
+/// trade_id -> first ms at which a CLOSING trade could not be flattened.
+/// A close order that the exchange rejects or cannot size keeps the ledger
+/// exposure forever; surface it instead of looping silently.
+static EXIT_STALL_SINCE: OnceLock<DashMap<i64, i64>> = OnceLock::new();
+const EXIT_STALL_KILL_MS: i64 = 120_000;
 
 pub fn binance_depth_rest_fallback_metrics() -> (u64, u64) {
     (
@@ -66,7 +71,10 @@ pub fn binance_depth_rest_fallback_metrics() -> (u64, u64) {
 }
 
 fn pair_cooldown_after_close(reason: &str) -> i64 {
-    if matches!(reason, "TP" | "MANUAL_CLOSE" | "FUNDING_CAPTURE_COMPLETE") {
+    if matches!(
+        reason,
+        "TP" | "MANUAL_CLOSE" | "FUNDING_CAPTURE_COMPLETE" | "FUNDING_BOUNDARY"
+    ) {
         NORMAL_EXIT_PAIR_COOLDOWN_MS
     } else {
         RISK_EXIT_PAIR_COOLDOWN_MS
@@ -1608,9 +1616,15 @@ async fn manage(
                 let worst_percent =
                     (worst_pnl - entry_fees - worst_reserve) / a.entry_value.max(1e-12) * 100.0;
                 profit = worst_percent >= t.plan.settings.take_profit_percent.max(0.05);
+                // The stop must bound the loss at the IOC limit, not at the
+                // better average price; otherwise it can be exceeded before it
+                // fires and the emergency exit realizes even more.
+                hard_stop = t.plan.settings.hard_stop_percent > 0.0
+                    && worst_percent <= -t.plan.settings.hard_stop_percent;
+            } else {
+                hard_stop = t.plan.settings.hard_stop_percent > 0.0
+                    && percent <= -t.plan.settings.hard_stop_percent;
             }
-            hard_stop = t.plan.settings.hard_stop_percent > 0.0
-                && percent <= -t.plan.settings.hard_stop_percent;
             trailing_stop = trailing_stop_reached(
                 percent,
                 peak,
@@ -1696,8 +1710,13 @@ async fn manage(
         && aggregate(&updated, "B").remaining() <= 1e-9
         && updated.iter().all(|o| o.observation.state.terminal());
     if flat {
-        ctx.pair_cooldown
-            .insert(s.pair.clone(), now_ms() + pair_cooldown_after_close(reason));
+        EXIT_STALL_SINCE.get_or_init(DashMap::new).remove(&t.id);
+        // Nothing was ever at risk (e.g. the entry never filled): no reason to
+        // quarantine the pair.
+        if a.opened + b.opened > 0.0 {
+            ctx.pair_cooldown
+                .insert(s.pair.clone(), now_ms() + pair_cooldown_after_close(reason));
+        }
         // A scheduled or profitable exit is not a failure. Counting every
         // non-TP exit here reached the kill switch after five benign time
         // stops or funding captures; a TP now clears the streak.
@@ -1725,6 +1744,27 @@ async fn manage(
                 }
             }
         }
+    } else {
+        // Not flat after a close attempt: if this persists, the exchange and
+        // the ledger disagree (rejected reduce-only, residual below min size,
+        // or a position closed externally). Halt entries so an operator
+        // reconciles instead of looping silently forever.
+        let since = *EXIT_STALL_SINCE
+            .get_or_init(DashMap::new)
+            .entry(t.id)
+            .or_insert_with(now_ms);
+        if now_ms() - since >= EXIT_STALL_KILL_MS && !ctx.is_killed.load(Ordering::Acquire) {
+            kill(
+                ctx,
+                j,
+                format!(
+                    "Trade {} cannot be flattened for {}s; ledger and exchange disagree",
+                    t.id,
+                    (now_ms() - since) / 1000
+                ),
+            )
+            .await;
+        }
     }
     Ok(())
 }
@@ -1750,6 +1790,7 @@ mod transport_tests {
         assert_eq!(pair_cooldown_after_close("TP"), 60_000);
         assert_eq!(pair_cooldown_after_close("MANUAL_CLOSE"), 60_000);
         assert_eq!(pair_cooldown_after_close("FUNDING_CAPTURE_COMPLETE"), 60_000);
+        assert_eq!(pair_cooldown_after_close("FUNDING_BOUNDARY"), 60_000);
         assert_eq!(pair_cooldown_after_close("HARD_STOP"), 1_800_000);
         assert_eq!(pair_cooldown_after_close("HEDGE_UNAVAILABLE"), 1_800_000);
     }

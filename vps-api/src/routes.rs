@@ -262,54 +262,34 @@ pub async fn handle_get_unified(
         None => return json_err(StatusCode::UNAUTHORIZED, "Unauthorized"),
     };
 
-    // 1. Get Snapshot and Exchange Maps
-    let snapshot = state
+    // 1. Get Snapshot and Exchange Maps in one DB round trip: they are read on
+    // every dashboard poll and the connection serves one call at a time.
+    let (snapshot, exchanges_raw) = state
         .db
         .call(|conn| {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            let row: Result<(String, i64), rusqlite::Error> = conn.query_row(
-                "SELECT value, COALESCE(expires_at,0) FROM server_cache WHERE key = 'snapshot'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            );
-            // An expired cache row means the collector stopped publishing;
-            // serving it forever would show a frozen market as if it were live.
-            let val: serde_json::Value = match row {
-                Ok((v, expires)) if expires == 0 || expires > now => {
-                    serde_json::from_str(&v).unwrap_or(json!({}))
+            let read = |key: &str| -> serde_json::Value {
+                let row: Result<(String, i64), rusqlite::Error> = conn.query_row(
+                    "SELECT value, COALESCE(expires_at,0) FROM server_cache WHERE key = ?1",
+                    [key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                );
+                // An expired cache row means the collector stopped publishing;
+                // serving it forever would show a frozen market as live.
+                match row {
+                    Ok((v, expires)) if expires == 0 || expires > now => {
+                        serde_json::from_str(&v).unwrap_or(json!({}))
+                    }
+                    _ => json!({}),
                 }
-                _ => json!({}),
             };
-            Ok::<serde_json::Value, tokio_rusqlite::Error>(val)
+            Ok::<_, tokio_rusqlite::Error>((read("snapshot"), read("exchange_maps")))
         })
         .await
-        .unwrap_or(json!({}));
-
-    let exchanges_raw = state
-        .db
-        .call(|conn| {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let row: Result<(String, i64), rusqlite::Error> = conn.query_row(
-                "SELECT value, COALESCE(expires_at,0) FROM server_cache WHERE key = 'exchange_maps'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            );
-            let val: serde_json::Value = match row {
-                Ok((v, expires)) if expires == 0 || expires > now => {
-                    serde_json::from_str(&v).unwrap_or(json!({}))
-                }
-                _ => json!({}),
-            };
-            Ok::<serde_json::Value, tokio_rusqlite::Error>(val)
-        })
-        .await
-        .unwrap_or(json!({}));
+        .unwrap_or((json!({}), json!({})));
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

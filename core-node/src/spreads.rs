@@ -566,7 +566,7 @@ pub fn compute_spreads(
                     d.bid > 0.0
                         && d.ask > 0.0
                         && (d.last_updated == 0
-                            || now_secs.saturating_sub(d.last_updated) <= ts.stale_secs)
+                            || now_secs.saturating_sub(d.last_updated) <= max_stale as u64)
                 })
                 .count();
             ex_fresh.push((name.as_str(), fresh, total));
@@ -591,7 +591,7 @@ pub fn compute_spreads(
             cnt_passed,
             min_vol_m,
             ts.spread_threshold,
-            ts.stale_secs,
+            max_stale,
         );
         tracing::info!("[spreads] FRESH: {}", ex_summary);
     }

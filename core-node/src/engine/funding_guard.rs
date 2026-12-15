@@ -113,12 +113,18 @@ pub fn capture_window(
     let first = next_a.min(next_b);
     let settlement = next_a.max(next_b);
     let exit = settlement.checked_add(CAPTURE_EXIT_DELAY_MS)?;
-    (max_holding_ms > CAPTURE_EXIT_DELAY_MS
-        && first > now + CAPTURE_MIN_LEAD_MS
+    // max_holding_ms == 0 means "no holding limit" elsewhere; it must not
+    // silently disable funding capture.
+    let holding_ok = if max_holding_ms == 0 {
+        true
+    } else {
+        max_holding_ms > CAPTURE_EXIT_DELAY_MS && exit - now <= max_holding_ms
+    };
+    (first > now + CAPTURE_MIN_LEAD_MS
         && settlement <= now + CAPTURE_MAX_LEAD_MS
         && next_a.abs_diff(next_b) <= CAPTURE_MAX_SETTLEMENT_SKEW_MS as u64
         && exit > now
-        && exit - now <= max_holding_ms)
+        && holding_ok)
         .then_some((settlement, exit))
 }
 
@@ -269,6 +275,11 @@ mod tests {
         assert_eq!(capture_window(60_000, 60_000, 0, 700_000), None);
         assert_eq!(capture_window(300_001, 300_001, 0, 700_000), None);
         assert_eq!(capture_window(240_000, 240_000, 0, 240_000), None);
+        // Zero means "no holding limit", not "capture disabled".
+        assert_eq!(
+            capture_window(240_000, 240_030, 0, 0),
+            Some((240_030, 270_030)),
+        );
     }
 
     #[test]

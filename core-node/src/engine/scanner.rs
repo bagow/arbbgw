@@ -385,7 +385,8 @@ pub fn generate_signals(
         let key_a = format!("{}:{}", row.exchange_a, row.pair);
         let key_b = format!("{}:{}", row.exchange_b, row.pair);
 
-        let is_a_higher = row.direction.starts_with(&row.exchange_a);
+        let is_a_higher =
+            crate::engine::scanner_common::direction_starts_at(&row.direction, &row.exchange_a);
         let entry_a = if is_a_higher { row.bid_a } else { row.ask_a };
 
         // Check if this spread is worth diagnosing (ordinary EMA window or a

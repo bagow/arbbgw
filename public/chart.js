@@ -678,6 +678,16 @@ function clearCharts() {
     if (legendDyn) legendDyn.innerHTML = '';
 }
 
+// Wheel and drag events can arrive far faster than a frame; coalesce redraws
+// so panning/zooming does one SVG rebuild per animation frame at most.
+let pendingChartFrame = null;
+function scheduleChartDraw() {
+    if (pendingChartFrame !== null) return;
+    pendingChartFrame = requestAnimationFrame(() => {
+        pendingChartFrame = null;
+        drawCharts();
+    });
+}
 function drawCharts() {
     const klines = scannerState.klines;
     const live = scannerState.liveTicks;
@@ -1166,7 +1176,7 @@ function handleChartZoom(e) {
     scannerState.visibleMinT = focalTime - newSpan * ratio;
     scannerState.visibleMaxT = focalTime + newSpan * (1 - ratio);
     
-    drawCharts();
+    scheduleChartDraw();
 }
 
 function handleChartPanStart(e) {
@@ -1192,7 +1202,7 @@ function handleChartPanMove(e) {
     scannerState.visibleMinT += dt;
     scannerState.visibleMaxT += dt;
     
-    drawCharts();
+    scheduleChartDraw();
     
     // If we've panned within 20% of the left edge, load more history
     const visibleEx = Object.keys(scannerState.klines).filter(ex => !scannerState.hiddenExchanges.has(ex));

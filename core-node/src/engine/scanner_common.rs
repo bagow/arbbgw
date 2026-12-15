@@ -41,12 +41,21 @@ pub fn directional_funding_edge_pct(
     {
         return None;
     }
-    let edge = if direction.starts_with(exchange_a) {
+    let edge = if direction_starts_at(direction, exchange_a) {
         funding_a - funding_b
     } else {
         funding_b - funding_a
     } * 100.0;
     edge.is_finite().then_some(edge)
+}
+
+/// Exact first-venue test for `"A>B"` direction strings. `starts_with` would
+/// misclassify if one venue name were ever a prefix of another.
+pub fn direction_starts_at(direction: &str, exchange: &str) -> bool {
+    direction
+        .split('>')
+        .next()
+        .is_some_and(|first| first == exchange)
 }
 
 pub fn conservative_funding_credit_pct(edge_pct: f64) -> Option<f64> {

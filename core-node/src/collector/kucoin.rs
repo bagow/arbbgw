@@ -70,9 +70,12 @@ pub(crate) fn ticker_source_ms(pair: &str) -> Option<i64> {
 
 /// Entry must never silently fall back to the 100 ms Classic depth stream.
 pub fn pro_depth_is_fresh(pair: &str, now_ms: i64) -> bool {
-    pro_depth_updates()
-        .get(pair)
-        .is_some_and(|updated| (0..=750).contains(&now_ms.saturating_sub(*updated)))
+    pro_depth_updates().get(pair).is_some_and(|updated| {
+        // Same tolerance as the publisher (`pro_book_update_ms`): a future
+        // exchange timestamp accepted there must not be rejected here, or
+        // the signal is guaranteed to die at the final preflight.
+        crate::engine::utils::local_timestamp_is_fresh(now_ms, *updated, 750)
+    })
 }
 
 pub fn pro_depth_snapshot_metrics() -> (u64, u64, u64, u64, u64, u64) {

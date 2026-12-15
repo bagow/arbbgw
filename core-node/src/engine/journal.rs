@@ -502,6 +502,7 @@ impl Journal {
             "FEES_PENDING"
         };
         let (id, multa, multb) = (t.id, s.mult_a, s.mult_b);
+        let (fra, frb) = (t.plan.funding_rate_a, t.plan.funding_rate_b);
         let now = super::utils::now_ms();
         let id_a = orders
             .iter()
@@ -548,7 +549,7 @@ impl Journal {
             } else {
                 (None, accounting.to_string())
             };
-            tx.execute("UPDATE trades SET status=?,entry_price_a=?,entry_price_b=?,exit_price_a=?,exit_price_b=?,opened_qty_a=?,opened_qty_b=?,closed_qty_a=?,closed_qty_b=?,contracts_a=?,contracts_b=?,volume=?,commission_cost=?,gross_pnl=?,pnl_a=?,pnl_b=?,pnl=?,accounting_status=?,exit_time=CASE WHEN ? THEN COALESCE(exit_time,?) ELSE exit_time END WHERE id=?",params![status,a.entry_price(),b.entry_price(),a.exit_price(),b.exit_price(),a.opened,b.opened,a.closed,b.closed,a.opened/multa,b.opened/multb,a.entry_value.max(b.entry_value),fees,gross,if flat {Some(pa)}else{None},if flat {Some(pb)}else{None},pnl_value,accounting_value,flat,now,id])?;tx.commit()?;Ok(())
+            tx.execute("UPDATE trades SET status=?,entry_price_a=?,entry_price_b=?,exit_price_a=?,exit_price_b=?,opened_qty_a=?,opened_qty_b=?,closed_qty_a=?,closed_qty_b=?,contracts_a=?,contracts_b=?,volume=?,commission_cost=?,gross_pnl=?,pnl_a=?,pnl_b=?,pnl=?,accounting_status=?,funding_rate_a=?,funding_rate_b=?,exit_time=CASE WHEN ? THEN COALESCE(exit_time,?) ELSE exit_time END WHERE id=?",params![status,a.entry_price(),b.entry_price(),a.exit_price(),b.exit_price(),a.opened,b.opened,a.closed,b.closed,a.opened/multa,b.opened/multb,a.entry_value.max(b.entry_value),fees,gross,if flat {Some(pa)}else{None},if flat {Some(pb)}else{None},pnl_value,accounting_value,fra,frb,flat,now,id])?;tx.commit()?;Ok(())
         }).await?;
         if status == "CLOSED" || status == "CANCELLED" {
             MARK_TO_MARKET_THROTTLE
