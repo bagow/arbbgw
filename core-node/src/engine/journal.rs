@@ -158,6 +158,10 @@ impl Journal {
         let exposure_limit = plan.settings.max_total_exposure_usdt;
         let day_start = now - now.rem_euclid(86_400_000);
         let pair_loss_start = now - PAIR_LOSS_QUARANTINE_MS;
+        // Mirrors `accounting_due`'s retry horizon: after this period the
+        // engine has already stopped attempting to verify the trade, so
+        // keeping it as a permanent entry veto only bricks the profile.
+        let accounting_horizon_start = now - 7 * 86_400_000;
         Ok(self.db.call(move |connection| {
             let tx=connection.transaction()?;
             let blocked:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND (pair=? OR profile_id=?)",params![s.pair,s.profile_id],|r|r.get(0))?;
@@ -166,7 +170,15 @@ impl Journal {
             let active_exposure:f64=tx.query_row("SELECT COALESCE(SUM(volume),0) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND profile_id=?",[&s.profile_id],|r|r.get(0))?;
             let daily_pnl:f64=tx.query_row("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND profile_id=? AND exit_time>=?",params![s.profile_id,day_start],|r|r.get(0))?;
             let recent_pair_losses:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND pair=? AND pnl<0 AND exit_time>=? AND strategy_revision=?",params![s.pair,pair_loss_start,RISK_STRATEGY_REVISION],|r|r.get(0))?;
-            let unsettled:i64=tx.query_row("SELECT COUNT(*) FROM trades t JOIN execution_plans p ON p.trade_id=t.id WHERE t.status='CLOSED' AND t.accounting_status!='VERIFIED' AND t.profile_id=?",[&s.profile_id],|r|r.get(0))?;
+            let unsettled:i64=tx.query_row("SELECT COUNT(*) FROM trades t JOIN execution_plans p ON p.trade_id=t.id WHERE t.status='CLOSED' AND t.accounting_status!='VERIFIED' AND t.profile_id=? AND COALESCE(t.exit_time,t.entry_time)>?",params![s.profile_id,accounting_horizon_start],|r|r.get(0))?;
+            let abandoned:i64=tx.query_row("SELECT COUNT(*) FROM trades t JOIN execution_plans p ON p.trade_id=t.id WHERE t.status='CLOSED' AND t.accounting_status!='VERIFIED' AND t.profile_id=? AND COALESCE(t.exit_time,t.entry_time)<=?",params![s.profile_id,accounting_horizon_start],|r|r.get(0))?;
+            if abandoned>0 {
+                static LAST_WARN: std::sync::atomic::AtomicI64=std::sync::atomic::AtomicI64::new(0);
+                let last=LAST_WARN.load(std::sync::atomic::Ordering::Relaxed);
+                if now-last>3_600_000 && LAST_WARN.compare_exchange(last,now,std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Relaxed).is_ok() {
+                    tracing::warn!("[journal] {} closed trade(s) for profile {} exceeded the 7-day accounting horizon; they no longer block entries but their PnL stays unverified",abandoned,s.profile_id);
+                }
+            }
             if daily_limit>0.0 && daily_pnl<=-daily_limit { return Ok(EntryReservation::DailyLossLimit(daily_pnl)); }
             if recent_pair_losses>=PAIR_LOSS_QUARANTINE_THRESHOLD { return Ok(EntryReservation::PairLossQuarantine(recent_pair_losses)); }
             let exposure_blocked=exposure_limit>0.0 && active_exposure+s.actual_vol_a_usd>exposure_limit+1e-9;
