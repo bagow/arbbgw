@@ -1031,7 +1031,9 @@ async fn enter(
             } else {
                 let deadline = super::funding_guard::cached_next(ctx, &s.exchange_a, &s.pair)
                     .zip(super::funding_guard::cached_next(ctx, &s.exchange_b, &s.pair))
-                    .and_then(|(a, b)| super::funding_guard::deadline(a, b, now_ms()));
+                    .and_then(|(a, b)| {
+                        super::funding_guard::deadline(a, b, now_ms(), p.max_holding_time_ms)
+                    });
                 if deadline.is_none() {
                     record_entry_decision(ctx, "rejected_funding_cache");
                     continue;
@@ -1140,7 +1142,7 @@ async fn enter(
                 super::scanner_common::funding_capture_budget(
                     initial,
                     live_funding_edge_pct,
-                    p.take_profit_percent.max(0.05),
+                    super::scanner_common::FUNDING_CAPTURE_MIN_PROFIT_PCT,
                 )
             }) {
                 Some(value) => value,
@@ -1636,6 +1638,10 @@ async fn manage(
     if !closing && !timed && !funding_due && !profit && !hard_stop && !trailing_stop {
         return Ok(());
     }
+    // Attribute the exit to the most severe trigger: a hard stop that was
+    // labelled a funding boundary got a short cooldown and no failure strike.
+    let have_exit_quotes = quote_a.is_some() && quote_b.is_some();
+    let profitable_timeout = timed && exit_net_pct.is_some_and(|percent| percent > 0.0);
     let reason = if manual {
         "MANUAL_CLOSE"
     } else if closing {
@@ -1643,24 +1649,30 @@ async fn manage(
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("INTERRUPTED_ENTRY")
+    } else if hard_stop {
+        "HARD_STOP"
+    } else if trailing_stop {
+        "TRAILING_STOP"
+    } else if profit {
+        "TP"
     } else if funding_due {
         if s.funding_capture {
             "FUNDING_CAPTURE_COMPLETE"
         } else {
             "FUNDING_BOUNDARY"
         }
-    } else if timed {
-        "TIME_STOP"
-    } else if hard_stop {
-        "HARD_STOP"
-    } else if trailing_stop {
-        "TRAILING_STOP"
     } else {
-        "TP"
+        "TIME_STOP"
     };
     j.state(t.id, "CLOSING", reason).await?;
     // Exit starts only once. Partial closes remain journaled and only residuals are submitted.
-    let emergency = closing || timed || funding_due || hard_stop || trailing_stop;
+    // A profitable timeout exits at bounded IOC prices instead of paying market
+    // slippage; everything else is an emergency.
+    let emergency = closing
+        || hard_stop
+        || trailing_stop
+        || funding_due
+        || (timed && !(profitable_timeout && have_exit_quotes));
     let mut legs = vec![
         ("A", a.remaining(), quote_a.map(|q| q.worst_price)),
         ("B", b.remaining(), quote_b.map(|q| q.worst_price)),

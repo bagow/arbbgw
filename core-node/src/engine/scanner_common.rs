@@ -14,6 +14,10 @@ pub const EXPECTED_IOC_SLIPPAGE_PER_LEG_PCT: f64 = 0.02;
 /// scarce executable-book and private-preflight capacity on. Final admission
 /// is substantially stricter and uses immediate liquidation economics.
 pub const FUNDING_CAPTURE_WATCH_EDGE_PCT: f64 = 0.10;
+/// Minimum retained profit for a funding capture. It must not inherit the EMA
+/// take-profit: a 2% EMA target would require a 2% funding edge, which does not
+/// exist, and would silently disable the only defensible positive-EV path.
+pub const FUNDING_CAPTURE_MIN_PROFIT_PCT: f64 = 0.05;
 /// Projected rates can still change before settlement and the two leg
 /// notionals are never perfectly identical. Spend only this fraction of the
 /// displayed differential when authorizing an order.

@@ -94,10 +94,14 @@ pub fn capture_watch_due(
     settlement <= now + entry_lead + CAPTURE_SCHEDULE_REFRESH_MS
 }
 
-pub fn deadline(next_a: i64, next_b: i64, now: i64) -> Option<i64> {
+pub fn deadline(next_a: i64, next_b: i64, now: i64, min_runway_ms: i64) -> Option<i64> {
     let next = next_a.min(next_b);
-    // No new exposure in the five minutes immediately before settlement.
-    (next > now + 300_000 && next <= now + 86_400_000).then_some(next - EXIT_BUFFER_MS)
+    // Do not open a position whose entire holding window fits before the
+    // settlement: it would be market-closed minutes later, paying two more
+    // taker legs for nothing.
+    let runway = min_runway_ms.clamp(300_000, 3_600_000);
+    // No new exposure in the runway immediately before settlement.
+    (next > now + runway && next <= now + 86_400_000).then_some(next - EXIT_BUFFER_MS)
 }
 
 /// A funding capture must own both legs before both settlements and must close
@@ -136,11 +140,16 @@ fn rate(value: &Value, key: &str) -> Option<f64> {
 }
 
 fn kucoin_current_cycle_rate(data: &Value) -> Option<f64> {
+    // Verified against the live API (2026-12-15): for period=1
+    // `fundingFeeRate` is the rate charged at the upcoming settlement
+    // (`lastTimeFundingRate` is the previous settled one), and
+    // `predictedFundingFeeRate` is usually null. Prefer the prediction when
+    // the venue actually publishes it.
     match data["period"].as_i64() {
         // KuCoin documents period=0 as a cross-period record that is not
         // charged in the current cycle.
         Some(0) => Some(0.0),
-        Some(1) => rate(data, "fundingFeeRate"),
+        Some(1) => rate(data, "predictedFundingFeeRate").or_else(|| rate(data, "fundingFeeRate")),
         _ => None,
     }
 }
@@ -189,6 +198,10 @@ async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> anyhow::Result
                 v["symbol"].as_str() == Some(&symbol),
                 "Funding symbol mismatch"
             );
+            // Verified against the live API (2026-12-15): `lastFundingRate`
+            // tracks the current interval estimate and differs from the last
+            // settled rate in /fapi/v1/fundingRate history. The name is
+            // misleading; do not "fix" it to the settled value.
             (v["nextFundingTime"].as_i64(), rate(&v, "lastFundingRate"))
         }
         "gate" => {
@@ -259,10 +272,14 @@ mod tests {
     use super::*;
     #[test]
     fn earliest_venue_controls_deadline_and_near_settlement_blocks_entry() {
-        assert_eq!(deadline(600_000, 900_000, 0), Some(540_000));
-        assert_eq!(deadline(300_000, 900_000, 0), None);
-        assert_eq!(deadline(600, 900_000, 0), None);
-        assert_eq!(deadline(90_000_000, 95_000_000, 0), None);
+        assert_eq!(deadline(600_000, 900_000, 0, 300_000), Some(540_000));
+        assert_eq!(deadline(300_000, 900_000, 0, 300_000), None);
+        assert_eq!(deadline(600, 900_000, 0, 300_000), None);
+        assert_eq!(deadline(90_000_000, 95_000_000, 0, 300_000), None);
+        // A long holding horizon widens the blackout: entering with only
+        // minutes left would be market-closed immediately.
+        assert_eq!(deadline(400_000, 900_000, 0, 600_000), None);
+        assert_eq!(deadline(601_000, 900_000, 0, 600_000), Some(541_000));
     }
 
     #[test]

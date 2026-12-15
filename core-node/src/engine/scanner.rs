@@ -741,7 +741,8 @@ pub fn generate_signals(
                 fee_b,
                 now,
             );
-            let minimum_capture_profit = profile.take_profit_percent.max(0.05);
+            let minimum_capture_profit =
+                crate::engine::scanner_common::FUNDING_CAPTURE_MIN_PROFIT_PCT;
             let funding_budget = capture_context.and_then(|(edge, _, _)| {
                 initial_net_pct.and_then(|initial| {
                     crate::engine::scanner_common::funding_capture_budget(
