@@ -1552,40 +1552,47 @@ async fn manage(
     let mut hard_stop = false;
     let mut trailing_stop = false;
     let mut exit_net_pct: Option<f64> = None;
-    if let (Some(pa), Some(pb)) = (pxa, pxb) {
-        // Both legs must have real notional: `percent` divides by leg A's
-        // entry value, so a dust/partial hedge would amplify it to ~1e12 and
-        // persist an absurd trailing peak.
-        let balanced = a.entry_value > 1e-6 && b.entry_value > 1e-6;
+    // Both legs must have real notional: `percent` divides by leg A's entry
+    // value, so a dust/partial hedge would amplify it to ~1e12.
+    let balanced = a.entry_value > 1e-6 && b.entry_value > 1e-6;
+    let entry_fees: f64 = orders
+        .iter()
+        .map(|o| {
+            o.observation
+                .fee_with_reserve(super::utils::get_exchange_fee(&o.exchange, &s.pair, 0.001, ctx))
+        })
+        .sum();
+    // One formula for average, worst-case and fallback valuation: gross PnL at
+    // the given exit prices minus paid fees and a fee reserve for the remainder.
+    let net_at = |price_a: f64, price_b: f64| -> (f64, f64) {
         let pnl = super::pnl::calculate_gross_pnl(
             s.is_a_higher,
             a.entry_price(),
             b.entry_price(),
-            pa,
-            pb,
+            price_a,
+            price_b,
             a.remaining(),
             b.remaining(),
         )
         .gross_pnl;
-        let reserve =
-            a.remaining() * pa * super::utils::get_exchange_fee(&s.exchange_a, &s.pair, 0.001, ctx)
-                + b.remaining() * pb * super::utils::get_exchange_fee(&s.exchange_b, &s.pair, 0.001, ctx);
-        let entry_fees: f64 = orders
-            .iter()
-            .map(|o| {
-                o.observation
-                    .fee_with_reserve(super::utils::get_exchange_fee(&o.exchange, &s.pair, 0.001, ctx))
-            })
-            .sum();
-        // Expected funding is deliberately excluded from the risk percentage:
-        // it is not settled cash, it can flip sign, and adding it masked hard
-        // stops and lifted the trailing peak. Actual funding is reconciled in
-        // the journal after settlement.
-        let percent = if balanced {
-            (pnl - entry_fees - reserve) / a.entry_value.max(1e-12) * 100.0
-        } else {
-            0.0
-        };
+        let reserve = a.remaining()
+            * price_a
+            * super::utils::get_exchange_fee(&s.exchange_a, &s.pair, 0.001, ctx)
+            + b.remaining()
+                * price_b
+                * super::utils::get_exchange_fee(&s.exchange_b, &s.pair, 0.001, ctx);
+        (
+            pnl,
+            (pnl - entry_fees - reserve) / a.entry_value.max(1e-12) * 100.0,
+        )
+    };
+    // Expected funding is deliberately excluded from the risk percentage:
+    // it is not settled cash, it can flip sign, and adding it masked hard
+    // stops and lifted the trailing peak. Actual funding is reconciled in
+    // the journal after settlement.
+    if let (Some(pa), Some(pb)) = (pxa, pxb) {
+        let (pnl, percent) = net_at(pa, pb);
+        let percent = if balanced { percent } else { 0.0 };
         if balanced {
             exit_net_pct = Some(percent);
         }
@@ -1594,29 +1601,12 @@ async fn manage(
         } else {
             0.0
         };
-        // TP must remain profitable at both hard IOC limits, not merely at
-        // their average prices. Otherwise a multi-level book creates partial
-        // closes followed by an avoidable emergency market exit.
         if balanced {
+            // TP must remain profitable at both hard IOC limits, not merely at
+            // their average prices. Otherwise a multi-level book creates partial
+            // closes followed by an avoidable emergency market exit.
             if let (Some(qa), Some(qb)) = (quote_a, quote_b) {
-                let worst_pnl = super::pnl::calculate_gross_pnl(
-                    s.is_a_higher,
-                    a.entry_price(),
-                    b.entry_price(),
-                    qa.worst_price,
-                    qb.worst_price,
-                    a.remaining(),
-                    b.remaining(),
-                )
-                .gross_pnl;
-                let worst_reserve = a.remaining()
-                    * qa.worst_price
-                    * super::utils::get_exchange_fee(&s.exchange_a, &s.pair, 0.001, ctx)
-                    + b.remaining()
-                        * qb.worst_price
-                        * super::utils::get_exchange_fee(&s.exchange_b, &s.pair, 0.001, ctx);
-                let worst_percent =
-                    (worst_pnl - entry_fees - worst_reserve) / a.entry_value.max(1e-12) * 100.0;
+                let (_, worst_percent) = net_at(qa.worst_price, qb.worst_price);
                 profit = worst_percent >= t.plan.settings.take_profit_percent.max(0.05);
                 // The stop must bound the loss at the IOC limit, not at the
                 // better average price; otherwise it can be exceeded before it
@@ -1633,6 +1623,32 @@ async fn manage(
                 t.plan.settings.trailing_activation_percent,
                 t.plan.settings.trailing_stop_percent,
             );
+        }
+    } else if balanced {
+        // Risk-only fallback from fresh top-of-book quotes when full depth is
+        // unavailable: the hard stop must not be silently disabled by a thin
+        // or stale L2 book. Never used for TP or trailing.
+        let fallback = |exchange: &str, buy: bool| -> Option<f64> {
+            let now_s = now_ms() / 1000;
+            prices.get(exchange).and_then(|map| {
+                map.get(&s.pair).and_then(|d| {
+                    let price = if buy { d.ask } else { d.bid };
+                    (d.last_updated > 0
+                        && now_s - d.last_updated as i64 <= 2
+                        && price.is_finite()
+                        && price > 0.0)
+                        .then_some(price)
+                })
+            })
+        };
+        if let (Some(pa), Some(pb)) = (
+            fallback(&s.exchange_a, s.is_a_higher),
+            fallback(&s.exchange_b, !s.is_a_higher),
+        ) {
+            let (_, percent) = net_at(pa, pb);
+            exit_net_pct = Some(percent);
+            hard_stop = t.plan.settings.hard_stop_percent > 0.0
+                && percent <= -t.plan.settings.hard_stop_percent;
         }
     }
     if !closing && !timed && !funding_due && !profit && !hard_stop && !trailing_stop {

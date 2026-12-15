@@ -212,6 +212,91 @@ class ReplayOpportunityTests(unittest.TestCase):
         sample["book_b"]["updated_ms"] = 1_700
         self.assertIsNone(replay.exit_valuation(entry, sample))
 
+    def _exit_entry(self):
+        return {
+            "route": ("TESTUSDT", "binance", "kucoin", "binance>kucoin"),
+            "recorded_ms": 1_000,
+            "entry_a": 100.0,
+            "entry_b": 100.0,
+            "quantity": 1.0,
+            "fee_a": 0.0,
+            "fee_b": 0.0,
+            "is_a_higher": True,
+        }
+
+    def _exit_sample(self, stamp, ask_a, bid_b):
+        return {
+            "recorded_ms": stamp,
+            "spread": {
+                "pair": "TESTUSDT",
+                "exchangeA": "binance",
+                "exchangeB": "kucoin",
+            },
+            "book_a": {
+                "updated_ms": stamp,
+                "bids": [[ask_a - 0.1, 2.0]],
+                "asks": [[ask_a, 2.0]],
+            },
+            "book_b": {
+                "updated_ms": stamp,
+                "bids": [[bid_b, 2.0]],
+                "asks": [[bid_b + 0.1, 2.0]],
+            },
+        }
+
+    def test_trailing_stop_gives_back_from_the_peak(self):
+        samples = [
+            self._exit_sample(1_100, 100.0, 100.20),
+            self._exit_sample(1_200, 100.0, 100.12),
+        ]
+        profile = {
+            "max_holding_time_ms": 10_000,
+            "max_book_skew_ms": 250,
+            "take_profit_percent": 5.0,
+            "hard_stop_percent": 5.0,
+            "trailing_activation_percent": 0.1,
+            "trailing_distance_percent": 0.05,
+        }
+        result = replay.simulate_exit(samples, self._exit_entry(), profile)
+        self.assertEqual(result["outcome"], "TRAILING_STOP")
+        self.assertEqual(result["exit_ms"], 1_200)
+
+    def test_time_stop_is_reported_instead_of_unresolved_when_requested(self):
+        samples = [self._exit_sample(1_200, 100.0, 99.99)]
+        base = {
+            "max_holding_time_ms": 1_000,
+            "max_book_skew_ms": 250,
+            "take_profit_percent": 5.0,
+            "hard_stop_percent": 5.0,
+        }
+        self.assertEqual(
+            replay.simulate_exit(samples, self._exit_entry(), base)["outcome"],
+            "UNRESOLVED",
+        )
+        result = replay.simulate_exit(
+            samples, self._exit_entry(), {**base, "time_stop_is_exit": True}
+        )
+        self.assertEqual(result["outcome"], "TIME_STOP")
+        self.assertEqual(result["exit_ms"], 1_200)
+
+    def test_take_profit_can_be_bounded_by_entry_headroom(self):
+        entry = self._exit_entry()
+        entry["headroom_pct"] = 0.1
+        samples = [self._exit_sample(1_100, 100.0, 100.09)]
+        profile = {
+            "max_holding_time_ms": 10_000,
+            "max_book_skew_ms": 250,
+            "take_profit_percent": 1.0,
+            "hard_stop_percent": 5.0,
+        }
+        self.assertNotEqual(
+            replay.simulate_exit(samples, entry, profile)["outcome"], "TP"
+        )
+        bounded = replay.simulate_exit(
+            samples, entry, {**profile, "tp_from_headroom": True}
+        )
+        self.assertEqual(bounded["outcome"], "TP")
+
     def test_full_book_validation_rejects_bad_deeper_level(self):
         book = {
             "updated_ms": 1_000,

@@ -743,9 +743,22 @@ def exit_valuation(entry, sample, max_book_skew_ms=MAX_EXECUTION_BOOK_SKEW_MS):
 def simulate_exit(samples, entry, profile):
     first_ms = entry["recorded_ms"]
     deadline_ms = first_ms + profile["max_holding_time_ms"]
+    hard_stop = profile["hard_stop_percent"]
+    take_profit = profile["take_profit_percent"]
+    # Optional experiment: cap TP at a fraction of the convergence the entry
+    # budget actually implies. Off by default so the baseline is unchanged.
+    if profile.get("tp_from_headroom"):
+        headroom = entry.get("headroom_pct")
+        if isinstance(headroom, (int, float)) and math.isfinite(headroom):
+            take_profit = max(0.05, min(take_profit, 0.8 * max(0.0, headroom)))
+    trailing_activation = profile.get("trailing_activation_percent") or 0.0
+    trailing_distance = profile.get("trailing_distance_percent") or 0.0
+    time_stop_is_exit = bool(profile.get("time_stop_is_exit"))
     best_pct = -math.inf
     worst_pct = math.inf
+    peak_pct = -math.inf
     last = None
+    last_stamp = None
     for sample in samples:
         stamp = sample.get("recorded_ms")
         if not isinstance(stamp, int) or stamp < first_ms:
@@ -756,10 +769,12 @@ def simulate_exit(samples, entry, profile):
         if valuation is None:
             continue
         last = valuation
+        last_stamp = stamp
         net_pct = valuation["average"]["net_pct"]
         best_pct = max(best_pct, net_pct)
         worst_pct = min(worst_pct, net_pct)
-        if valuation["worst"]["net_pct"] >= profile["take_profit_percent"]:
+        peak_pct = max(peak_pct, net_pct)
+        if valuation["worst"]["net_pct"] >= take_profit:
             return {
                 "outcome": "TP",
                 "exit_ms": stamp,
@@ -768,7 +783,7 @@ def simulate_exit(samples, entry, profile):
                 "best_pct": best_pct,
                 "worst_pct": worst_pct,
             }
-        if net_pct <= -profile["hard_stop_percent"]:
+        if net_pct <= -hard_stop:
             return {
                 "outcome": "HARD_STOP",
                 "exit_ms": stamp,
@@ -777,6 +792,28 @@ def simulate_exit(samples, entry, profile):
                 "best_pct": best_pct,
                 "worst_pct": worst_pct,
             }
+        if (
+            trailing_distance > 0
+            and peak_pct >= trailing_activation
+            and net_pct <= max(peak_pct - trailing_distance, 0.0)
+        ):
+            return {
+                "outcome": "TRAILING_STOP",
+                "exit_ms": stamp,
+                "net_pct": net_pct,
+                "net_usdt": valuation["average"]["net_usdt"],
+                "best_pct": best_pct,
+                "worst_pct": worst_pct,
+            }
+    if time_stop_is_exit and last is not None:
+        return {
+            "outcome": "TIME_STOP",
+            "exit_ms": last_stamp,
+            "net_pct": last["average"]["net_pct"],
+            "net_usdt": last["average"]["net_usdt"],
+            "best_pct": best_pct,
+            "worst_pct": worst_pct,
+        }
     return {
         "outcome": "UNRESOLVED",
         "exit_ms": None,
@@ -837,6 +874,12 @@ def summarize_evaluated(
                 "max_headroom_pct": max(row["headroom_pct"] for row in rows),
                 "max_gross_pct": max(row["gross_pct"] for row in rows),
             })
+            if (
+                profile.get("require_tp_headroom")
+                and entry["headroom_pct"] < profile["take_profit_percent"]
+            ):
+                # Experiment: the entry budget cannot reach the configured TP.
+                continue
             exit_result = simulate_exit(exit_samples(), entry, profile)
             cycles.append({
                 "pair": route[0],
@@ -971,6 +1014,11 @@ def profile_from_args(args, deviation):
         "slippage_percent": args.slippage_percent,
         "max_holding_time_ms": args.max_holding_ms,
         "max_book_skew_ms": args.max_book_skew_ms,
+        "trailing_activation_percent": args.trailing_activation,
+        "trailing_distance_percent": args.trailing_distance,
+        "tp_from_headroom": args.tp_from_headroom,
+        "require_tp_headroom": args.require_tp_headroom,
+        "time_stop_is_exit": args.time_stop_is_exit,
         "fee_overrides": fee_overrides,
     }
 
@@ -992,6 +1040,12 @@ def profile_from_run_config(config, technical, fee_overrides=None):
         "max_intra_spread_pct": float(technical["intra_spread_max_pct"]),
         "volume_tolerance_pct": float(technical["vol_tolerance_pct"]),
         "max_book_skew_ms": MAX_EXECUTION_BOOK_SKEW_MS,
+        # Optional experiment knobs; absent means the production baseline.
+        "trailing_activation_percent": float(config.get("trailing_activation_percent", 0.0)),
+        "trailing_distance_percent": float(config.get("trailing_stop_percent", 0.0)),
+        "tp_from_headroom": bool(config.get("tp_from_headroom", False)),
+        "require_tp_headroom": bool(config.get("require_tp_headroom", False)),
+        "time_stop_is_exit": bool(config.get("time_stop_is_exit", False)),
         "fee_overrides": fee_overrides or {},
         "profile_source": "run_config",
     })
@@ -1024,6 +1078,33 @@ def main():
     parser.add_argument("--slippage-percent", type=float, default=0.05)
     parser.add_argument("--max-holding-ms", type=int, default=1_800_000)
     parser.add_argument("--max-book-skew-ms", type=int, default=MAX_EXECUTION_BOOK_SKEW_MS)
+    parser.add_argument(
+        "--trailing-activation",
+        type=float,
+        default=0.0,
+        help="arm the trailing stop after this average net percent (0 disables)",
+    )
+    parser.add_argument(
+        "--trailing-distance",
+        type=float,
+        default=0.0,
+        help="exit when average net gives back this many points from the peak",
+    )
+    parser.add_argument(
+        "--tp-from-headroom",
+        action="store_true",
+        help="cap TP at 80%% of the entry budget headroom instead of a fixed target",
+    )
+    parser.add_argument(
+        "--require-tp-headroom",
+        action="store_true",
+        help="reject entries whose headroom cannot reach the configured TP",
+    )
+    parser.add_argument(
+        "--time-stop-is-exit",
+        action="store_true",
+        help="report a holding-deadline exit as TIME_STOP instead of UNRESOLVED",
+    )
     parser.add_argument(
         "--binance-fee",
         type=float,
