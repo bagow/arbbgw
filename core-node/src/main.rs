@@ -1304,6 +1304,11 @@ async fn main() -> Result<()> {
                         },
                     };
                     tracing::error!("🔥 ENGINE LOOP PANIC (recovered, continuing): {}", msg);
+                    e_ctx
+                        .scanner_status
+                        .entry("engine_panics_total".to_string())
+                        .and_modify(|total| *total = total.saturating_add(1))
+                        .or_insert(1);
                     // Small delay to avoid tight panic-loop
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
@@ -1384,6 +1389,23 @@ async fn handle_health(
     State((journal, ctx)): State<(engine::journal::Journal, Arc<state::EngineContext>)>,
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
     let now = engine::utils::now_ms();
+    // The kill cause lives next to the persisted flag; surfacing it in /health
+    // means an operator does not have to query the DB or dig through logs.
+    let kill_reason = match &ctx.profiles_db {
+        Some(db) => db
+            .call(|c| {
+                let value: Result<String, _> = c.query_row(
+                    "SELECT value FROM server_cache WHERE key='kill_switch_reason'",
+                    [],
+                    |r| r.get(0),
+                );
+                Ok(value.ok())
+            })
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
     let supervisor_tick_ms = ctx
         .supervisor_tick_ms
         .load(std::sync::atomic::Ordering::Acquire);
@@ -1487,7 +1509,7 @@ async fn handle_health(
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         },
         Json(
-            serde_json::json!({"venues":venues,"healthy":healthy,"process_healthy":process_healthy,"market_ready":market_ready,"private_ready":private_ready,"order_ws_ready":order_ws_ready,"trading_ready":trading_ready,"build_sha":option_env!("BUILD_SHA").unwrap_or("unknown"),"entries_halted":ctx.is_killed.load(std::sync::atomic::Ordering::Acquire),"supervisor_age_ms":age,"active_trades":active.ok().map(|v|v.len()),"scanner_status":scanner_status,"entry_decisions":entry_decisions}),
+            serde_json::json!({"venues":venues,"healthy":healthy,"process_healthy":process_healthy,"market_ready":market_ready,"private_ready":private_ready,"order_ws_ready":order_ws_ready,"trading_ready":trading_ready,"build_sha":option_env!("BUILD_SHA").unwrap_or("unknown"),"entries_halted":ctx.is_killed.load(std::sync::atomic::Ordering::Acquire),"kill_switch_reason":kill_reason,"supervisor_age_ms":age,"active_trades":active.ok().map(|v|v.len()),"scanner_status":scanner_status,"entry_decisions":entry_decisions}),
         ),
     )
 }

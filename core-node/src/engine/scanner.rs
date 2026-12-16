@@ -978,6 +978,7 @@ pub fn generate_signals(
         .retain(|key, _| {
             key.starts_with("kucoin_depth_prewarm_")
                 || key.ends_with("_observations_total")
+                || key.ends_with("_total")
         });
     let cycle_metrics = [
         ("updated_ms", now.max(0) as u64),
@@ -1023,6 +1024,9 @@ pub fn generate_signals(
             hard_stop_compatibility_rejections,
         ),
         ("volume_rejections", volume_rejections),
+        ("l2_pending_rows", l2_pending_rows),
+        ("signals_before_pair_dedupe", signals_before_pair_dedupe),
+        ("signals_awaiting_confirmation", signals_awaiting_confirmation),
     ] {
         if value == 0 {
             continue;
@@ -1031,6 +1035,18 @@ pub fn generate_signals(
         e_ctx
             .scanner_status
             .entry(total_key)
+            .and_modify(|total| *total = total.saturating_add(value))
+            .or_insert(value);
+    }
+    // Cycle denominators make every counter rateable without guessing the
+    // process uptime or how often the scanner actually ran.
+    for (key, value) in [
+        ("scanner_cycles_total", 1u64),
+        ("spreads_considered_total", considered as u64),
+    ] {
+        e_ctx
+            .scanner_status
+            .entry(key.to_string())
             .and_modify(|total| *total = total.saturating_add(value))
             .or_insert(value);
     }
