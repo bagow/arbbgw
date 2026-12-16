@@ -142,6 +142,9 @@ pub async fn init_db(db: &Connection) -> Result<()> {
              "cooldowns"),
 
             // ── Order execution ──
+            ("k_sigma",                "0",
+             "Optional z-score floor for EMA entries: the net deviation above the structural baseline must be at least this many standard deviations of the premium (0 = off). The standard deviation is estimated online from the premium's quadratic variation.",
+             "execution"),
             ("entry_order_type",       "ioc",
              "Bounded IOC only. Unknown outcomes are queried by their original identity; acknowledgements do not prove fills.",
              "execution"),

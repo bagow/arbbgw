@@ -52,6 +52,8 @@ pub struct SpreadRow {
     /// dropping it made every ingested row look verified.
     #[serde(default)]
     pub structural_verified: bool,
+    #[serde(default)]
+    pub spread_sigma_pct: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

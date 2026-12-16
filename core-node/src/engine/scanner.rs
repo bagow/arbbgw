@@ -654,7 +654,13 @@ pub fn generate_signals(
                     let structural_deviation = row.spread - *reserve - break_even_pct;
                     (profile.min_structural_deviation <= 0.0
                         || structural_deviation >= profile.min_structural_deviation)
-                        && row.spread - *reserve - break_even_pct > 0.0
+                        && structural_deviation > 0.0
+                        // Optional z-score floor: the excursion must be large
+                        // relative to the premium's own dispersion, not just
+                        // above its mean. k_sigma = 0 disables it.
+                        && (ts.k_sigma <= 0.0
+                            || row.spread_sigma_pct <= 0.0
+                            || structural_deviation >= ts.k_sigma * row.spread_sigma_pct)
                 });
             if capture_context.is_none() && ema_structural_reserve.is_none() {
                 structural_rejections += 1;
@@ -1119,6 +1125,7 @@ mod l2_gate_tests {
             direction: "binance>kucoin".into(),
             has_structural_spread: false,
             structural_verified: false,
+            spread_sigma_pct: 0.0,
         };
         let (credit, settlement, exit) =
             funding_capture_context(&row, &profile, &ctx, now).unwrap();

@@ -1557,6 +1557,7 @@ mod diagnostic_l2_tests {
             direction: "kucoin>binance".to_string(),
             has_structural_spread: false,
             structural_verified: true,
+            spread_sigma_pct: 0.0,
         }
     }
 

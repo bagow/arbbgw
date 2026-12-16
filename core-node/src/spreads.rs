@@ -19,6 +19,65 @@ struct EmaEntry {
     last_cross_12: f64,
     last_cross_21: f64,
     last_ts: f64,
+    // Quadratic-variation estimates (percent²/second) used as the premium's
+    // own scale. Two independent directions; shared sampling clock.
+    last_x_12: f64,
+    last_x_21: f64,
+    var_rate_12: f64,
+    var_rate_21: f64,
+    sigma_n_12: u32,
+    sigma_n_21: u32,
+    sigma_last_ts: f64,
+}
+
+/// Reference horizon for the exported standard deviation (30 minutes).
+const SIGMA_REF_HORIZON_SECS: f64 = 1800.0;
+/// Squared changes over sub-second intervals are dominated by bid/ask bounce.
+const SIGMA_MIN_DT_SECS: f64 = 5.0;
+/// A sigma older than this is not current market evidence.
+const SIGMA_STALE_SECS: f64 = 300.0;
+const SIGMA_MIN_SAMPLES: u32 = 3;
+
+/// Exponentially weighted quadratic variation of the premium.
+/// For a diffusion E[dx²/dt] = σ², so `var_rate` estimates the variance rate
+/// and `sqrt(var_rate * horizon)` is the premium's standard deviation over
+/// that horizon. Skipped updates do not advance `last_x`, so the next sample
+/// spans the whole interval.
+fn update_variance_rate(var: &mut f64, n: &mut u32, last_x: &mut f64, x: f64, dt: f64, tau: f64) {
+    if dt < SIGMA_MIN_DT_SECS
+        || !dt.is_finite()
+        || !tau.is_finite()
+        || tau <= 0.0
+        || !x.is_finite()
+        || !last_x.is_finite()
+    {
+        return;
+    }
+    let dx = x - *last_x;
+    let instant = dx * dx / dt;
+    if !instant.is_finite() {
+        return;
+    }
+    let alpha = 1.0 - (-dt / tau).exp();
+    *var = if *n == 0 {
+        instant
+    } else {
+        (1.0 - alpha) * *var + alpha * instant
+    };
+    *n = n.saturating_add(1);
+    *last_x = x;
+}
+
+fn sigma_for_horizon(var_rate: f64, n: u32, age_secs: f64) -> f64 {
+    if n >= SIGMA_MIN_SAMPLES
+        && age_secs <= SIGMA_STALE_SECS
+        && var_rate.is_finite()
+        && var_rate > 0.0
+    {
+        (var_rate * SIGMA_REF_HORIZON_SECS).sqrt()
+    } else {
+        0.0
+    }
 }
 
 static STRUCTURAL_EMA: OnceLock<DashMap<String, EmaEntry>> = OnceLock::new();
@@ -362,6 +421,7 @@ pub fn compute_spreads(
 
                 // ── STRUCTURAL SPREAD (EXECUTABLE SPREAD EMA) ──
                 let is_a_first = name_a < name_b;
+                let is_dir_1_over_2_early = if is_a_first { a_first } else { !a_first };
                 let (name1, name2) = if is_a_first {
                     (name_a.as_str(), name_b.as_str())
                 } else {
@@ -395,7 +455,7 @@ pub fn compute_spreads(
                     );
                 }
 
-                let (ema_12, ema_21, max_12, min_12, max_21, min_21, cross_12, cross_21) =
+                let (ema_12, ema_21, max_12, min_12, max_21, min_21, cross_12, cross_21, sigma_pct) =
                     if let Some(mut entry) = ema_map.get_mut(&ema_key) {
                         let e = *entry;
                         let dt = (now_f64 - e.last_ts).max(0.0);
@@ -427,6 +487,48 @@ pub fn compute_spreads(
                             e.last_cross_21
                         };
 
+                        let mut var_12 = e.var_rate_12;
+                        let mut var_21 = e.var_rate_21;
+                        let mut n_12 = e.sigma_n_12;
+                        let mut n_21 = e.sigma_n_21;
+                        let mut last_x_12 = e.last_x_12;
+                        let mut last_x_21 = e.last_x_21;
+                        let sigma_dt = now_f64 - e.sigma_last_ts;
+                        let sigma_advanced = sigma_dt >= SIGMA_MIN_DT_SECS && tau_valid;
+                        if sigma_advanced {
+                            update_variance_rate(
+                                &mut var_12,
+                                &mut n_12,
+                                &mut last_x_12,
+                                exec_12,
+                                sigma_dt,
+                                ts.ema_tau_secs,
+                            );
+                            update_variance_rate(
+                                &mut var_21,
+                                &mut n_21,
+                                &mut last_x_21,
+                                exec_21,
+                                sigma_dt,
+                                ts.ema_tau_secs,
+                            );
+                        }
+                        let sigma_last_ts = if sigma_advanced {
+                            now_f64
+                        } else {
+                            e.sigma_last_ts
+                        };
+                        let (var_rate, n) = if is_dir_1_over_2_early {
+                            (var_12, n_12)
+                        } else {
+                            (var_21, n_21)
+                        };
+                        let sigma_pct = sigma_for_horizon(
+                            var_rate,
+                            n,
+                            now_f64 - sigma_last_ts,
+                        );
+
                         *entry = EmaEntry {
                             ema_12: new_12,
                             ema_21: new_21,
@@ -437,6 +539,13 @@ pub fn compute_spreads(
                             last_cross_12: new_cross_12,
                             last_cross_21: new_cross_21,
                             last_ts: now_f64,
+                            last_x_12,
+                            last_x_21,
+                            var_rate_12: var_12,
+                            var_rate_21: var_21,
+                            sigma_n_12: n_12,
+                            sigma_n_21: n_21,
+                            sigma_last_ts,
                         };
                         (
                             new_12,
@@ -447,6 +556,7 @@ pub fn compute_spreads(
                             new_min_21,
                             new_cross_12,
                             new_cross_21,
+                            sigma_pct,
                         )
                     } else {
                         let cross_12 = now_f64;
@@ -463,16 +573,23 @@ pub fn compute_spreads(
                                 last_cross_12: cross_12,
                                 last_cross_21: cross_21,
                                 last_ts: now_f64,
+                                last_x_12: exec_12,
+                                last_x_21: exec_21,
+                                var_rate_12: 0.0,
+                                var_rate_21: 0.0,
+                                sigma_n_12: 0,
+                                sigma_n_21: 0,
+                                sigma_last_ts: now_f64,
                             },
                         );
                         (
                             exec_12, exec_21, exec_12, exec_12, exec_21, exec_21, cross_12,
-                            cross_21,
+                            cross_21, 0.0,
                         )
                     };
 
                 // Map EMA values to trade direction
-                let is_dir_1_over_2 = if is_a_first { a_first } else { !a_first };
+                let is_dir_1_over_2 = is_dir_1_over_2_early;
 
                 let (structural_max, structural_min, last_cross) = if is_dir_1_over_2 {
                     (max_12, min_12, cross_12)
@@ -539,6 +656,7 @@ pub fn compute_spreads(
                     // Negative directional premiums are conservatively floored before reserving crossing costs.
                     // Negative EMA = no premium in this direction → structural = 0.
                     structural_spread: (structural_spread.max(0.0) * 10000.0).round() / 10000.0,
+                    spread_sigma_pct: (sigma_pct * 10000.0).round() / 10000.0,
                     structural_max,
                     structural_min,
                     spread: (spread * 10000.0).round() / 10000.0,
@@ -660,8 +778,35 @@ pub fn warmup_ema_from_premiums(
             last_cross_12: first,
             last_cross_21: first,
             last_ts: first,
+            last_x_12: a,
+            last_x_21: b,
+            var_rate_12: 0.0,
+            var_rate_21: 0.0,
+            sigma_n_12: 0,
+            sigma_n_21: 0,
+            sigma_last_ts: first,
         };
+        let mut previous_stamp = first;
         for (stamp, a, b) in rows.into_iter().skip(1) {
+            let dt = stamp - previous_stamp;
+            update_variance_rate(
+                &mut e.var_rate_12,
+                &mut e.sigma_n_12,
+                &mut e.last_x_12,
+                a,
+                dt,
+                ts.ema_tau_secs,
+            );
+            update_variance_rate(
+                &mut e.var_rate_21,
+                &mut e.sigma_n_21,
+                &mut e.last_x_21,
+                b,
+                dt,
+                ts.ema_tau_secs,
+            );
+            e.sigma_last_ts = stamp;
+            previous_stamp = stamp;
             e.max_12 = e.max_12.max(a);
             e.min_12 = e.min_12.min(a);
             e.max_21 = e.max_21.max(b);
@@ -686,6 +831,12 @@ pub fn warmup_ema_from_premiums(
             e.min_12 = e.min_12.min(live.min_12);
             e.max_21 = e.max_21.max(live.max_21);
             e.min_21 = e.min_21.min(live.min_21);
+            // Never let 24h-old candles lower a live variance estimate.
+            e.var_rate_12 = e.var_rate_12.max(live.var_rate_12);
+            e.var_rate_21 = e.var_rate_21.max(live.var_rate_21);
+            e.sigma_n_12 = e.sigma_n_12.max(live.sigma_n_12);
+            e.sigma_n_21 = e.sigma_n_21.max(live.sigma_n_21);
+            e.sigma_last_ts = e.sigma_last_ts.max(live.sigma_last_ts);
         }
         e.last_ts = now;
         ema_map.insert(key.clone(), e);
@@ -717,6 +868,51 @@ pub fn unverified_ema_keys() -> Vec<String> {
 #[cfg(test)]
 mod quality_tests {
     use super::*;
+
+    #[test]
+    fn variance_rate_ignores_sub_five_second_updates() {
+        let mut var = 0.0;
+        let mut n = 0;
+        let mut last = 0.0;
+        for _ in 0..100 {
+            update_variance_rate(&mut var, &mut n, &mut last, 0.01, 0.1, 900.0);
+        }
+        assert_eq!((var, n, last), (0.0, 0, 0.0));
+    }
+
+    #[test]
+    fn variance_rate_seeds_from_first_sample_and_scales_with_horizon() {
+        let mut var = 0.0;
+        let mut n = 0;
+        let mut last = 0.0;
+        update_variance_rate(&mut var, &mut n, &mut last, 0.2, 900.0, 900.0);
+        assert_eq!(n, 1);
+        let expected = 0.2 * 0.2 / 900.0;
+        assert!((var - expected).abs() < 1e-15);
+        // Under-sampled estimates are refused, not guessed.
+        assert_eq!(sigma_for_horizon(var, n, 0.0), 0.0);
+        for _ in 0..2 {
+            let x = last;
+            update_variance_rate(&mut var, &mut n, &mut last, x, 900.0, 900.0);
+        }
+        assert_eq!(n, 3);
+        let sigma = sigma_for_horizon(var, n, 0.0);
+        assert!((sigma - (var * SIGMA_REF_HORIZON_SECS).sqrt()).abs() < 1e-12);
+        // Stale estimates are refused too.
+        assert_eq!(sigma_for_horizon(var, n, SIGMA_STALE_SECS + 1.0), 0.0);
+    }
+
+    #[test]
+    fn variance_rate_decays_by_elapsed_time() {
+        let mut var = 0.0;
+        let mut n = 0;
+        let mut last = 0.0;
+        update_variance_rate(&mut var, &mut n, &mut last, 1.0, 900.0, 900.0);
+        let seeded = var;
+        update_variance_rate(&mut var, &mut n, &mut last, 1.0, 900.0, 900.0);
+        let decay = (-900.0f64 / 900.0).exp();
+        assert!((var - seeded * decay).abs() < 1e-15);
+    }
 
     #[test]
     fn large_funding_difference_selects_the_receive_direction() {
