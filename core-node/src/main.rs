@@ -344,6 +344,59 @@ fn funding_watch(
     watch
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Preparation {
+    Full,
+    FeesOnly,
+    Skip,
+}
+
+/// A candidate can be close to the raw EMA threshold but still have no
+/// eligible direction or cost budget. Only a complete EMA check can upgrade
+/// a fee-only funding probe to a full preflight.
+fn preparation_for_profile(
+    row: &shared::SpreadRow,
+    profile: &settings::TradingSettings,
+    watch: FundingWatch,
+    ctx: &state::EngineContext,
+    default_fee: f64,
+    now: i64,
+) -> Preparation {
+    use engine::scanner_common as risk;
+    let funding = (watch.prepare || watch.check_fees_only)
+        && row.spread.abs() <= profile.max_entry_spread
+        && engine::funding_guard::capture_watch(
+            ctx, &row.exchange_a, &row.exchange_b, &row.pair, profile.max_holding_time_ms, now,
+        ) == engine::funding_guard::CaptureWatch::Near;
+    if funding && watch.prepare {
+        return Preparation::Full;
+    }
+    let ema_ready = row.spread >= profile.min_entry_spread * DISCOVERY_PREWARM_RATIO
+        && row.spread <= profile.max_entry_spread
+        && risk::directional_structural_regime_is_stable(
+            row.structural_verified, row.has_structural_spread,
+            row.structural_min, row.structural_max,
+        )
+        && risk::configured_structural_reserve(
+            profile.min_structural_deviation, row.structural_verified, row.structural_spread,
+        ).is_some_and(|reserve| {
+            let fee = |exchange| engine::utils::get_exchange_fee(exchange, &row.pair, default_fee, ctx);
+            risk::prewarm_execution_budget(
+                row.spread, profile.min_entry_spread, profile.max_entry_spread,
+                reserve, profile.min_structural_deviation,
+                risk::ioc_break_even_pct(fee(&row.exchange_a), fee(&row.exchange_b)),
+                DISCOVERY_PREWARM_RATIO,
+            ).is_some()
+        });
+    if ema_ready {
+        Preparation::Full
+    } else if funding && watch.check_fees_only {
+        Preparation::FeesOnly
+    } else {
+        Preparation::Skip
+    }
+}
+
 /// Keep the dynamic socket below its subscription cap even when all 24
 /// preflight routes are active. Open positions get their slots first.
 fn public_warm_slots(wanted: &std::collections::HashSet<String>) -> usize {
@@ -876,79 +929,36 @@ async fn main() -> Result<()> {
                             if engine::utils::blocked_until_active(pair_cooldown, now_ms as i64) {
                                 continue;
                             }
+                            let mut fee_profile = None;
                             let wanted_profile = real_profiles.iter().find(|profile| {
-                                profile.is_active
-                                    && profile.strategy_type == "ema"
-                                    && !profile.disabled_exchanges.contains(&row.exchange_a)
-                                    && !profile.disabled_exchanges.contains(&row.exchange_b)
-                                    && row.vol_a >= profile.min_volume_millions * 1_000_000.0
-                                    && row.vol_b >= profile.min_volume_millions * 1_000_000.0
-                                    && l1_lot_is_profile_compatible(
-                                        row,
-                                        profile,
-                                        multiplier_a,
-                                        multiplier_b,
-                                        ts.vol_tolerance_pct,
+                                if !profile.is_active || profile.strategy_type != "ema"
+                                    || profile.disabled_exchanges.contains(&row.exchange_a)
+                                    || profile.disabled_exchanges.contains(&row.exchange_b)
+                                    || !(row.vol_a >= profile.min_volume_millions * 1_000_000.0
+                                        && row.vol_b >= profile.min_volume_millions * 1_000_000.0)
+                                    || !l1_lot_is_profile_compatible(
+                                        row, profile, multiplier_a, multiplier_b, ts.vol_tolerance_pct,
                                     )
-                                    && (((watch.prepare || watch.check_fees_only)
-                                            && row.spread.abs() <= profile.max_entry_spread
-                                            && engine::funding_guard::capture_watch(
-                                                &t_e_ctx, &row.exchange_a, &row.exchange_b,
-                                                &row.pair, profile.max_holding_time_ms, watch_ms,
-                                            ) == engine::funding_guard::CaptureWatch::Near)
-                                        || (row.spread
-                                            >= profile.min_entry_spread
-                                                * DISCOVERY_PREWARM_RATIO
-                                            && row.spread <= profile.max_entry_spread
-                                            && engine::scanner_common::directional_structural_regime_is_stable(
-                                                row.structural_verified,
-                                                row.has_structural_spread,
-                                                row.structural_min,
-                                                row.structural_max,
-                                            )
-                                            && engine::scanner_common::configured_structural_reserve(
-                                                profile.min_structural_deviation,
-                                                row.structural_verified,
-                                                row.structural_spread,
-                                            )
-                                            .is_some_and(|structural_reserve| {
-                                                let fee_a = engine::utils::get_exchange_fee(
-                                                    &row.exchange_a,
-                                                    &row.pair,
-                                                    ts.default_fee_rate,
-                                                    &t_e_ctx,
-                                                );
-                                                let fee_b = engine::utils::get_exchange_fee(
-                                                    &row.exchange_b,
-                                                    &row.pair,
-                                                    ts.default_fee_rate,
-                                                    &t_e_ctx,
-                                                );
-                                                let break_even_pct =
-                                                    engine::scanner_common::ioc_break_even_pct(
-                                                        fee_a, fee_b,
-                                                    );
-                                                engine::scanner_common::prewarm_execution_budget(
-                                                    row.spread,
-                                                    profile.min_entry_spread,
-                                                    profile.max_entry_spread,
-                                                    structural_reserve,
-                                                    profile.min_structural_deviation,
-                                                    break_even_pct,
-                                                    DISCOVERY_PREWARM_RATIO,
-                                                )
-                                                .is_some()
-                                            })))
+                                {
+                                    return false;
+                                }
+                                match preparation_for_profile(
+                                    row, profile, watch, &t_e_ctx, ts.default_fee_rate, watch_ms,
+                                ) {
+                                    Preparation::Full => true,
+                                    Preparation::FeesOnly => {
+                                        fee_profile = Some(profile.leverage);
+                                        false
+                                    }
+                                    Preparation::Skip => false,
+                                }
                             });
                             let Some(wanted_profile) = wanted_profile else {
+                                if let Some(leverage) = fee_profile {
+                                    fee_probes.push((row, leverage));
+                                }
                                 continue;
                             };
-                            if watch.check_fees_only
-                                && row.spread < wanted_profile.min_entry_spread * DISCOVERY_PREWARM_RATIO
-                            {
-                                fee_probes.push((row, wanted_profile.leverage));
-                                continue;
-                            }
                             wanted.insert(format!("{}:{}", row.exchange_a, row.pair));
                             wanted.insert(format!("{}:{}", row.exchange_b, row.pair));
                             if !binance_depth_prewarm_scheduled
@@ -1752,6 +1762,36 @@ mod diagnostic_l2_tests {
         row.spread = -0.3;
         ctx.funding_rates.get_mut("kucoin:MOVRUSDT").unwrap().next_ts += 120_000;
         assert!(!watch(&row).near);
+    }
+
+    #[test]
+    fn fee_probe_cannot_start_private_preflight_on_raw_spread_alone() {
+        let ctx = state::EngineContext::default();
+        let now = engine::utils::now_ms();
+        let mut row = unstable_row();
+        row.spread = 0.45;
+        row.funding_a = 0.002;
+        let p = settings::TradingSettings {
+            min_entry_spread: 1.0, min_structural_deviation: 0.35,
+            max_holding_time_ms: 600_000, ..profile()
+        };
+        for (ex, rate) in [("kucoin", 0.002), ("binance", 0.0)] {
+            ctx.funding_rates.insert(format!("{ex}:{}", row.pair), state::FundingInfo {
+                rate, next_ts: now + 240_000, fetched_at: now - 1,
+            });
+        }
+        let action = |r: &shared::SpreadRow| {
+            let watch = funding_watch(r, std::slice::from_ref(&p), &ctx, 0.0005, now);
+            preparation_for_profile(r, &p, watch, &ctx, 0.0005, now)
+        };
+        assert_eq!(action(&row), Preparation::FeesOnly);
+        row.has_structural_spread = true;
+        row.structural_min = 0.01;
+        assert_eq!(action(&row), Preparation::FeesOnly);
+        row.spread = 0.5;
+        assert_eq!(action(&row), Preparation::Full);
+        row.spread = -0.5;
+        assert_eq!(action(&row), Preparation::FeesOnly);
     }
 
     #[test]
