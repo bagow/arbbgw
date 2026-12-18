@@ -60,6 +60,14 @@ def summarize(rows):
     }
 
 
+def history_source(db):
+    """Support pre-archive snapshots without mixing archived results into new runs."""
+    has_view = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='view' AND name='visible_trades'"
+    ).fetchone()
+    return "visible_trades" if has_view else "trades"
+
+
 def audit(path, profile=None):
     # mode=ro refuses nonexistent files and forbids writes; do not use immutable
     # because a live database may contain committed data in its WAL.
@@ -67,7 +75,7 @@ def audit(path, profile=None):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        sql = "SELECT id,status,accounting_status,pnl,exit_time FROM trades"
+        sql = f"SELECT id,status,accounting_status,pnl,exit_time FROM {history_source(db)}"
         if profile is not None:
             rows = db.execute(sql + " WHERE profile_id=?", (profile,)).fetchall()
         else:

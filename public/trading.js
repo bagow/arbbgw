@@ -1085,7 +1085,7 @@ function renderSettingsForm(profile) {
                             onclick="clearTrades('${p.id}', '${p.mode}')"
                             class="trading-save-btn outline-btn"
                             style="margin:0;width:auto;padding:10px 20px;font-size:.85rem;background:transparent;color:var(--text-sub);border:1px solid var(--border);">
-                            🗑️ Wipe Trades
+                            Clear History
                         </button>
                     </div>
                 </div>
@@ -2530,7 +2530,7 @@ window.resumeKillSwitch = async function () {
 
 
 window.clearTrades = async function (profileId, mode) {
-    if (!confirm('Clear closed trade history for this profile? Note: The profile must be disabled and have no open positions.')) return;
+    if (!confirm('Archive closed trades and reset the displayed statistics? Risk limits and settlement checks will continue to use the journal. Disable this profile and close all positions first.')) return;
     try {
         const res = await apiFetch(`/api/profiles/${profileId}/trades`, { method: 'DELETE' });
         const count = res && res.deleted !== undefined ? res.deleted : 0;

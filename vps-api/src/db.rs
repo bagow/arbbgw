@@ -215,6 +215,19 @@ pub async fn init_db(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Dashboard visibility is separate from the immutable trade IDs used by
+// risk, order recovery and reconciliation. An active trade is always visible.
+pub(crate) const HISTORY_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS trade_history_archive (
+        trade_id INTEGER PRIMARY KEY,
+        archived_ms INTEGER NOT NULL
+    );
+    CREATE VIEW IF NOT EXISTS visible_trades AS
+        SELECT t.* FROM trades t
+        WHERE t.status NOT IN ('CLOSED','CANCELLED')
+           OR NOT EXISTS (SELECT 1 FROM trade_history_archive a WHERE a.trade_id=t.id);
+";
+
 /// Init trades-only DB (real-trader.db)
 pub async fn init_trades_db(db: &Connection) -> Result<()> {
     db.call(|conn| {
@@ -288,6 +301,7 @@ pub async fn init_trades_db(db: &Connection) -> Result<()> {
         for (name,ty) in [("accounting_status","TEXT DEFAULT 'LEGACY_UNVERIFIED'"),("manual_close_requested","INTEGER NOT NULL DEFAULT 0"),("net_pnl_a","REAL"),("net_pnl_b","REAL"),("accounting_error","TEXT"),("current_net_estimate","REAL"),("valuation_ms","INTEGER")] {
             if !cols.iter().any(|c|c==name){conn.execute_batch(&format!("ALTER TABLE trades ADD COLUMN {name} {ty}"))?;}
         }
+        conn.execute_batch(HISTORY_SCHEMA)?;
         Ok(())
     }).await?;
     Ok(())

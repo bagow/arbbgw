@@ -50,6 +50,19 @@ class PerformanceTests(unittest.TestCase):
             self.assertIsNone(audit(path, "' OR 1=1 --")["net_pnl_usdt"])
             self.assertEqual(before, path.read_bytes())
 
+    def test_archived_losses_stay_in_journal_but_leave_the_current_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ledger.db"
+            with sqlite3.connect(path) as db:
+                db.execute("CREATE TABLE trades(id,status,accounting_status,pnl,exit_time,profile_id)")
+                db.execute("CREATE VIEW visible_trades AS SELECT * FROM trades WHERE id>1")
+                db.execute("INSERT INTO trades VALUES(1,'CLOSED','VERIFIED',-10,1,'test')")
+                self.assertEqual(db.execute("SELECT SUM(pnl) FROM trades").fetchone()[0], -10)
+            self.assertIsNone(audit(path, "test")["net_pnl_usdt"])
+            with sqlite3.connect(path) as db:
+                db.execute("INSERT INTO trades VALUES(2,'CLOSED','VERIFIED',2,2,'test')")
+            self.assertEqual(audit(path)["net_pnl_usdt"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

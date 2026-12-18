@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import urllib.request
 
-from audit_performance import summarize
+from audit_performance import history_source, summarize
 from audit_shadow import summarize_shadow
 
 
@@ -29,11 +29,12 @@ def inspect_database(path, kind):
             result["quick_check_error"] = str(exc)
         deadline = time.monotonic() + 15
         if kind == "trades":
-            rows = db.execute("SELECT id,status,accounting_status,pnl,exit_time FROM trades").fetchall()
+            source = history_source(db)
+            rows = db.execute(f"SELECT id,status,accounting_status,pnl,exit_time FROM {source}").fetchall()
             result["performance"] = summarize(rows)
             result["recent_trades"] = [dict(r) for r in db.execute(
                 "SELECT id,pair,exchange_a,exchange_b,status,accounting_status,entry_time,exit_time,"
-                "pnl,gross_pnl,commission_cost,funding_cost,close_reason FROM trades ORDER BY id DESC LIMIT 30"
+                f"pnl,gross_pnl,commission_cost,funding_cost,close_reason FROM {source} ORDER BY id DESC LIMIT 30"
             )]
             result["active_trades"] = [dict(r) for r in db.execute(
                 "SELECT id,pair,status,entry_time,opened_qty_a,opened_qty_b,closed_qty_a,closed_qty_b "
@@ -41,7 +42,7 @@ def inspect_database(path, kind):
             )]
             result["order_states"] = [dict(r) for r in db.execute(
                 "SELECT json_extract(observation,'$.state') AS state,COUNT(*) AS count "
-                "FROM execution_orders GROUP BY state"
+                f"FROM execution_orders WHERE trade_id IN (SELECT id FROM {source}) GROUP BY state"
             )]
         elif kind == "profiles":
             result["profiles"] = [dict(r) for r in db.execute(

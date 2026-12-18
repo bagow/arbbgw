@@ -308,7 +308,7 @@ pub async fn handle_get_unified(
     let today_midnight_ms = now_ms - (now_ms % 86_400_000); // Rounds down to midnight UTC
     let daily_exch_stats = state.real_db.call(move |conn| {
         let mut map: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-        let mut stmt = match conn.prepare("SELECT exchange_a, exchange_b, net_pnl_a, net_pnl_b FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND exit_time >= ?") {
+        let mut stmt = match conn.prepare("SELECT exchange_a, exchange_b, net_pnl_a, net_pnl_b FROM visible_trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND exit_time >= ?") {
             Ok(s) => s,
             Err(_) => return Ok::<_, tokio_rusqlite::Error>(map)
         };
@@ -529,7 +529,7 @@ pub async fn handle_get_unified(
     let active_trades = trade_db
         .call(move |conn| {
             let mut stmt =
-                conn.prepare("SELECT * FROM trades WHERE status IN ('ENTRY','RECONCILING','OPEN','CLOSING') AND profile_id=? ORDER BY entry_time DESC")?;
+                conn.prepare("SELECT * FROM visible_trades WHERE status IN ('ENTRY','RECONCILING','OPEN','CLOSING') AND profile_id=? ORDER BY entry_time DESC")?;
             let items: Vec<_> = stmt
                 .query_map([active_pid], row_to_trade)?
                 .filter_map(|r| r.ok())
@@ -596,7 +596,7 @@ pub async fn handle_get_unified(
     let history_trades_raw = trade_db
         .call(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT * FROM trades WHERE status='CLOSED' AND profile_id=? ORDER BY exit_time DESC LIMIT 50",
+                "SELECT * FROM visible_trades WHERE status='CLOSED' AND profile_id=? ORDER BY exit_time DESC,id DESC LIMIT 50",
             )?;
             let items: Vec<_> = stmt
                 .query_map([history_pid], row_to_trade)?
@@ -612,16 +612,19 @@ pub async fn handle_get_unified(
         .await
         .unwrap_or_else(|_| vec![]);
 
+    let latest_visible_id = history_trades_raw.first().map(|trade| trade.id);
     let history_trades: Vec<serde_json::Value> = history_trades_raw.into_iter().map(history_trade_view).collect();
 
     // 4. Compute aggregate stats — cached for 30s to avoid 131K+ row scans every poll
-    static STATS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Value)>>> = OnceLock::new();
+    // Clearing a profile and its first subsequent close both change the
+    // visible head. Neither should wait for the statistics cache to expire.
+    static STATS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<i64>, Value)>>> = OnceLock::new();
     let cache = STATS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let cache_key = pid.clone();
     let cached = {
         let lock = cache.lock().unwrap();
-        lock.get(&cache_key).and_then(|(ts, v)| {
-            if ts.elapsed().as_secs() < 30 {
+        lock.get(&cache_key).and_then(|(ts, head, v)| {
+            if *head == latest_visible_id && ts.elapsed().as_secs() < 30 {
                 Some(v.clone())
             } else {
                 None
@@ -654,7 +657,7 @@ pub async fn handle_get_unified(
         cache
             .lock()
             .unwrap()
-            .insert(cache_key, (Instant::now(), fresh.clone()));
+            .insert(cache_key, (Instant::now(), latest_visible_id, fresh.clone()));
         fresh
     };
 
@@ -1038,8 +1041,7 @@ pub async fn handle_delete_profile(
     }
 }
 
-// Clear closed trade history for an inactive profile.
-// Protects against deleting trades while the engine is running or while active/closing positions exist.
+// Hide terminal history for an inactive profile. Preserve the accounting ledger.
 pub async fn handle_clear_trades(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1082,10 +1084,11 @@ pub async fn handle_clear_trades(
     }
 
     let profile_id = id.clone();
-    let delete_res = state
+    let archive_res = state
         .real_db
         .call(move |conn| {
-            let active_count: i64 = conn.query_row(
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let active_count: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM trades WHERE profile_id = ?1 AND status IN ('ENTRY', 'RECONCILING', 'OPEN', 'CLOSING')",
                 params![profile_id],
                 |r| r.get(0),
@@ -1093,15 +1096,19 @@ pub async fn handle_clear_trades(
             if active_count > 0 {
                 return Ok(None);
             }
-            let deleted = conn.execute(
-                "DELETE FROM trades WHERE profile_id = ?1 AND status NOT IN ('ENTRY', 'RECONCILING', 'OPEN', 'CLOSING')",
-                params![profile_id],
+            let archived_ms = SystemTime::now().duration_since(UNIX_EPOCH)
+                .unwrap_or_default().as_millis() as i64;
+            let archived = tx.execute(
+                "INSERT OR IGNORE INTO trade_history_archive(trade_id, archived_ms)
+                 SELECT id, ?2 FROM trades WHERE profile_id=?1 AND status IN ('CLOSED','CANCELLED')",
+                params![profile_id, archived_ms],
             )?;
-            Ok(Some(deleted))
+            tx.commit()?;
+            Ok(Some(archived))
         })
         .await;
 
-    match delete_res {
+    match archive_res {
         Ok(None) => json_err(
             StatusCode::CONFLICT,
             "Cannot clear trades while active or closing positions exist",
@@ -2367,6 +2374,99 @@ mod integrity_api_tests {
         assert_eq!(mine["min_structural_deviation"],0.7);
     }
     #[tokio::test]
+    async fn archive_preserves_ledger_and_shows_only_new_profile_results() {
+        use base64::Engine as _;
+        async fn body(response: Response) -> Value {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        let db = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let real_db = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        crate::db::init_db(&db).await.unwrap();
+        crate::db::init_trades_db(&real_db).await.unwrap();
+        db.call(|conn| {
+            conn.execute("INSERT INTO trading_profiles(id,name,owner,is_active,created_at,updated_at)
+                VALUES('archive-me','Archive','dima',0,1,1)", [])?;
+            Ok(())
+        }).await.unwrap();
+        real_db.call(|conn| {
+            conn.execute_batch(
+                "INSERT INTO trades(id,pair,exchange_a,exchange_b,direction,volume,
+                 entry_price_a,entry_price_b,entry_spread,entry_time,highest_spread_reached,
+                 status,profile_id,accounting_status,pnl,net_pnl_a,net_pnl_b,exit_time) VALUES
+                 (1,'OLD','binance','kucoin','binance>kucoin',6,10,9,1,1,1,
+                  'CLOSED','archive-me','VERIFIED',3,1,2,unixepoch()*1000),
+                 (2,'CANCEL','binance','kucoin','binance>kucoin',6,10,9,1,1,1,
+                  'CANCELLED','archive-me','FEES_PENDING',NULL,NULL,NULL,NULL),
+                 (3,'OTHER','binance','kucoin','binance>kucoin',6,10,9,1,1,1,
+                  'CLOSED','real-default','VERIFIED',4,2,2,unixepoch()*1000);"
+            )?;
+            Ok(())
+        }).await.unwrap();
+        let state = AppState {
+            db, real_db, collector_token: "test-collector".into(),
+            pass_dima: "test-password".into(), pass_sergei: "other-password".into(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("dima:test-password")
+        ).parse().unwrap());
+        let dashboard = || handle_get_unified(
+            State(state.clone()), headers.clone(),
+            Query(UnifiedQuery { profile_id: Some("archive-me".into()) }),
+        );
+        let clear = || handle_clear_trades(
+            State(state.clone()), headers.clone(), Path("archive-me".into()),
+        );
+        let before = body(dashboard().await).await;
+        assert_eq!(before["profile_stats"]["total_pnl"], 3.0);
+        assert_eq!(before["exchanges"]["db_closed_pnl_today_total"], 7.0);
+        assert_eq!(body(clear().await).await, json!({"success": true, "deleted": 2}));
+        assert_eq!(body(clear().await).await["deleted"], 0);
+        assert_eq!(handle_delete_profile(
+            State(state.clone()), headers.clone(), Path("archive-me".into())
+        ).await.status(), StatusCode::CONFLICT);
+
+        // The visibility boundary survives a restart and bypasses cached totals.
+        crate::db::init_trades_db(&state.real_db).await.unwrap();
+        let after = body(dashboard().await).await;
+        assert_eq!(after["profile_history"], json!([]));
+        assert_eq!(after["profile_stats"]["total_trades"], 0);
+        assert!(after["profile_stats"]["total_pnl"].is_null());
+        assert_eq!(after["exchanges"]["db_closed_pnl_today_total"], 4.0);
+        let counts = state.real_db.call(|conn| {
+            let counts = conn.query_row("SELECT (SELECT COUNT(*) FROM trades),
+                    (SELECT COUNT(*) FROM trade_history_archive WHERE archived_ms>0),
+                    (SELECT COUNT(*) FROM visible_trades)", [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?;
+            conn.execute_batch(
+                "INSERT INTO trades(pair,exchange_a,exchange_b,direction,volume,entry_price_a,
+                 entry_price_b,entry_spread,entry_time,highest_spread_reached,status,profile_id,
+                 accounting_status,pnl,net_pnl_a,net_pnl_b,exit_time)
+                 VALUES('NEW','binance','kucoin','binance>kucoin',6,10,9,1,1,1,
+                 'CLOSED','archive-me','VERIFIED',-1,-2,1,unixepoch()*1000);
+                 UPDATE trades SET status='RECONCILING' WHERE id=2;"
+            )?;
+            Ok(counts)
+        }).await.unwrap();
+        assert_eq!(counts, (3, 2, 1));
+        let fresh = body(dashboard().await).await;
+        assert_eq!(fresh["profile_active"][0]["id"], 2);
+        assert_eq!(fresh["profile_history"][0]["pair"], "NEW");
+        let stats = &fresh["profile_stats"];
+        assert_eq!(stats["total_trades"], 1);
+        assert_eq!(stats["total_pnl"], -1.0);
+        assert_eq!(stats["equity_curve"].as_array().unwrap().len(), 1);
+        assert_eq!(stats["top_tokens"][0]["token"], "NEW");
+        assert_eq!(stats["top_exchange_pairs"][0]["pnl"], -1.0);
+        assert_eq!(stats["pnl_by_exchange"]["binance"], -2.0);
+        assert_eq!(fresh["exchanges"]["db_closed_pnl_today_total"], 3.0);
+        assert_eq!(clear().await.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
     async fn empty_ledger_reports_unknown_wallet_reconciliation_and_rejects_clear() {
         let db = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
         let real_db = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
@@ -2476,7 +2576,7 @@ mod integrity_api_tests {
             StatusCode::CONFLICT
         );
 
-        // Once CLOSED, clearing succeeds and deletes it
+        // Once CLOSED, clearing archives it and preserves the response contract.
         state
             .real_db
             .call(|conn| {

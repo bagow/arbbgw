@@ -1,4 +1,4 @@
-//! Performance metrics use reconciled results; legacy rows remain in history.
+//! Dashboard performance metrics use visible, reconciled results.
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ fn read_profile_stats(conn: &Connection, profile: &str) -> rusqlite::Result<Valu
     let (total, pending, legacy): (i64, i64, i64) = conn.query_row(
         "SELECT COUNT(*), COALESCE(SUM(pnl IS NULL),0),
          COALESCE(SUM(accounting_status='LEGACY_UNVERIFIED'),0)
-         FROM trades WHERE status='CLOSED' AND profile_id=?",
+         FROM visible_trades WHERE status='CLOSED' AND profile_id=?",
         [profile],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -30,7 +30,7 @@ fn read_profile_stats(conn: &Connection, profile: &str) -> rusqlite::Result<Valu
         "SELECT COUNT(*),SUM(pnl),COALESCE(SUM(pnl>0),0),COALESCE(SUM(pnl<0),0),
          COALESCE(SUM(CASE WHEN pnl>0 THEN pnl ELSE 0 END),0),
          COALESCE(SUM(CASE WHEN pnl<0 THEN -pnl ELSE 0 END),0),AVG(exit_time-entry_time)
-         FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED'
+         FROM visible_trades WHERE status='CLOSED' AND accounting_status='VERIFIED'
          AND pnl IS NOT NULL AND profile_id=?",
         [profile],
         |r| {
@@ -48,7 +48,7 @@ fn read_profile_stats(conn: &Connection, profile: &str) -> rusqlite::Result<Valu
     // Select the latest window first, then restore chronological order.
     let mut stmt = conn.prepare(
         "SELECT pnl,exchange_a,exchange_b FROM (
-         SELECT id,exit_time,pnl,exchange_a,exchange_b FROM trades
+         SELECT id,exit_time,pnl,exchange_a,exchange_b FROM visible_trades
          WHERE status='CLOSED' AND accounting_status='VERIFIED' AND pnl IS NOT NULL
          AND profile_id=? ORDER BY exit_time DESC,id DESC LIMIT 1000)
          ORDER BY exit_time,id",
@@ -61,7 +61,7 @@ fn read_profile_stats(conn: &Connection, profile: &str) -> rusqlite::Result<Valu
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut stmt = conn.prepare(
-        "SELECT pair,SUM(pnl) AS net FROM trades WHERE status='CLOSED'
+        "SELECT pair,SUM(pnl) AS net FROM visible_trades WHERE status='CLOSED'
          AND accounting_status='VERIFIED' AND pnl IS NOT NULL AND profile_id=?
          GROUP BY pair ORDER BY net DESC,pair LIMIT 10",
     )?;
@@ -73,7 +73,7 @@ fn read_profile_stats(conn: &Connection, profile: &str) -> rusqlite::Result<Valu
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut stmt = conn.prepare(
-        "SELECT exchange_a,exchange_b,SUM(pnl) FROM trades WHERE status='CLOSED'
+        "SELECT exchange_a,exchange_b,SUM(pnl) FROM visible_trades WHERE status='CLOSED'
          AND accounting_status='VERIFIED' AND pnl IS NOT NULL AND profile_id=?
          GROUP BY exchange_a,exchange_b",
     )?;
@@ -98,9 +98,9 @@ fn read_profile_stats(conn: &Connection, profile: &str) -> rusqlite::Result<Valu
         .map(|(pair, pnl)| json!({"pair":pair,"pnl":pnl}))
         .collect();
     let mut stmt = conn.prepare(
-        "SELECT exchange_a,net_pnl_a FROM trades WHERE status='CLOSED'
+        "SELECT exchange_a,net_pnl_a FROM visible_trades WHERE status='CLOSED'
          AND accounting_status='VERIFIED' AND pnl IS NOT NULL AND profile_id=?1
-         UNION ALL SELECT exchange_b,net_pnl_b FROM trades WHERE status='CLOSED'
+         UNION ALL SELECT exchange_b,net_pnl_b FROM visible_trades WHERE status='CLOSED'
          AND accounting_status='VERIFIED' AND pnl IS NOT NULL AND profile_id=?1",
     )?;
     let mut exchanges: HashMap<String, f64> = HashMap::new();
@@ -137,6 +137,7 @@ mod tests {
           net_pnl_a REAL,net_pnl_b REAL);",
         )
         .unwrap();
+        c.execute_batch(crate::db::HISTORY_SCHEMA).unwrap();
         c
     }
     #[test]

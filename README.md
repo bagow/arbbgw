@@ -98,6 +98,10 @@ The desktop process polls once a minute, marks stale results and notifies the lo
 
 The shadow sampler reserves up to four of the existing 20 recording slots for tracking subsequent quotes. An `outcome_followup` record contains the venue and pair identifiers and the current books. It can value an existing simulated position and cannot start another one. Neither a retained pair nor a recorded quote requests market data or initiates a trade. A gap longer than 750 ms leaves the nomination outcome unresolved.
 
+### Clearing history
+
+Clear History archives completed and cancelled trades for an inactive profile without open positions. The API and performance reports read `visible_trades`. The execution journal keeps receipts, settlement checks, the rolling loss limit and the pair quarantine intact. Clearing history does not change exchange balances or reset trade IDs. New trades appear automatically.
+
 ## Development and deployment
 
 Run Rust checks, tests, release builds, and Clippy in GitHub Actions only; do not build Rust locally or on the VPS. `.github/workflows/deploy.yml` checks every `fix/**` push and `main` PR, builds release artifacts once, and deploys only tested artifacts. Confirm the exact deployed SHA through `/health`.

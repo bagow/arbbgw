@@ -63,8 +63,8 @@ pub(super) struct FillBounds {
     pub confirmed_ms: i64,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum EntryReservation {
-    Reserved(i64),
+pub enum EntryReservation<Owner = i64> {
+    Reserved(Owner),
     DailyLossLimit(f64),
     PairLossQuarantine(i64),
     UnsettledAccounting(i64),
@@ -103,7 +103,7 @@ impl Journal {
         Ok(())
     }
     /// Test-only reservation helper. Production uses
-    /// [`Self::reserve_and_prepare_entry`], which commits the risk checks,
+    /// [`Self::reserve_and_claim_entry`], which commits the risk checks,
     /// both order identities and the send intents in one transaction.
     #[cfg(test)]
     pub async fn reserve(&self, plan: Plan) -> anyhow::Result<Option<i64>> {
@@ -138,10 +138,19 @@ impl Journal {
             tx.commit()?;Ok(Some(id))
         }).await?)
     }
-    /// Final local durability boundary before both websocket writes. Risk
-    /// checks, trade reservation, order identities and send intents commit in
-    /// one FULL-sync transaction.
+    #[cfg(test)]
     pub async fn reserve_and_prepare_entry(&self, plan: Plan, orders: &[JournalOrder]) -> anyhow::Result<EntryReservation> {
+        self.reserve_and_claim_entry(plan, orders, Some).await
+    }
+    /// Final local durability boundary before both websocket writes. Acquire
+    /// the in-memory owner before publishing ENTRY to the supervisor. Only
+    /// the successful commit returns the owner to the dispatch task.
+    pub async fn reserve_and_claim_entry<Owner: Send + 'static>(
+        &self,
+        plan: Plan,
+        orders: &[JournalOrder],
+        claim: impl FnOnce(i64) -> Option<Owner> + Send + 'static,
+    ) -> anyhow::Result<EntryReservation<Owner>> {
         if orders.len() != 2 { anyhow::bail!("Entry reservation requires exactly two orders"); }
         let signal = &plan.signal;
         let mut seen_a = false;
@@ -212,8 +221,19 @@ impl Journal {
                 tx.execute("INSERT INTO execution_orders(client_id,trade_id,leg,exchange,request,observation,created_ms,updated_ms) VALUES(?,?,?,?,?,?,?,?)",params![client_id,id,leg,exchange,request,observation,now,now])?;
                 tx.execute("INSERT INTO execution_events(client_id,trade_id,event,at_ms,detail) VALUES(?,?,'SEND_STARTED',?,NULL)",params![client_id,id,now])?;
             }
+            // Return the RAII guard through the SQLite worker's reply. A failed
+            // commit or a dropped receiver releases it without an order replay.
+            let owner = claim(id).ok_or_else(|| tokio_rusqlite::Error::Other(
+                "New trade already has an execution owner".into()
+            ))?;
             tx.commit()?;
-            Ok(EntryReservation::Reserved(id))
+            Ok(EntryReservation::Reserved(owner))
+        }).await?)
+    }
+    pub async fn entry_pending(&self, id: i64) -> anyhow::Result<bool> {
+        Ok(self.db.call(move |c| {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM trades WHERE id=? AND status='ENTRY')",
+                [id], |r| r.get::<_, bool>(0)).map_err(Into::into)
         }).await?)
     }
     #[cfg(test)]
@@ -391,7 +411,7 @@ impl Journal {
         self.db.call(move |c|{c.execute("UPDATE trades SET status=?,close_reason=?,close_error=NULL WHERE id=? AND status NOT IN ('CLOSED','CANCELLED')",params![state,reason,id])?;Ok(())}).await?;
         Ok(())
     }
-    /// Match the active accounting veto in reserve_and_prepare_entry.
+    /// Match the active accounting veto in reserve_and_claim_entry.
     pub async fn accounting_blocks(&self) -> anyhow::Result<Vec<serde_json::Value>> {
         let since = super::utils::now_ms() - ACCOUNTING_BLOCK_MS;
         let rows = self.db.call(move |c| {
@@ -699,7 +719,10 @@ pub fn aggregate(orders: &[JournalOrder], leg: &str) -> LegTotals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::managed::claim;
     use crate::engine::orders::OrderState;
+    use crate::state::EngineContext;
+    use std::sync::Arc;
     fn plan() -> Plan {
         Plan {
             funding_deadline_ms: None,
@@ -792,6 +815,9 @@ mod tests {
         };
         j.init().await.unwrap();
         let recovered = j.active().await.unwrap().remove(0);
+        let restarted = Arc::new(EngineContext::default());
+        let _supervisor = claim(&restarted, recovered.id).unwrap();
+        assert!(j.entry_pending(recovered.id).await.unwrap());
         assert_eq!(recovered.plan.funding_deadline_ms, Some(1_900_000_000_000));
         assert_eq!(
             recovered.plan.funding_settlement_ms,
@@ -1078,6 +1104,92 @@ mod tests {
         b.exchange = "binance".into();
         b.request.client_id = "other-id".into();
         [a, b]
+    }
+
+    #[tokio::test]
+    async fn supervisor_cannot_steal_entry_before_dispatcher_resumes() {
+        let j = setup().await;
+        let ctx = Arc::new(EngineContext::default());
+        let owner_ctx = Arc::clone(&ctx);
+        let orders = new_entry_orders();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let mut reservation = Box::pin(j.reserve_and_claim_entry(plan(), &orders, move |id| {
+            // Hold the worker until the dispatch future has yielded. Queue
+            // active() behind the commit, without polling the dispatch reply.
+            let _ = wait.recv();
+            claim(&owner_ctx, id)
+        }));
+        assert!(futures_util::poll!(reservation.as_mut()).is_pending());
+        resume.send(()).unwrap();
+        let row = j.active().await.unwrap().remove(0);
+        assert_eq!(row.state, "ENTRY");
+        assert!(claim(&ctx, row.id).is_none());
+        assert!(claim(&ctx, row.id + 1).is_some(), "unrelated trade remains available");
+
+        // A cancelled dispatcher drops its unconsumed SQLite reply. The
+        // supervisor must recover this entry as unknown, without resending.
+        drop(reservation);
+        let _supervisor = claim(&ctx, row.id).unwrap();
+        assert!(j.entry_pending(row.id).await.unwrap());
+        let pending = j.orders(row.id).await.unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|o| o.observation.state == OrderState::Unknown));
+    }
+
+    #[tokio::test]
+    async fn stale_entry_snapshot_cannot_interrupt_a_successful_open() {
+        let j = setup().await;
+        let ctx = Arc::new(EngineContext::default());
+        let owner_ctx = Arc::clone(&ctx);
+        let EntryReservation::Reserved(owner) = j.reserve_and_claim_entry(
+            plan(), &new_entry_orders(), move |id| claim(&owner_ctx, id)
+        ).await.unwrap() else { panic!("entry reservation failed") };
+        let stale = j.active().await.unwrap().remove(0);
+        assert_eq!(stale.state, "ENTRY");
+        assert!(claim(&ctx, stale.id).is_none());
+        j.state(stale.id, "OPEN", "test").await.unwrap();
+        drop(owner);
+        let _supervisor = claim(&ctx, stale.id).unwrap();
+        assert!(!j.entry_pending(stale.id).await.unwrap());
+        assert_eq!(j.active().await.unwrap()[0].state, "OPEN");
+    }
+
+    #[tokio::test]
+    async fn conflicting_owner_rolls_back_both_send_intents() {
+        let j = setup().await;
+        let ctx = Arc::new(EngineContext::default());
+        let _existing = claim(&ctx, 1).unwrap();
+        let owner_ctx = Arc::clone(&ctx);
+        let result = j.reserve_and_claim_entry(
+            plan(), &new_entry_orders(), move |id| claim(&owner_ctx, id)
+        ).await;
+        assert!(result.is_err());
+        assert!(j.active().await.unwrap().is_empty());
+        assert!(j.orders(1).await.unwrap().is_empty());
+        assert!(claim(&ctx, 1).is_none(), "rollback must preserve the existing owner");
+        let count: i64 = j.db.call(|c| {
+            c.query_row("SELECT COUNT(*) FROM execution_events", [], |r| r.get(0))
+                .map_err(Into::into)
+        }).await.unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn dispatcher_panic_releases_entry_for_recovery() {
+        let j = setup().await;
+        let ctx = Arc::new(EngineContext::default());
+        let owner_ctx = Arc::clone(&ctx);
+        let EntryReservation::Reserved(owner) = j.reserve_and_claim_entry(
+            plan(), &new_entry_orders(), move |id| claim(&owner_ctx, id)
+        ).await.unwrap() else { panic!("entry reservation failed") };
+        let task = tokio::spawn(async move {
+            let _owner = owner;
+            panic!("simulated dispatcher failure");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        let pending = j.active().await.unwrap().remove(0);
+        assert!(claim(&ctx, pending.id).is_some());
+        assert!(j.entry_pending(pending.id).await.unwrap());
     }
 
     #[tokio::test]

@@ -141,7 +141,7 @@ impl Drop for BusyGuard {
         ENTRY_BUSY.store(false, Ordering::Release);
     }
 }
-struct TradeGuard {
+pub(super) struct TradeGuard {
     ctx: Arc<EngineContext>,
     id: i64,
 }
@@ -150,7 +150,7 @@ impl Drop for TradeGuard {
         self.ctx.closing_in_flight.remove(&self.id);
     }
 }
-fn claim(ctx: &Arc<EngineContext>, id: i64) -> Option<TradeGuard> {
+pub(super) fn claim(ctx: &Arc<EngineContext>, id: i64) -> Option<TradeGuard> {
     match ctx.closing_in_flight.entry(id) {
         dashmap::mapref::entry::Entry::Vacant(v) => {
             v.insert(true);
@@ -826,8 +826,10 @@ pub fn propose(
     {
         return;
     }
+    // The future owns this guard even if cancelled before its first poll.
+    let busy = BusyGuard;
     tokio::spawn(async move {
-        let _busy = BusyGuard;
+        let _busy = busy;
         if let Err(e) = enter(signals, settings, &prices, &http, &keys, &j, &ctx, &ts).await {
             kill(&ctx, &j, e.to_string()).await;
         }
@@ -1190,8 +1192,14 @@ async fn enter(
         // exchange's acknowledgement or fill report.
         let mut order_a = request(&t, "A", s.target_qty_a, limit_a, false);
         let mut order_b = request(&t, "B", s.target_qty_b, limit_b, false);
-        let id = match j.reserve_and_prepare_entry(plan, &[order_a.clone(), order_b.clone()]).await? {
-            EntryReservation::Reserved(id) => id,
+        let owner_ctx = Arc::clone(ctx);
+        let reservation = j.reserve_and_claim_entry(
+            plan,
+            &[order_a.clone(), order_b.clone()],
+            move |id| claim(&owner_ctx, id),
+        ).await?;
+        let guard = match reservation {
+            EntryReservation::Reserved(guard) => guard,
             EntryReservation::DailyLossLimit(daily) => {
                 kill(ctx,j,format!("Daily VERIFIED loss limit reached for {}: {:.4} <= -{:.4} USDT",p.id,daily,p.daily_loss_limit_usdt)).await;
                 return Ok(());
@@ -1216,14 +1224,10 @@ async fn enter(
                 continue;
             }
         };
+        // Keep ownership through both submissions and the state projection.
+        let id = guard.id;
         t.id=id; order_a.trade_id=id; order_b.trade_id=id;
         record_entry_decision(ctx, "trade_reserved_and_prepared");
-        // The supervisor may observe the freshly committed row first. In that
-        // case it already owns the trade; failing here would kill the engine
-        // for a benign race.
-        let Some(_guard) = claim(ctx, id) else {
-            return Ok(());
-        };
         let dispatch_clock = std::time::Instant::now();
         let (fill_a, fill_b) = tokio::join!(
             async {
@@ -1439,6 +1443,12 @@ async fn manage(
     prices: &PriceMap,
     ctx: &Arc<EngineContext>,
 ) -> anyhow::Result<()> {
+    // active() may have read ENTRY just before the dispatcher published OPEN
+    // and released its guard. Only recover a genuinely interrupted entry.
+    // The next supervisor tick will process any newer state normally.
+    if t.state == "ENTRY" && !j.entry_pending(t.id).await? {
+        return Ok(());
+    }
     let mut orders = j.orders(t.id).await?;
     for o in &orders {
         if !o.observation.state.terminal() {
@@ -1522,19 +1532,10 @@ async fn manage(
                 .fee_with_reserve(super::utils::get_exchange_fee(&o.exchange, &s.pair, 0.001, ctx))
         })
         .sum();
-    // One formula for average, worst-case and fallback valuation: gross PnL at
-    // the given exit prices minus paid fees and a fee reserve for the remainder.
+    // Include realized fills and mark only the remaining quantity, then deduct
+    // all paid fees and the reserve for closing the remainder.
     let net_at = |price_a: f64, price_b: f64| -> (f64, f64) {
-        let pnl = super::pnl::calculate_gross_pnl(
-            s.is_a_higher,
-            a.entry_price(),
-            b.entry_price(),
-            price_a,
-            price_b,
-            a.remaining(),
-            b.remaining(),
-        )
-        .gross_pnl;
+        let pnl = super::pnl::marked_gross_pnl(s.is_a_higher, &a, &b, price_a, price_b);
         let reserve = a.remaining()
             * price_a
             * super::utils::get_exchange_fee(&s.exchange_a, &s.pair, 0.001, ctx)

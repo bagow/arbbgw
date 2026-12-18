@@ -2,6 +2,35 @@ pub struct PnlResult {
     pub gross_pnl: f64,
 }
 
+/// Value the complete position after a partial close. Only the residual
+/// quantities move with the market. Paid fees are accounted for separately.
+pub fn marked_gross_pnl(
+    short_a: bool,
+    a: &super::journal::LegTotals,
+    b: &super::journal::LegTotals,
+    price_a: f64,
+    price_b: f64,
+) -> f64 {
+    let remaining = calculate_gross_pnl(
+        short_a,
+        a.entry_price(),
+        b.entry_price(),
+        price_a,
+        price_b,
+        a.remaining(),
+        b.remaining(),
+    )
+    .gross_pnl;
+    let realized_a = a.exit_value - a.entry_price() * a.closed;
+    let realized_b = b.exit_value - b.entry_price() * b.closed;
+    remaining
+        + if short_a {
+            realized_b - realized_a
+        } else {
+            realized_a - realized_b
+        }
+}
+
 /// Calculate current gross PnL for a position based on actual coin sizes
 pub fn calculate_gross_pnl(
     is_a_higher: bool,
@@ -65,5 +94,57 @@ mod tests {
         let one = calculate_gross_pnl(true, 101.0, 100.0, 100.5, 100.5, 1.0, 1.0);
         let ten = calculate_gross_pnl(true, 101.0, 100.0, 100.5, 100.5, 10.0, 10.0);
         approx(ten.gross_pnl, one.gross_pnl * 10.0);
+    }
+
+    #[test]
+    fn partial_close_keeps_realized_cash_on_each_side() {
+        use super::super::journal::LegTotals;
+        // Short 2 at 101, buy one back at 97 and mark the remainder at 103.
+        // Long 2 at 100, both already sold at 99.5. Net gross = 4 - 2 - 1.
+        let a = LegTotals {
+            opened: 2.0,
+            closed: 1.0,
+            entry_value: 202.0,
+            exit_value: 97.0,
+            fee: 0.1,
+        };
+        let b = LegTotals {
+            opened: 2.0,
+            closed: 2.0,
+            entry_value: 200.0,
+            exit_value: 199.0,
+            fee: 0.2,
+        };
+        approx(marked_gross_pnl(true, &a, &b, 103.0, 0.0), 1.0);
+        approx(marked_gross_pnl(false, &b, &a, 500.0, 103.0), 1.0);
+        approx(marked_gross_pnl(true, &a, &b, 106.0, 500.0), -2.0);
+    }
+
+    #[test]
+    fn marks_converge_to_the_actual_exit_proceeds() {
+        use super::super::journal::LegTotals;
+        let a = LegTotals {
+            opened: 3.0,
+            entry_value: 303.0,
+            ..Default::default()
+        };
+        let b = LegTotals {
+            opened: 3.0,
+            entry_value: 300.0,
+            ..Default::default()
+        };
+        approx(marked_gross_pnl(true, &a, &b, 102.0, 101.0), 0.0);
+        let a = LegTotals {
+            closed: 3.0,
+            exit_value: 309.0,
+            ..a
+        };
+        let b = LegTotals {
+            closed: 3.0,
+            exit_value: 297.0,
+            ..b
+        };
+        approx(marked_gross_pnl(true, &a, &b, 0.0, 0.0), -9.0);
+        approx(marked_gross_pnl(false, &a, &b, 0.0, 0.0), 9.0);
     }
 }
