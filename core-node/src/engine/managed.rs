@@ -190,34 +190,6 @@ fn ticker_is_fresh(prices: &PriceMap, ex: &str, pair: &str, now: i64) -> bool {
         ))
 }
 
-fn executable_quote(
-    prices: &PriceMap,
-    ctx: &EngineContext,
-    ex: &str,
-    pair: &str,
-    buy: bool,
-    qty: f64,
-) -> Option<super::book::DepthQuote> {
-    if !qty.is_finite() || qty <= 0.0 {
-        return None;
-    }
-    let now = now_ms();
-    if !ticker_is_fresh(prices, ex, pair, now) {
-        return None;
-    }
-    if let Some(book) = ctx.l2_books.get(&format!("{}:{}", ex, pair)) {
-        if super::utils::local_timestamp_is_fresh(now, book.updated_ms, 750) {
-            let bid = book.bids.first()?.0;
-            let ask = book.asks.first()?.0;
-            if !bid.is_finite() || !ask.is_finite() || bid <= 0.0 || bid >= ask {
-                return None;
-            }
-            return super::book::quote(&book.bids, &book.asks, buy, qty);
-        }
-    }
-    None
-}
-
 async fn actual_taker_fee(
     connector: &dyn ExchangeConnector,
     exchange: &str,
@@ -1509,34 +1481,21 @@ async fn manage(
         .is_some_and(|d| now_ms() >= d);
     let timed =
         t.plan.settings.max_holding_time_ms > 0 && elapsed > t.plan.settings.max_holding_time_ms;
-    let (quote_a, quote_b) = (
-        executable_quote(
-            prices,
+    let quote_ms = now_ms();
+    let quotes = if ticker_is_fresh(prices, &s.exchange_a, &s.pair, quote_ms)
+        && ticker_is_fresh(prices, &s.exchange_b, &s.pair, quote_ms)
+    {
+        super::scanner::exit_quotes(
             ctx,
-            &s.exchange_a,
-            &s.pair,
+            &format!("{}:{}", s.exchange_a, s.pair),
+            &format!("{}:{}", s.exchange_b, s.pair),
             s.is_a_higher,
             a.remaining(),
-        ),
-        executable_quote(
-            prices,
-            ctx,
-            &s.exchange_b,
-            &s.pair,
-            !s.is_a_higher,
             b.remaining(),
-        ),
-    );
-    let synchronized_books = super::scanner::execution_books_are_fresh(
-        ctx,
-        &format!("{}:{}", s.exchange_a, s.pair),
-        &format!("{}:{}", s.exchange_b, s.pair),
-        now_ms(),
-    );
-    let (pxa, pxb) = if synchronized_books {
-        (quote_a.map(|q| q.vwap), quote_b.map(|q| q.vwap))
+            quote_ms,
+        )
     } else {
-        (None, None)
+        None
     };
     let mut profit = false;
     let mut hard_stop = false;
@@ -1580,7 +1539,8 @@ async fn manage(
     // it is not settled cash, it can flip sign, and adding it masked hard
     // stops and lifted the trailing peak. Actual funding is reconciled in
     // the journal after settlement.
-    if let (Some(pa), Some(pb)) = (pxa, pxb) {
+    if let Some((qa, qb)) = quotes {
+        let (pa, pb) = (qa.vwap, qb.vwap);
         let (pnl, percent) = net_at(pa, pb);
         let percent = if balanced { percent } else { 0.0 };
         if balanced {
@@ -1595,18 +1555,10 @@ async fn manage(
             // TP must remain profitable at both hard IOC limits, not merely at
             // their average prices. Otherwise a multi-level book creates partial
             // closes followed by an avoidable emergency market exit.
-            if let (Some(qa), Some(qb)) = (quote_a, quote_b) {
-                let (_, worst_percent) = net_at(qa.worst_price, qb.worst_price);
-                profit = worst_percent >= t.plan.settings.take_profit_percent.max(0.05);
-                // The stop must bound the loss at the IOC limit, not at the
-                // better average price; otherwise it can be exceeded before it
-                // fires and the emergency exit realizes even more.
-                hard_stop = t.plan.settings.hard_stop_percent > 0.0
-                    && worst_percent <= -t.plan.settings.hard_stop_percent;
-            } else {
-                hard_stop = t.plan.settings.hard_stop_percent > 0.0
-                    && percent <= -t.plan.settings.hard_stop_percent;
-            }
+            let (_, worst_percent) = net_at(qa.worst_price, qb.worst_price);
+            profit = worst_percent >= t.plan.settings.take_profit_percent.max(0.05);
+            hard_stop = t.plan.settings.hard_stop_percent > 0.0
+                && worst_percent <= -t.plan.settings.hard_stop_percent;
             trailing_stop = trailing_stop_reached(
                 percent,
                 peak,
@@ -1646,7 +1598,7 @@ async fn manage(
     }
     // Attribute the exit to the most severe trigger: a hard stop that was
     // labelled a funding boundary got a short cooldown and no failure strike.
-    let have_exit_quotes = quote_a.is_some() && quote_b.is_some();
+    let have_exit_quotes = quotes.is_some();
     let profitable_timeout = timed && exit_net_pct.is_some_and(|percent| percent > 0.0);
     let reason = if manual {
         "MANUAL_CLOSE"
@@ -1680,8 +1632,8 @@ async fn manage(
         || funding_due
         || (timed && !(profitable_timeout && have_exit_quotes));
     let mut legs = vec![
-        ("A", a.remaining(), quote_a.map(|q| q.worst_price)),
-        ("B", b.remaining(), quote_b.map(|q| q.worst_price)),
+        ("A", a.remaining(), quotes.map(|(qa, _)| qa.worst_price)),
+        ("B", b.remaining(), quotes.map(|(_, qb)| qb.worst_price)),
     ];
     legs.sort_by_key(|(leg, _, _)| {
         let exchange = if *leg == "A" { &s.exchange_a } else { &s.exchange_b };

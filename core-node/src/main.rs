@@ -1689,7 +1689,7 @@ mod diagnostic_l2_tests {
         let profiles = [settings::TradingSettings {
             max_holding_time_ms: 600_000, ..profile()
         }];
-        let watch = |row| funding_watch(row, &profiles, &ctx, 0.0005, now);
+        let watch = |row: &shared::SpreadRow| funding_watch(row, &profiles, &ctx, 0.0005, now);
         let pending = watch(&row);
         assert!(pending.probe && !pending.prepare && !pending.near);
         for (exchange, rate, fee) in [("kucoin", 0.0024, 0.0006), ("binance", 0.0, 0.0005)] {

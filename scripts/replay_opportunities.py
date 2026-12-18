@@ -576,16 +576,7 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
         "ioc_limit_spread_pct": limit_gross,
         "ioc_stop_net_pct": limit_stop_net,
     }
-    if diagnostic:
-        return {
-            **volume_data, **event,
-            "budget_pass": budget_pass,
-            "hard_stop_pass": stop_pass,
-            "ioc_rejection": limit_rejection,
-            "both_pass": budget_pass and stop_pass and limit_rejection is None,
-        }, "priced"
-    return {
-        **event,
+    event.update({
         "route": (spread["pair"], exchange_a, exchange_b, direction),
         "headroom_pct": budget,
         "entry_a": pa,
@@ -596,10 +587,55 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
         "book_b_updated_ms": book_b["updated_ms"],
         "sample_index": sample.get("_replay_index"),
         "funding_deadline_ms": funding_deadline,
-    }, "eligible"
+    })
+    if diagnostic:
+        return {
+            **volume_data, **event,
+            "budget_pass": budget_pass,
+            "hard_stop_pass": stop_pass,
+            "ioc_rejection": limit_rejection,
+            "both_pass": budget_pass and stop_pass and limit_rejection is None,
+        }, "priced"
+    return event, "eligible"
 
 
-def summarize_nomination_diagnostics(samples, profile, since_ms=0):
+def nomination_paper_trade(entry, samples, profile, nomination_ms):
+    """First confirmed paper entry per nomination, with no future price selection."""
+    last_seen = entry["recorded_ms"]
+    largest_gap = 0
+
+    def path():
+        nonlocal last_seen, largest_gap
+        for sample in samples:
+            if sample.get("nomination_ms") != nomination_ms:
+                continue
+            stamp = sample.get("recorded_ms")
+            if not isinstance(stamp, int) or stamp < last_seen:
+                continue
+            if exit_valuation(entry, sample, profile["max_book_skew_ms"]) is None:
+                continue
+            largest_gap = max(largest_gap, stamp - last_seen)
+            last_seen = stamp
+            yield sample
+
+    result = simulate_exit(path(), entry, {**profile, "time_stop_is_exit": False})
+    # An open mark, even a positive one, is not a closed paper trade.
+    if result["outcome"] == "UNRESOLVED":
+        result["net_usdt"] = result["net_pct"] = None
+    return {
+        "entry_ms": entry["recorded_ms"],
+        "quantity": entry["quantity"],
+        "entry_a": entry["entry_a"],
+        "entry_b": entry["entry_b"],
+        "entry_gross_pct": entry["gross_pct"],
+        "max_gap_ms": largest_gap,
+        **result,
+    }
+
+
+def summarize_nomination_diagnostics(
+    samples, profile, since_ms=0, *, exit_samples=None, confirmation_ms=500
+):
     """Aggregate executable counterfactuals for rejected L1 nominations."""
     groups = {}
     for sample in samples:
@@ -654,6 +690,7 @@ def summarize_nomination_diagnostics(samples, profile, since_ms=0):
             "reasons": Counter(),
             "events": [],
             "diagnostics": [],
+            "reset_count": 0,
         })
         group["rows"] += 1
         recorded_ms = sample.get("recorded_ms")
@@ -668,6 +705,10 @@ def summarize_nomination_diagnostics(samples, profile, since_ms=0):
             bypass_volume=capture_reason == "low_volume_l1_nomination",
         )
         group["reasons"][reason] += 1
+        if reason == "priced" and event["both_pass"]:
+            event["reset_at_ms"] = group["reset_count"]
+        else:
+            group["reset_count"] += 1
         if event is not None:
             group["diagnostics"].append(event)
             if reason == "priced":
@@ -713,6 +754,15 @@ def summarize_nomination_diagnostics(samples, profile, since_ms=0):
             event["ioc_rejection"] for event in events if event["ioc_rejection"]
         ))
         group["both_pass_samples"] = sum(event["both_pass"] for event in events)
+        group.pop("reset_count")
+        if exit_samples is not None:
+            entry = confirmed_entry(
+                (event for event in events if event["both_pass"]), confirmation_ms,
+            )
+            group["paper_trade"] = (
+                nomination_paper_trade(entry, exit_samples(), profile, group["nomination_ms"])
+                if entry is not None else None
+            )
         report.append(group)
     return report
 
@@ -1308,10 +1358,14 @@ def main():
                     iter_samples(args.database, args.build),
                     profile,
                     args.diagnose_nominations_since_ms,
+                    exit_samples=lambda: iter_samples(args.database, args.build),
+                    confirmation_ms=args.confirmation_ms,
                 ),
                 "limitations": [
                     "The nominated structural/volume gate and fee-timestamp gate are intentionally bypassed for diagnosis.",
-                    "Budget and hard-stop pass counts are counterfactuals, not evidence of fills.",
+                    "Paper trades assume full VWAP fills at the first confirmed opportunity with the frozen nomination baseline.",
+                    "Private readiness and funding blackout are unverified. Missing quotes can hide earlier exits.",
+                    "Each nomination is independent. These estimates are excluded from realized PnL.",
                 ],
             }
             for name, profile in profiles.items()

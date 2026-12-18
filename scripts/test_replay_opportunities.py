@@ -605,6 +605,45 @@ class ReplayParityTests(unittest.TestCase):
             },
         }
 
+    def _paper_samples(self):
+        rows = []
+        for tick in range(8):
+            sample = copy.deepcopy(self.sample)
+            sample.update(capture_reason="unstable_l1_nomination", nomination_ms=99_950)
+            sample["spread"]["has_structural_spread"] = False
+            sample["recorded_ms"] += tick * 100
+            for key in ("book_a", "book_b"):
+                sample[key]["updated_ms"] += tick * 100
+                sample[key]["received_ms"] += tick * 100
+            rows.append(sample)
+        return rows
+
+    def test_paper_trade_first_confirmation_includes_fees_and_uses_future_books(self):
+        rows = self._paper_samples()
+        rows[-1]["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+        report = replay.summarize_nomination_diagnostics(
+            rows, self.profile, exit_samples=lambda: iter(rows),
+        )[0]
+        paper = report["paper_trade"]
+        self.assertEqual(paper["entry_ms"], 100_500)
+        self.assertEqual(paper["exit_ms"], 100_700)
+        self.assertEqual(paper["max_gap_ms"], 100)
+        self.assertEqual(paper["outcome"], "TP")
+        self.assertAlmostEqual(paper["net_usdt"], 1.08 - 201.11 * 0.0005 - 199.99 * 0.0006)
+
+    def test_paper_trade_does_not_count_marks_or_bridge_rejections(self):
+        rows = self._paper_samples()
+        report = replay.summarize_nomination_diagnostics(
+            rows, self.profile, exit_samples=lambda: iter(rows),
+        )[0]
+        self.assertEqual(report["paper_trade"]["outcome"], "UNRESOLVED")
+        self.assertIsNone(report["paper_trade"]["net_usdt"])
+        rows[3]["book_a"]["received_ms"] = 1
+        report = replay.summarize_nomination_diagnostics(
+            rows, self.profile, exit_samples=lambda: self.fail("unexpected exit scan"),
+        )[0]
+        self.assertIsNone(report["paper_trade"])
+
     def test_intersection_can_round_up_or_down_and_reject_empty_grids(self):
         self.assertEqual(replay.lot_size(6, 0.171, 10, 1, 15, 0.174), 30)
         self.assertEqual(replay.lot_size(6, 0.174, 10, 1, 16, 0.165), 40)

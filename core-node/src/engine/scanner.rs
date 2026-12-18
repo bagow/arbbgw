@@ -136,6 +136,30 @@ pub(crate) fn execution_books_are_fresh(
     })
 }
 
+/// Sample both exit sides and the receipt timestamps together. A position
+/// can have different residuals on the two venues after a partial close.
+pub(super) fn exit_quotes(
+    ctx: &EngineContext,
+    key_a: &str,
+    key_b: &str,
+    buy_a: bool,
+    remaining_a: f64,
+    remaining_b: f64,
+    now: i64,
+) -> Option<(super::book::DepthQuote, super::book::DepthQuote)> {
+    let leg = |key: &str, buy, quantity| {
+        let book = ctx.l2_books.get(key)?;
+        if !execution_book_is_fresh(&book, now) {
+            return None;
+        }
+        let quote = super::book::quote(&book.bids, &book.asks, buy, quantity)?;
+        Some((quote, book.received_ms))
+    };
+    let (a, received_a) = leg(key_a, buy_a, remaining_a)?;
+    let (b, received_b) = leg(key_b, !buy_a, remaining_b)?;
+    (received_a.abs_diff(received_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some((a, b))
+}
+
 /// Price the complete physical quantity against both executable books.
 /// L1 quotes are only candidate discovery; a signal must be profitable at L2
 /// VWAP in the same direction before any private REST preflight is attempted.
@@ -1055,6 +1079,23 @@ mod l2_gate_tests {
             updated_ms,
             received_ms: updated_ms,
         }
+    }
+
+    #[test]
+    fn both_residuals_must_have_synchronized_executable_exit_depth() {
+        let ctx = EngineContext::default();
+        let mut a = book(1_000);
+        a.asks.push((102.0, 1.0));
+        ctx.l2_books.insert("a".into(), a);
+        ctx.l2_books.insert("b".into(), book(1_400));
+        let quote = |qty_b| exit_quotes(&ctx, "a", "b", true, 2.0, qty_b, 1_500);
+        let (qa, qb) = quote(1.0).unwrap();
+        assert_eq!((qa.vwap, qb.vwap), (101.5, 100.0));
+        assert!(quote(2.0).is_none());
+        ctx.l2_books.get_mut("b").unwrap().received_ms += 1;
+        assert!(quote(1.0).is_none());
+        ctx.l2_books.get_mut("a").unwrap().received_ms = 749;
+        assert!(quote(1.0).is_none());
     }
 
     #[test]
