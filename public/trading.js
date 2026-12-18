@@ -1916,7 +1916,12 @@ function renderHistoryTable(profileId, history) {
         const pnl = t.pnl == null ? null : Number(t.pnl);
         const pnlColor = pnl == null ? 'var(--text-sub)' : pnl > 0 ? 'var(--green)' : 'var(--red)';
         const accounting = t.accounting_status || 'LEGACY_UNVERIFIED';
-        const accountingLabel = accounting === 'VERIFIED' ? 'Reconciled' : accounting === 'LEGACY_UNVERIFIED' ? 'Legacy: unverified' : 'Reconciliation pending';
+        const accountingLabel = accounting === 'VERIFIED' ? 'Reconciled'
+            : accounting === 'FEES_PENDING' ? 'Waiting for fees'
+            : accounting === 'FUNDING_PENDING' ? 'Waiting for funding'
+            : accounting === 'LEGACY_UNVERIFIED' ? 'Legacy unverified' : 'Reconciliation pending';
+        const feesPending = accounting === 'FEES_PENDING';
+        const fundingPending = feesPending || accounting === 'FUNDING_PENDING';
         const pnlStr = (pnl == null ? '—' : fmtPnL(pnl)) + `<div class="text-sub" style="font-size:.7rem">${accountingLabel}</div>`;
         const rowKey = `${profileId}_h_${t.id}`;
         const isExpanded = expandedRows[profileId]?.has('h_' + t.id);
@@ -1946,11 +1951,11 @@ function renderHistoryTable(profileId, history) {
                         </div>
                         <div class="td-col td-total">
                             <div class="td-line"><span>Gross PnL:</span> <strong style="color:${((t.pnl_a??0)+(t.pnl_b??0))>=0?'var(--green)':'var(--red)'}">${fmtPnL((t.pnl_a??0)+(t.pnl_b??0))}</strong></div>
-                            <div class="td-line"><span>Comm. Paid:</span> <strong style="color:var(--red)">${fmtCost(t.commission_cost)}</strong></div>
+                            <div class="td-line"><span>Comm. Paid:</span> <strong style="color:var(--red)">${feesPending || t.commission_cost == null ? '—' : fmtCost(t.commission_cost)}</strong></div>
                             <div class="td-line"><span>Entry Slip:</span> <strong style="color:var(--red)">${fmtCost(t.slippage_cost)}</strong></div>
                             <div class="td-line"><span>Exit Slip:</span> <strong style="color:var(--red)">${fmtCost(t.exit_slippage_cost??0)}</strong></div>
                             <div class="td-line"><span>Total Slip:</span> <strong style="color:var(--red)">${fmtCost((t.slippage_cost??0)+(t.exit_slippage_cost??0))}</strong></div>
-                            <div class="td-line"><span>Funding:</span> <strong style="color:${(t.funding_cost??0)<=0?'var(--green)':'var(--red)'}">${fmtCost(t.funding_cost)}</strong></div>
+                            <div class="td-line"><span>Funding:</span> <strong style="color:${fundingPending ? 'var(--text-sub)' : (t.funding_cost??0)<=0?'var(--green)':'var(--red)'}">${fundingPending || t.funding_cost == null ? '—' : fmtCost(t.funding_cost)}</strong></div>
                             <div class="td-total-pnl">Net PnL: <span style="color:${pnlColor}">${pnlStr}</span> <span class="text-sub" style="font-weight:400;font-size:.8rem;">(${fmtDuration(t.exit_time-t.entry_time)})</span></div>
                             <div class="td-line" style="margin-top:6px;border-top:1px solid rgba(255,255,255,0.06);padding-top:4px;"><span>Статус:</span> <strong style="font-size:.78rem">${reasonInfo.label}</strong></div>
                             <div class="td-line" style="color:var(--text-sub);font-size:0.72rem;line-height:1.2;margin-top:2px;"><span>${reasonInfo.desc}</span></div>

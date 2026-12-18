@@ -209,7 +209,9 @@ class ReplayOpportunityTests(unittest.TestCase):
         value = replay.exit_valuation(entry, sample)
         self.assertAlmostEqual(value["average"]["net_usdt"], 0.598, places=9)
 
-        sample["book_b"]["updated_ms"] = 1_700
+        sample["book_b"]["updated_ms"] = 1_600
+        self.assertIsNotNone(replay.exit_valuation(entry, sample))
+        sample["book_b"]["updated_ms"] = 1_599
         self.assertIsNone(replay.exit_valuation(entry, sample))
 
     def _exit_entry(self):
@@ -446,11 +448,10 @@ class ReplayOpportunityTests(unittest.TestCase):
             "max_quantity": 100_000.0,
         })
         report = replay.summarize_nomination_diagnostics([coarse], profile, 1_000)
-        self.assertEqual(report[0]["reasons"], {"actual_volume": 1})
+        # No common lot falls in the intersection of both notional ranges.
+        self.assertEqual(report[0]["reasons"], {"lot_grid": 1})
         self.assertEqual(report[0]["priced_samples"], 0)
-        self.assertEqual(report[0]["diagnostic_quantity_min"], 100.0)
-        self.assertAlmostEqual(report[0]["diagnostic_actual_volume_a_usdt_min"], 4.4)
-        self.assertAlmostEqual(report[0]["diagnostic_actual_volume_b_usdt_min"], 4.44)
+        self.assertIsNone(report[0]["diagnostic_quantity_min"])
         self.assertEqual(report[0]["budget_pass_samples"], 0)
         self.assertEqual(report[0]["hard_stop_pass_samples"], 0)
         self.assertEqual(report[0]["both_pass_samples"], 0)
@@ -533,6 +534,7 @@ class ReplayOpportunityTests(unittest.TestCase):
         self.assertEqual(reason, "fee_freshness")
 
         profile["fee_overrides"] = {"binance": 0.0005, "kucoin": 0.0006}
+        sample["spec_a"]["price_tick"] = sample["spec_b"]["price_tick"] = 0.01
         event, reason = replay.evaluate(sample, profile)
         self.assertEqual(reason, "eligible")
         self.assertAlmostEqual(event["fee_a"], 0.0006)
@@ -557,6 +559,232 @@ class ReplayOpportunityTests(unittest.TestCase):
             replay.profile_from_run_config(config, {})
         with self.assertRaises(ValueError):
             replay.profile_from_run_config({**config, "notional_usdt": float("nan")}, technical)
+
+
+class ReplayParityTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = {
+            "notional_usdt": 101.1,
+            "volume_tolerance_pct": 15,
+            "min_entry_spread": 0.9,
+            "max_entry_spread": 5.0,
+            "min_volume_usd": 500_000,
+            "max_intra_spread_pct": 0.2,
+            "min_depth_percent": 100,
+            "min_structural_deviation": 0.0,
+            "hard_stop_percent": 1.0,
+            "slippage_percent": 0.05,
+            "take_profit_percent": 0.1,
+            "max_holding_time_ms": 600_000,
+            "max_book_skew_ms": replay.MAX_EXECUTION_BOOK_SKEW_MS,
+        }
+        spec = {
+            "fetched_ms": 99_000, "quantity_step": 0.01, "price_tick": 0.01,
+            "min_quantity": 0.01, "max_quantity": 100, "min_notional": 5,
+        }
+        self.sample = {
+            "recorded_ms": 100_000,
+            "spread": {
+                "pair": "TESTUSDT", "exchangeA": "binance", "exchangeB": "kucoin",
+                "direction": "binance>kucoin", "spread": 1.10,
+                "structural_spread": 0.2, "structural_verified": True,
+                "has_structural_spread": True, "structural_min": 0.01, "structural_max": 1.2,
+                "volA": 1e6, "volB": 1e6, "bidA": 101.10, "askA": 101.11,
+                "bidB": 99.99, "askB": 100.0,
+            },
+            "spec_a": spec.copy(), "spec_b": spec.copy(),
+            "fee_a_updated_ms": 99_000, "fee_b_updated_ms": 99_000,
+            "fee_a": 0.0005, "fee_b": 0.0006,
+            "book_a": {
+                "bids": [[101.10, 2]], "asks": [[101.11, 2]],
+                "updated_ms": 99_950, "received_ms": 99_960,
+            },
+            "book_b": {
+                "bids": [[99.99, 2]], "asks": [[100, 2]],
+                "updated_ms": 99_950, "received_ms": 99_960,
+            },
+        }
+
+    def test_intersection_can_round_up_or_down_and_reject_empty_grids(self):
+        self.assertEqual(replay.lot_size(6, 0.171, 10, 1, 15, 0.174), 30)
+        self.assertEqual(replay.lot_size(6, 0.174, 10, 1, 16, 0.165), 40)
+        self.assertIsNone(replay.lot_size(6, 0.10, 1, 1, 15, 0.20))
+        self.assertEqual(replay.lot_size(10, 4, 1, 1, 25, 4), 3)
+
+    def test_recorded_rejection_resets_ema_confirmation(self):
+        samples = []
+        for i in range(6):
+            sample = copy.deepcopy(self.sample)
+            sample["recorded_ms"] += 110 * i
+            for key in ("book_a", "book_b"):
+                sample[key]["updated_ms"] += 110 * i
+                sample[key]["received_ms"] += 110 * i
+            samples.append(sample)
+        self.assertEqual(len(replay.summarize(samples, self.profile)["durable_windows"]), 1)
+        samples[2]["spread"]["has_structural_spread"] = False
+        self.assertEqual(replay.summarize(samples, self.profile)["durable_windows"], [])
+
+    def test_receipt_skew_and_freshness_match_entry_and_exit(self):
+        a, b = self.sample["book_a"], self.sample["book_b"]
+        a["updated_ms"] = 99_300
+        b["received_ms"] = a["received_ms"] - 400
+        entry, reason = replay.evaluate(self.sample, self.profile)
+        self.assertEqual(reason, "eligible")
+        self.assertIsNotNone(replay.exit_valuation(entry, self.sample))
+        b["received_ms"] -= 1
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "book_skew")
+        self.assertEqual(replay.diagnose_nomination_sample(self.sample, self.profile)[1], "book_skew")
+        self.assertIsNone(replay.exit_valuation(entry, self.sample))
+        b["received_ms"] = 99_249
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "book_freshness")
+        del b["received_ms"]
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "book_freshness")
+        del a["received_ms"]
+        report = replay.summarize([self.sample], self.profile)
+        self.assertEqual(report["legacy_book_samples"], 1)
+        self.assertEqual(report["reasons"], {"book_skew": 1})
+
+    def test_stop_rejects_thin_exit_tail_even_if_vwap_passes(self):
+        entry, _ = replay.evaluate(self.sample, self.profile)
+        self.sample["book_a"]["asks"] = [[101.11, 0.99], [102.11, 0.01]]
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "hard_stop_compatibility")
+        diagnostic, _ = replay.diagnose_nomination_sample(self.sample, self.profile)
+        self.assertFalse(diagnostic["hard_stop_pass"])
+        self.assertAlmostEqual(diagnostic["initial_liquidation_net_pct"], -0.248371909)
+        self.assertAlmostEqual(diagnostic["initial_stop_net_pct"], -1.228090010)
+        result = replay.simulate_exit([self.sample], entry, self.profile)
+        self.assertEqual(result["outcome"], "HARD_STOP")
+        self.assertAlmostEqual(result["net_pct"], -0.248371909)
+        self.assertAlmostEqual(result["worst_exit_net_pct"], -1.228090010)
+
+    def test_retained_nomination_is_not_live_ticker_evidence(self):
+        self.sample["spread"]["sourceMsA"] = 98_999
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "ticker_freshness")
+        self.assertEqual(replay.diagnose_nomination_sample(self.sample, self.profile)[1], "priced")
+        self.sample["spread"]["sourceMsA"] = 99_000
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "eligible")
+
+    def test_time_stop_needs_a_nearby_post_deadline_observation(self):
+        self.profile["max_holding_time_ms"] = 100
+        entry, _ = replay.evaluate(self.sample, self.profile)
+        self.sample["recorded_ms"] = 100_110
+        self.assertEqual(replay.simulate_exit([self.sample], entry, self.profile)["outcome"], "TIME_STOP")
+        self.sample["recorded_ms"] = 100_351
+        self.assertEqual(replay.simulate_exit([self.sample], entry, self.profile)["outcome"], "UNRESOLVED")
+
+    def test_disabled_stop_and_unlimited_holding(self):
+        self.profile.update(hard_stop_percent=0, max_holding_time_ms=0, time_stop_is_exit=True)
+        entry, _ = replay.evaluate(self.sample, self.profile)
+        self.sample["recorded_ms"] += 50
+        self.assertEqual(replay.simulate_exit([self.sample], entry, self.profile)["outcome"], "UNRESOLVED")
+        self.sample["book_a"]["asks"] = [[100.00, 2]]
+        self.sample["book_a"]["bids"] = [[99.99, 2]]
+        self.assertEqual(replay.simulate_exit([self.sample], entry, self.profile)["outcome"], "TP")
+
+    def test_rounded_ioc_prices_must_preserve_the_entry_budget_and_stop(self):
+        self.sample["book_a"]["bids"] = [[101.10, 0.99], [100.40, 0.01]]
+        self.sample["book_b"]["asks"] = [[100, 0.99], [100.30, 0.01]]
+        self.profile.update(min_entry_spread=1.0, hard_stop_percent=2.0)
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "ioc_entry_budget")
+        diagnostic, _ = replay.diagnose_nomination_sample(self.sample, self.profile)
+        self.assertAlmostEqual(diagnostic["ioc_limit_spread_pct"], (100.36 / 100.34 - 1) * 100)
+        self.assertAlmostEqual(diagnostic["ioc_stop_net_pct"], -1.316194699)
+        self.profile["hard_stop_percent"] = 1.0
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "ioc_hard_stop")
+
+    def test_specification_is_rechecked_after_rounding(self):
+        self.sample["spec_a"]["min_notional"] = 101.08
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "ioc_specification_a")
+        self.assertAlmostEqual(replay.bounded_ioc_price(101.10, False, 0.05, 0.01), 101.05)
+        self.assertAlmostEqual(replay.bounded_ioc_price(100.00, True, 0.05, 0.01), 100.05)
+
+    def test_optional_sigma_and_depth_gates(self):
+        self.sample["spread"]["spread_sigma_pct"] = 0.4
+        self.profile.update(min_depth_percent=0, k_sigma=2)
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "l1_deviation")
+        self.profile["k_sigma"] = 1
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "eligible")
+
+    def test_ema_funding_blackout_and_deadline(self):
+        self.sample["funding_a"] = {"rate": 0.0, "next_ts": 700_000}
+        self.sample["funding_b"] = {"rate": 0.0, "next_ts": 800_000}
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "funding_blackout")
+        self.sample["funding_a"]["next_ts"] += 1
+        entry, _ = replay.evaluate(self.sample, self.profile)
+        self.assertEqual(entry["funding_deadline_ms"], 640_001)
+        self.sample["recorded_ms"] = 640_001
+        for key in ("book_a", "book_b"):
+            self.sample[key].update(updated_ms=640_000, received_ms=640_001)
+        result = replay.simulate_exit([self.sample], entry, self.profile)
+        self.assertEqual(result["outcome"], "FUNDING_BOUNDARY")
+
+    def funding_snapshot(self):
+        # EGLD entry-size and fee example with synthetic depth.
+        self.profile.update(
+            notional_usdt=6, min_depth_percent=500, min_entry_spread=1,
+            min_structural_deviation=0.35, hard_stop_percent=0.4,
+        )
+        self.sample["spread"].update(
+            exchangeA="kucoin", exchangeB="binance", direction="kucoin>binance",
+            has_structural_spread=False, spread=0.15854, bidA=2.527, askA=2.528,
+            bidB=2.522, askB=2.523,
+        )
+        self.sample.update(
+            fee_a=0.0006, fee_b=0.0005,
+            funding_a={"rate": -0.004731, "next_ts": 169_643},
+            funding_b={"rate": -0.00944243, "next_ts": 169_643},
+        )
+        self.sample["book_a"].update(bids=[[2.527, 20]], asks=[[2.528, 20]])
+        self.sample["book_b"].update(bids=[[2.522, 20]], asks=[[2.523, 20]])
+        for key in ("spec_a", "spec_b"):
+            self.sample[key].update(price_tick=0.001, quantity_step=0.1)
+
+    def test_funding_counts_do_not_credit_projected_payments_to_pnl(self):
+        self.funding_snapshot()
+        entry, reason = replay.evaluate_funding(self.sample, self.profile)
+        self.assertEqual(reason, "eligible")
+        self.assertAlmostEqual(entry["initial_stop_net_pct"], -0.298990898)
+        self.assertAlmostEqual(entry["headroom_pct"], 0.027923502)
+        report = replay.summarize([self.sample, self.sample], self.profile)
+        self.assertEqual(report["funding_capture"]["eligible_samples"], 2)
+        self.assertEqual(report["funding_capture"]["distinct_route_settlements"], 1)
+        self.assertEqual(report["confirmed_cycles"], [])
+        self.assertEqual(report["reasons"], {"funding_priority": 2})
+
+    def test_funding_requires_both_schedules_correct_direction_and_sufficient_credit(self):
+        self.funding_snapshot()
+        self.sample["funding_b"] = None
+        self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "funding_unavailable")
+        self.sample["funding_b"] = {"rate": -0.00944243, "next_ts": 160_000}
+        self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "funding_window")
+        self.sample["funding_b"].update(next_ts=169_643, rate=0.001)
+        self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "funding_edge")
+        self.sample["funding_b"]["rate"] = -0.0065
+        self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "funding_liquidation_budget")
+        self.sample["funding_b"]["rate"] = -0.00944243
+        self.profile["max_holding_time_ms"] = 0
+        self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "eligible")
+        self.sample["book_a"]["asks"] = [[2.528, 2.3], [2.529, 0.1]]
+        self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "hard_stop_compatibility")
+
+    def test_limit_prices_can_consume_funding_surplus(self):
+        self.funding_snapshot()
+        self.profile["hard_stop_percent"] = 0.5
+        self.sample["book_a"]["bids"] = [[2.527, 2.3], [2.526, 20]]
+        self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "ioc_funding_budget")
+
+    def test_negative_basis_can_breach_volume_tolerance_at_ioc_limits(self):
+        self.funding_snapshot()
+        self.profile.update(hard_stop_percent=0.5, volume_tolerance_pct=1.08)
+        self.sample["book_a"].update(bids=[[2.523, 20]], asks=[[2.524, 20]])
+        self.sample["book_b"].update(bids=[[2.526, 20]], asks=[[2.527, 20]])
+        self.sample["spread"].update(
+            bidA=2.523, askA=2.524, bidB=2.526, askB=2.527, spread=-0.15829
+        )
+        self.sample["spec_b"]["price_tick"] = 0.0001
+        self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "ioc_volume")
+        self.profile["volume_tolerance_pct"] = 15
+        self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "eligible")
 
 
 if __name__ == "__main__":

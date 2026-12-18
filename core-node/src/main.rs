@@ -82,6 +82,7 @@ fn l1_lot_is_profile_compatible(
     engine::scanner_common::compute_lot_size(
         profile.trade_volume,
         entry_a,
+        entry_b,
         multiplier_a,
         multiplier_b,
         volume_tolerance_pct,
@@ -715,6 +716,7 @@ async fn main() -> Result<()> {
                                 row.pair == nomination.row.pair
                                     && row.exchange_a == nomination.row.exchange_a
                                     && row.exchange_b == nomination.row.exchange_b
+                                    && row.direction == nomination.row.direction
                             })).cloned().collect();
                         let mut shadow_rows = engine::shadow::capture(
                             &ordinary_rows,
@@ -1104,8 +1106,8 @@ async fn main() -> Result<()> {
                                 continue;
                             };
                             let diagnostic_key = format!(
-                                "{}:{}:{}:{}",
-                                capture_reason, row.exchange_a, row.exchange_b, row.pair,
+                                "{}:{}:{}:{}:{}",
+                                capture_reason, row.exchange_a, row.exchange_b, row.pair, row.direction,
                             );
                             if !retain_diagnostic(
                                 &t_e_ctx,
@@ -1385,6 +1387,15 @@ async fn handle_close_position(
     ))
 }
 
+fn accounting_ready(
+    active_profiles: &[String],
+    blocks: Option<&[serde_json::Value]>,
+) -> bool {
+    blocks.is_some_and(|blocks| active_profiles.iter().any(|id| {
+        !blocks.iter().any(|row| row["profile_id"].as_str() == Some(id.as_str()))
+    }))
+}
+
 async fn handle_health(
     State((journal, ctx)): State<(engine::journal::Journal, Arc<state::EngineContext>)>,
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
@@ -1411,6 +1422,19 @@ async fn handle_health(
         .load(std::sync::atomic::Ordering::Acquire);
     let age = now - supervisor_tick_ms;
     let active = journal.active().await;
+    let active_profiles: Vec<String> = match &ctx.profiles_db {
+        Some(db) => db.call(|conn| {
+            let mut query = conn.prepare(
+                "SELECT id FROM trading_profiles WHERE mode='real' AND is_active=1 ORDER BY id"
+            )?;
+            let rows = query.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let accounting_blocks = journal.accounting_blocks().await.ok();
+    let accounting_ready = accounting_ready(&active_profiles, accounting_blocks.as_deref());
     let process_healthy =
         active.is_ok() && engine::utils::local_timestamp_is_fresh(now, supervisor_tick_ms, 4_999);
     let mut market_ready_venues = 0usize;
@@ -1489,6 +1513,7 @@ async fn handle_health(
         && engine::exchanges::ws_kucoin_order::is_ready();
     let healthy = process_healthy && market_ready;
     let trading_ready = healthy
+        && accounting_ready
         && private_ready
         && order_ws_ready
         && !ctx.is_killed.load(std::sync::atomic::Ordering::Acquire);
@@ -1509,7 +1534,25 @@ async fn handle_health(
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         },
         Json(
-            serde_json::json!({"venues":venues,"healthy":healthy,"process_healthy":process_healthy,"market_ready":market_ready,"private_ready":private_ready,"order_ws_ready":order_ws_ready,"trading_ready":trading_ready,"build_sha":option_env!("BUILD_SHA").unwrap_or("unknown"),"entries_halted":ctx.is_killed.load(std::sync::atomic::Ordering::Acquire),"kill_switch_reason":kill_reason,"supervisor_age_ms":age,"active_trades":active.ok().map(|v|v.len()),"scanner_status":scanner_status,"entry_decisions":entry_decisions}),
+            serde_json::json!({
+                "venues": venues,
+                "healthy": healthy,
+                "process_healthy": process_healthy,
+                "market_ready": market_ready,
+                "private_ready": private_ready,
+                "order_ws_ready": order_ws_ready,
+                "trading_ready": trading_ready,
+                "active_profile_ids": active_profiles,
+                "accounting_ready": accounting_ready,
+                "accounting_blocks": accounting_blocks,
+                "build_sha": option_env!("BUILD_SHA").unwrap_or("unknown"),
+                "entries_halted": ctx.is_killed.load(std::sync::atomic::Ordering::Acquire),
+                "kill_switch_reason": kill_reason,
+                "supervisor_age_ms": age,
+                "active_trades": active.ok().map(|v| v.len()),
+                "scanner_status": scanner_status,
+                "entry_decisions": entry_decisions,
+            }),
         ),
     )
 }
@@ -1517,6 +1560,17 @@ async fn handle_health(
 #[cfg(test)]
 mod diagnostic_l2_tests {
     use super::*;
+
+    #[test]
+    fn readiness_requires_an_active_profile_without_pending_accounting() {
+        let active = vec!["real-default".into()];
+        let blocks = vec![serde_json::json!({"profile_id":"real-default","trade_id":2049})];
+        assert!(!accounting_ready(&[], Some(&[])));
+        assert!(!accounting_ready(&active, None));
+        assert!(!accounting_ready(&active, Some(&blocks)));
+        assert!(accounting_ready(&active, Some(&[])));
+        assert!(accounting_ready(&["other".into(), "real-default".into()], Some(&blocks)));
+    }
 
     fn profile() -> settings::TradingSettings {
         settings::TradingSettings {

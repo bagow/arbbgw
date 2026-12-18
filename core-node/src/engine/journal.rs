@@ -12,6 +12,7 @@ static MARK_TO_MARKET_THROTTLE: OnceLock<DashMap<i64, (i64, f64)>> = OnceLock::n
 
 pub const PAIR_LOSS_QUARANTINE_MS: i64 = 7 * 86_400_000;
 pub const PAIR_LOSS_QUARANTINE_THRESHOLD: i64 = 2;
+const ACCOUNTING_BLOCK_MS: i64 = 7 * 86_400_000;
 /// Increment only when entry/exit risk semantics materially change. Historical
 /// losses remain auditable, but cannot permanently quarantine a corrected
 /// strategy before it has produced any outcome under the new rules.
@@ -25,9 +26,12 @@ pub struct Plan {
     /// EMA plans leave it empty and retain pre-settlement exit semantics.
     #[serde(default)]
     pub funding_settlement_ms: Option<i64>,
-    /// Final exchange rates observed immediately before entry. They make the
-    /// expected settlement legs durable across restarts, so accounting cannot
-    /// silently verify a capture before the exchange ledgers publish them.
+    /// Individual settlement times in leg A, B order. Older capture plans
+    /// persisted only the later boundary in `funding_settlement_ms`.
+    #[serde(default)]
+    pub funding_settlements_ms: Option<[i64; 2]>,
+    /// Rates observed immediately before entry, kept for audit. The ledger
+    /// remains authoritative even if the quoted rate was zero.
     #[serde(default)]
     pub funding_rate_a: Option<f64>,
     #[serde(default)]
@@ -51,11 +55,19 @@ pub struct JournalOrder {
     pub request: OrderRequest,
     pub observation: OrderObservation,
 }
+/// Conservative bounds on when the exchange completed the observed quantity.
+/// A later fee-only observation must never move the fill across a settlement.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FillBounds {
+    pub submitted_ms: i64,
+    pub confirmed_ms: i64,
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EntryReservation {
     Reserved(i64),
     DailyLossLimit(f64),
     PairLossQuarantine(i64),
+    UnsettledAccounting(i64),
     Rejected,
 }
 #[derive(Clone)]
@@ -77,6 +89,7 @@ impl Journal {
                 trade_id INTEGER NOT NULL, event TEXT NOT NULL, at_ms INTEGER NOT NULL, detail TEXT);
               CREATE INDEX IF NOT EXISTS execution_events_trade ON execution_events(trade_id,at_ms);
               CREATE INDEX IF NOT EXISTS execution_orders_trade ON execution_orders(trade_id);
+              CREATE INDEX IF NOT EXISTS execution_observations_client ON execution_observations(client_id,observed_ms);
               CREATE TABLE IF NOT EXISTS funding_events(exchange TEXT NOT NULL,event_id TEXT NOT NULL,trade_id INTEGER NOT NULL,time_ms INTEGER NOT NULL,cost REAL NOT NULL,PRIMARY KEY(exchange,event_id));
               CREATE TABLE IF NOT EXISTS reconciliation_alerts(key TEXT PRIMARY KEY, observed_ms INTEGER NOT NULL, detail TEXT NOT NULL);")?;
             let mut stmt=c.prepare("PRAGMA table_info(trades)")?;
@@ -115,12 +128,12 @@ impl Journal {
             // budget is not spent twice.
             let reserved_loss:f64=tx.query_row("SELECT COALESCE(SUM(MIN(COALESCE(current_net_estimate,0),0)),0) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND profile_id=?",[&s.profile_id],|r|r.get(0))?;
             let recent_pair_losses:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND pair=? AND pnl<0 AND exit_time>=? AND strategy_revision=?",params![s.pair,pair_loss_start,RISK_STRATEGY_REVISION],|r|r.get(0))?;
-            let unsettled:i64=tx.query_row("SELECT COUNT(*) FROM trades t JOIN execution_plans p ON p.trade_id=t.id WHERE t.status='CLOSED' AND t.accounting_status!='VERIFIED' AND t.profile_id=?",[&s.profile_id],|r|r.get(0))?;
+            let unsettled:i64=tx.query_row("SELECT COUNT(*) FROM trades t JOIN execution_plans p ON p.trade_id=t.id WHERE t.status='CLOSED' AND t.accounting_status!='VERIFIED' AND t.profile_id=? AND COALESCE(t.exit_time,t.entry_time)>?",params![s.profile_id, now - ACCOUNTING_BLOCK_MS],|r|r.get(0))?;
             let loss_blocked=daily_limit>0.0 && daily_pnl+reserved_loss<=-daily_limit;
             let pair_loss_blocked=recent_pair_losses>=PAIR_LOSS_QUARANTINE_THRESHOLD;
-            let exposure_blocked=exposure_limit>0.0 && active_exposure+s.actual_vol_a_usd>exposure_limit+1e-9;
+            let exposure_blocked=exposure_limit>0.0 && active_exposure+s.actual_vol_a_usd.max(s.actual_vol_b_usd)>exposure_limit+1e-9;
             if same>0 || blocked>=max || unresolved>0 || unsettled>0 || loss_blocked || pair_loss_blocked || exposure_blocked {return Ok(None);}
-            tx.execute("INSERT INTO trades(pair,exchange_a,exchange_b,direction,volume,entry_price_a,entry_price_b,entry_spread,entry_time,status,profile_id,structural_spread,accounting_status,commission_cost,funding_cost,highest_spread_reached,strategy_revision) VALUES(?,?,?,?,?,0,0,?,?,'ENTRY',?,?,'PENDING',0,0,0,?)",params![s.pair,s.exchange_a,s.exchange_b,s.direction,s.actual_vol_a_usd,s.spread,now,s.profile_id,s.structural_spread,RISK_STRATEGY_REVISION])?;
+            tx.execute("INSERT INTO trades(pair,exchange_a,exchange_b,direction,volume,entry_price_a,entry_price_b,entry_spread,entry_time,status,profile_id,structural_spread,accounting_status,commission_cost,funding_cost,highest_spread_reached,strategy_revision) VALUES(?,?,?,?,?,0,0,?,?,'ENTRY',?,?,'PENDING',0,0,0,?)",params![s.pair,s.exchange_a,s.exchange_b,s.direction,s.actual_vol_a_usd.max(s.actual_vol_b_usd),s.spread,now,s.profile_id,s.structural_spread,RISK_STRATEGY_REVISION])?;
             let id=tx.last_insert_rowid();tx.execute("INSERT INTO execution_plans(trade_id,plan) VALUES(?,?)",params![id,json])?;
             tx.commit()?;Ok(Some(id))
         }).await?)
@@ -165,10 +178,8 @@ impl Journal {
         // midnight must not reset the budget at midnight.
         let loss_window_start = now - 86_400_000;
         let pair_loss_start = now - PAIR_LOSS_QUARANTINE_MS;
-        // Mirrors `accounting_due`'s retry horizon: after this period the
-        // engine has already stopped attempting to verify the trade, so
-        // keeping it as a permanent entry veto only bricks the profile.
-        let accounting_horizon_start = now - 7 * 86_400_000;
+        // Old unresolved rows still get reconciled, but only recent ones block entry.
+        let accounting_horizon_start = now - ACCOUNTING_BLOCK_MS;
         Ok(self.db.call(move |connection| {
             let tx=connection.transaction()?;
             let blocked:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND (pair=? OR profile_id=?)",params![s.pair,s.profile_id],|r|r.get(0))?;
@@ -191,9 +202,10 @@ impl Journal {
             }
             if daily_limit>0.0 && daily_pnl+reserved_loss<=-daily_limit { return Ok(EntryReservation::DailyLossLimit(daily_pnl+reserved_loss)); }
             if recent_pair_losses>=PAIR_LOSS_QUARANTINE_THRESHOLD { return Ok(EntryReservation::PairLossQuarantine(recent_pair_losses)); }
-            let exposure_blocked=exposure_limit>0.0 && active_exposure+s.actual_vol_a_usd>exposure_limit+1e-9;
-            if same>0 || blocked>=max || unresolved>0 || unsettled>0 || exposure_blocked { return Ok(EntryReservation::Rejected); }
-            tx.execute("INSERT INTO trades(pair,exchange_a,exchange_b,direction,volume,entry_price_a,entry_price_b,entry_spread,entry_time,status,profile_id,structural_spread,accounting_status,commission_cost,funding_cost,highest_spread_reached,strategy_revision) VALUES(?,?,?,?,?,0,0,?,?,'ENTRY',?,?,'PENDING',0,0,0,?)",params![s.pair,s.exchange_a,s.exchange_b,s.direction,s.actual_vol_a_usd,s.spread,now,s.profile_id,s.structural_spread,RISK_STRATEGY_REVISION])?;
+            let exposure_blocked=exposure_limit>0.0 && active_exposure+s.actual_vol_a_usd.max(s.actual_vol_b_usd)>exposure_limit+1e-9;
+            if unsettled>0 { return Ok(EntryReservation::UnsettledAccounting(unsettled)); }
+            if same>0 || blocked>=max || unresolved>0 || exposure_blocked { return Ok(EntryReservation::Rejected); }
+            tx.execute("INSERT INTO trades(pair,exchange_a,exchange_b,direction,volume,entry_price_a,entry_price_b,entry_spread,entry_time,status,profile_id,structural_spread,accounting_status,commission_cost,funding_cost,highest_spread_reached,strategy_revision) VALUES(?,?,?,?,?,0,0,?,?,'ENTRY',?,?,'PENDING',0,0,0,?)",params![s.pair,s.exchange_a,s.exchange_b,s.direction,s.actual_vol_a_usd.max(s.actual_vol_b_usd),s.spread,now,s.profile_id,s.structural_spread,RISK_STRATEGY_REVISION])?;
             let id=tx.last_insert_rowid();
             tx.execute("INSERT INTO execution_plans(trade_id,plan) VALUES(?,?)",params![id,plan_json])?;
             for (client_id,leg,exchange,request,observation) in encoded {
@@ -246,6 +258,42 @@ impl Journal {
             })
             .collect()
     }
+    /// Fetch only for closed captures, off the trading path. A closed projection
+    /// is an upper bound when a legacy order has no per-fill observation.
+    pub(super) async fn funding_bounds(
+        &self,
+        id: i64,
+        end_ms: i64,
+    ) -> anyhow::Result<(std::collections::HashMap<String, FillBounds>, Option<i64>)> {
+        Ok(self.db.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT o.client_id,o.created_ms,
+                        (SELECT MIN(h.observed_ms) FROM execution_observations h
+                         WHERE h.client_id=o.client_id
+                           AND json_extract(h.observation,'$.filled_quantity')
+                               = json_extract(o.observation,'$.filled_quantity'))
+                 FROM execution_orders o WHERE o.trade_id=?
+                   AND json_extract(o.observation,'$.filled_quantity')>0"
+            )?;
+            let bounds = stmt.query_map([id], |r| {
+                let observed_ms: Option<i64> = r.get(2)?;
+                Ok((r.get::<_, String>(0)?, FillBounds {
+                    submitted_ms: r.get(1)?,
+                    // A larger quantity first observed after the close makes
+                    // the projected exit time suspect. Do not mask it here.
+                    confirmed_ms: observed_ms.unwrap_or(end_ms),
+                }))
+            })?.collect::<Result<std::collections::HashMap<_, _>, _>>()?;
+            // Do not search delayed postings across the next owner of this pair.
+            let next: Option<i64> = c.query_row(
+                "SELECT MIN(n.entry_time) FROM trades t JOIN trades n ON n.pair=t.pair
+                 WHERE t.id=? AND n.id!=t.id AND n.entry_time>=t.entry_time AND n.status!='CANCELLED'",
+                [id], |r| r.get(0)
+            )?;
+            Ok((bounds, next))
+        }).await?)
+    }
+
     pub async fn prepare(&self, o: &JournalOrder) -> anyhow::Result<()> {
         o.request.validate().map_err(anyhow::Error::msg)?;
         let o = o.clone();
@@ -342,6 +390,29 @@ impl Journal {
         let (state, reason) = (state.to_string(), reason.to_string());
         self.db.call(move |c|{c.execute("UPDATE trades SET status=?,close_reason=?,close_error=NULL WHERE id=? AND status NOT IN ('CLOSED','CANCELLED')",params![state,reason,id])?;Ok(())}).await?;
         Ok(())
+    }
+    /// Match the active accounting veto in reserve_and_prepare_entry.
+    pub async fn accounting_blocks(&self) -> anyhow::Result<Vec<serde_json::Value>> {
+        let since = super::utils::now_ms() - ACCOUNTING_BLOCK_MS;
+        let rows = self.db.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT t.profile_id,t.id,t.accounting_status,COALESCE(t.exit_time,t.entry_time)
+                 FROM trades t JOIN execution_plans p ON p.trade_id=t.id
+                 WHERE t.status='CLOSED' AND t.accounting_status!='VERIFIED'
+                   AND COALESCE(t.exit_time,t.entry_time)>?
+                 ORDER BY t.profile_id,t.id"
+            )?;
+            let rows = stmt.query_map([since], |r| {
+                Ok(serde_json::json!({
+                    "profile_id": r.get::<_, String>(0)?,
+                    "trade_id": r.get::<_, i64>(1)?,
+                    "accounting_status": r.get::<_, String>(2)?,
+                    "blocked_until_ms": r.get::<_, i64>(3)?.saturating_add(ACCOUNTING_BLOCK_MS),
+                }))
+            })?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).await?;
+        Ok(rows)
     }
     pub async fn accounting_due(&self) -> anyhow::Result<Vec<(ManagedTrade, i64)>> {
         let now = super::utils::now_ms();
@@ -461,7 +532,7 @@ impl Journal {
             return Ok(local_peak);
         }
         let peak = self.db.call(move |c| {
-            c.execute("UPDATE trades SET last_price_a=?,last_price_b=?,curr_gross_pnl=?,peak_net_percent=MAX(peak_net_percent,?),current_net_estimate=?*entry_price_a*opened_qty_a/100.0,valuation_ms=? WHERE id=?",params![pa,pb,gross,local_peak,local_peak,now,id])?;
+            c.execute("UPDATE trades SET last_price_a=?,last_price_b=?,curr_gross_pnl=?,peak_net_percent=MAX(peak_net_percent,?),current_net_estimate=?*entry_price_a*opened_qty_a/100.0,valuation_ms=? WHERE id=?",params![pa,pb,gross,local_peak,net_percent,now,id])?;
             c.query_row("SELECT peak_net_percent FROM trades WHERE id=?",[id],|r|r.get(0)).map_err(Into::into)
         }).await?;
         if let Some(mut entry) = throttle.get_mut(&id) {
@@ -633,6 +704,7 @@ mod tests {
         Plan {
             funding_deadline_ms: None,
             funding_settlement_ms: None,
+            funding_settlements_ms: None,
             funding_rate_a: None,
             funding_rate_b: None,
             settings: TradingSettings::default(),
@@ -707,6 +779,7 @@ mod tests {
         let mut p = plan();
         p.funding_deadline_ms = Some(1_900_000_000_000);
         p.funding_settlement_ms = Some(1_899_999_970_000);
+        p.funding_settlements_ms = Some([1_899_999_960_000, 1_899_999_970_000]);
         p.funding_rate_a = Some(0.0012);
         p.funding_rate_b = Some(-0.0001);
         let id = j.reserve(p).await.unwrap().unwrap();
@@ -725,6 +798,10 @@ mod tests {
             Some(1_899_999_970_000)
         );
         assert_eq!(recovered.plan.funding_rate_a, Some(0.0012));
+        assert_eq!(
+            recovered.plan.funding_settlements_ms,
+            Some([1_899_999_960_000, 1_899_999_970_000])
+        );
         assert_eq!(recovered.plan.funding_rate_b, Some(-0.0001));
         assert_eq!(
             j.orders(id).await.unwrap()[0].observation.state,
@@ -956,6 +1033,151 @@ mod tests {
         assert!(net.is_none());
     }
     #[tokio::test]
+    async fn funding_bounds_track_a_late_fill_but_ignore_a_later_fee_only_update() {
+        let j = setup().await;
+        let id = j.reserve(plan()).await.unwrap().unwrap();
+        let order = order(id);
+        j.prepare(&order).await.unwrap();
+        let mut fill = OrderObservation {
+            order_id: Some("fill".into()),
+            state: OrderState::Cancelled,
+            filled_quantity: 4.0,
+            average_price: Some(1.0),
+            fee: None,
+        };
+        j.observe(&order, fill.clone()).await.unwrap();
+        fill.filled_quantity = 10.0;
+        fill.state = OrderState::Filled;
+        j.observe(&order, fill.clone()).await.unwrap();
+        fill.fee = Some(0.01);
+        j.observe(&order, fill).await.unwrap();
+        let start = super::super::utils::now_ms();
+        j.db.call(move |c| {
+            c.execute(
+                "UPDATE execution_observations SET observed_ms=? + CASE
+                       WHEN json_extract(observation,'$.filled_quantity')=4 THEN 5
+                       WHEN json_extract(observation,'$.fee') IS NULL THEN 20
+                       ELSE 100 END",
+                [start],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (bounds, next) = j.funding_bounds(id, start + 10).await.unwrap();
+        let span = bounds[&order.request.client_id];
+        assert!(span.submitted_ms <= start);
+        assert_eq!(span.confirmed_ms, start + 20);
+        assert_eq!(next, None);
+    }
+
+    fn new_entry_orders() -> [JournalOrder; 2] {
+        let a = order(0);
+        let mut b = a.clone();
+        b.leg = "B".into();
+        b.exchange = "binance".into();
+        b.request.client_id = "other-id".into();
+        [a, b]
+    }
+
+    #[tokio::test]
+    async fn reservation_covers_the_larger_leg_at_the_checked_prices() {
+        let j = setup().await;
+        let mut candidate = plan();
+        candidate.settings.max_total_exposure_usdt = 10.5;
+        let orders = new_entry_orders();
+        assert_eq!(
+            j.reserve_and_prepare_entry(candidate, &orders).await.unwrap(),
+            EntryReservation::Rejected,
+        );
+        let EntryReservation::Reserved(id) =
+            j.reserve_and_prepare_entry(plan(), &orders).await.unwrap()
+        else {
+            panic!("valid reservation rejected");
+        };
+        let volume: f64 = j.db.call(move |c| {
+            c.query_row("SELECT volume FROM trades WHERE id=?", [id], |r| r.get(0))
+                .map_err(Into::into)
+        }).await.unwrap();
+        assert_eq!(volume, 11.0);
+    }
+
+    #[tokio::test]
+    async fn only_recent_unverified_closes_block_reservation_and_health() {
+        let j = setup().await;
+        let id = j.reserve(plan()).await.unwrap().unwrap();
+        let end = super::super::utils::now_ms();
+        j.db.call(move |c| {
+            c.execute("UPDATE trades SET status='CLOSED',accounting_status='FUNDING_PENDING',exit_time=? WHERE id=?",params![end,id])?;
+            Ok(())
+        }).await.unwrap();
+        let orders = new_entry_orders();
+        assert_eq!(
+            j.reserve_and_prepare_entry(plan(), &orders).await.unwrap(),
+            EntryReservation::UnsettledAccounting(1)
+        );
+        assert_eq!(
+            j.accounting_blocks().await.unwrap(),
+            vec![serde_json::json!({
+                "profile_id": "real-default",
+                "trade_id": id,
+                "accounting_status": "FUNDING_PENDING",
+                "blocked_until_ms": end + ACCOUNTING_BLOCK_MS
+            })]
+        );
+        j.db.call(move |c| {
+            c.execute(
+                "UPDATE trades SET exit_time=? WHERE id=?",
+                params![end - ACCOUNTING_BLOCK_MS, id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(j.accounting_blocks().await.unwrap().is_empty());
+        assert_eq!(j.accounting_due().await.unwrap().len(), 1);
+        assert!(matches!(
+            j.reserve_and_prepare_entry(plan(), &orders).await.unwrap(),
+            EntryReservation::Reserved(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn valuation_keeps_current_loss_separate_from_trailing_peak() {
+        let j = setup().await;
+        let id = 42_049i64; // The process-wide peak cache is shared across test databases.
+        j.db.call(move |c| {
+            c.execute(
+                "INSERT INTO trades(id,pair,exchange_a,exchange_b,direction,volume,entry_price_a,entry_price_b,
+                     entry_spread,entry_time,highest_spread_reached,status,opened_qty_a,peak_net_percent)
+                 VALUES(?,'OTHERUSDT','gate','binance','gate>binance',100,10,9,1,1,1,'OPEN',10,0.12)",
+                [id],
+            )?;
+            Ok(())
+        }).await.unwrap();
+        let peak = j.mark_to_market(id, 10.02, 9.0, -0.2, -0.4).await.unwrap();
+        assert_eq!(peak, 0.12);
+        let net: f64 =
+            j.db.call(move |c| {
+                c.query_row(
+                    "SELECT current_net_estimate FROM trades WHERE id=?",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .unwrap();
+        assert!((net + 0.4).abs() < 1e-10);
+        let mut next = plan();
+        next.settings.daily_loss_limit_usdt = 0.3;
+        assert!(matches!(
+            j.reserve_and_prepare_entry(next, &new_entry_orders()).await.unwrap(),
+            EntryReservation::DailyLossLimit(loss) if (loss + 0.4).abs() < 1e-10
+        ));
+    }
+
+    #[tokio::test]
     async fn manual_close_request_survives_projection() {
         let j = setup().await;
         let id = j.reserve(plan()).await.unwrap().unwrap();
@@ -997,6 +1219,12 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // A later ledger failure (before settle) must preserve verified PnL.
+        j.project(&t, &orders, true).await.unwrap();
+        j.accounting_attempt(id, Some("ledger unavailable".into()))
+            .await
+            .unwrap();
+        assert!(j.accounting_blocks().await.unwrap().is_empty());
         let (net, count): (f64, i64) =
             j.db.call(move |c| {
                 Ok((

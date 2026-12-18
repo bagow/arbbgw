@@ -299,41 +299,38 @@ pub fn volumes_within_tolerance(
         .all(|actual| *actual >= lower - epsilon && *actual <= upper + epsilon)
 }
 
-/// Compute the optimal physical quantity that is an exact integer multiple
-/// of BOTH exchange multipliers (so contracts_a * mult_a == contracts_b * mult_b == phys_qty).
-///
-/// Returns `None` if no valid lot size can be found within 5 steps.
-///
-/// # Arguments
-/// * `trade_volume` — target USD volume for the trade
-/// * `entry_price` — entry price of side A (used for USD→physical conversion)
-/// * `mult_a` — contract multiplier for exchange A
-/// * `mult_b` — contract multiplier for exchange B
-/// * `vol_tolerance_pct` — maximum percentage above trade_volume allowed
+/// Choose the closest common quantity step to the leg-A target inside the
+/// intersection of both venues' permitted notional ranges.
 pub fn compute_lot_size(
     trade_volume: f64,
-    entry_price: f64,
+    entry_a: f64,
+    entry_b: f64,
     mult_a: f64,
     mult_b: f64,
     vol_tolerance_pct: f64,
 ) -> Option<LotSize> {
-    if ![trade_volume, entry_price, mult_a, mult_b, vol_tolerance_pct]
-        .iter()
-        .all(|x| x.is_finite())
-        || trade_volume <= 0.0
-        || entry_price <= 0.0
+    if ![trade_volume, entry_a, entry_b].iter().all(|x| x.is_finite() && *x > 0.0)
+        || !vol_tolerance_pct.is_finite()
         || vol_tolerance_pct < 0.0
     {
         return None;
     }
     let step = common_quantity_step(mult_a, mult_b)?;
-    let max_qty = trade_volume * (1.0 + vol_tolerance_pct / 100.0) / entry_price;
-    let preferred = (trade_volume / entry_price / step).round().max(1.0);
-    let steps = preferred.min((max_qty / step + 1e-10).floor());
-    if steps < 1.0 {
+    let tolerance = vol_tolerance_pct / 100.0;
+    let min_qty = trade_volume * (1.0 - tolerance).max(0.0) / entry_a.min(entry_b);
+    let max_qty = trade_volume * (1.0 + tolerance) / entry_a.max(entry_b);
+    let lower = (min_qty / step - 1e-10).ceil().max(1.0);
+    let upper = (max_qty / step + 1e-10).floor();
+    if !lower.is_finite() || !upper.is_finite() || lower > upper {
         return None;
     }
-    let phys_qty = steps * step;
+    let preferred = (trade_volume / entry_a / step).round();
+    let phys_qty = preferred.clamp(lower, upper) * step;
+    if !volumes_within_tolerance(
+        trade_volume, vol_tolerance_pct, phys_qty * entry_a, phys_qty * entry_b,
+    ) {
+        return None;
+    }
     Some(LotSize {
         phys_qty,
         contracts_a: phys_qty / mult_a,
@@ -574,7 +571,7 @@ mod tests {
 
     #[test]
     fn equal_multipliers_produce_exact_target_volume() {
-        let lot = compute_lot_size(1000.0, 100.0, 1.0, 1.0, 15.0).expect("лот должен найтись");
+        let lot = compute_lot_size(1000.0, 100.0, 100.0, 1.0, 1.0, 15.0).expect("лот должен найтись");
         assert!((lot.phys_qty - 10.0).abs() < 1e-9);
         assert!((lot.contracts_a - 10.0).abs() < 1e-9);
         assert!((lot.contracts_b - 10.0).abs() < 1e-9);
@@ -584,32 +581,41 @@ mod tests {
     fn different_multipliers_keep_both_legs_identical() {
         // Главный инвариант: физический объем обеих ног обязан совпадать,
         // иначе связка не дельта-нейтральна.
-        let lot = compute_lot_size(1000.0, 100.0, 1.0, 0.1, 15.0).expect("лот должен найтись");
+        let lot = compute_lot_size(1000.0, 100.0, 100.0, 1.0, 0.1, 15.0).expect("лот должен найтись");
         assert!((lot.contracts_a * 1.0 - lot.phys_qty).abs() < 1e-8);
         assert!((lot.contracts_b * 0.1 - lot.phys_qty).abs() < 1e-8);
     }
 
     #[test]
-    fn volume_never_exceeds_tolerance_ceiling() {
-        // mult 4.0 -> ближайший лот 12 монет = $1200 > потолка +15% ($1150),
-        // поэтому объем скейлится вниз до 8 монет = $800.
-        let lot = compute_lot_size(1000.0, 100.0, 4.0, 4.0, 15.0).expect("лот должен найтись");
-        assert!(lot.phys_qty * 100.0 <= 1000.0 * 1.15 + 1e-9);
-        assert!((lot.phys_qty - 8.0).abs() < 1e-9);
-        assert!((lot.contracts_a - 2.0).abs() < 1e-9);
-        assert!((lot.contracts_b - 2.0).abs() < 1e-9);
+    fn rejects_empty_intersection_including_a_lot_below_the_minimum() {
+        // 8 coins are too small and 12 are too large.
+        assert!(compute_lot_size(1000.0, 100.0, 100.0, 4.0, 4.0, 15.0).is_none());
+        assert!(compute_lot_size(6.0, 0.10, 0.20, 1.0, 1.0, 15.0).is_none());
+        assert!(compute_lot_size(6.0, 0.10, f64::NAN, 1.0, 1.0, 15.0).is_none());
+    }
+
+    #[test]
+    fn both_prices_constrain_the_common_lot() {
+        for (a, b) in [(0.171, 0.174), (0.174, 0.171)] {
+            let lot = compute_lot_size(6.0, a, b, 10.0, 1.0, 15.0).unwrap();
+            assert_eq!(lot.phys_qty, 30.0);
+        }
+        // The leg-B minimum can also force rounding up.
+        let lot = compute_lot_size(6.0, 0.174, 0.165, 10.0, 1.0, 16.0).unwrap();
+        assert_eq!(lot.phys_qty, 40.0);
     }
 
     #[test]
     fn non_divisible_steps_preserve_common_grid() {
-        let l = compute_lot_size(10.0, 1.0, 3.0, 2.0, 0.0).unwrap();
-        assert_eq!(l.phys_qty, 6.0);
+        assert!(compute_lot_size(10.0, 1.0, 1.0, 3.0, 2.0, 0.0).is_none());
+        let l = compute_lot_size(10.0, 1.0, 1.0, 3.0, 2.0, 20.0).unwrap();
+        assert_eq!(l.phys_qty, 12.0);
         assert_eq!(l.contracts_a * 3.0, l.contracts_b * 2.0);
     }
 
     #[test]
     fn small_budget_is_rejected_instead_of_exceeded() {
-        assert!(compute_lot_size(1.0, 100.0, 1.0, 1.0, 15.0).is_none());
+        assert!(compute_lot_size(1.0, 100.0, 100.0, 1.0, 1.0, 15.0).is_none());
     }
 
     #[test]
@@ -624,7 +630,7 @@ mod tests {
         for a in [0.001, 0.02, 0.03, 0.13, 2.0, 3.0] {
             for b in [0.001, 0.02, 0.03, 0.13, 2.0, 3.0] {
                 for v in [1.0, 10.0, 23.0, 100.0] {
-                    if let Some(l) = compute_lot_size(v, 1.0, a, b, 0.0) {
+                    if let Some(l) = compute_lot_size(v, 1.0, 1.0, a, b, 0.0) {
                         assert!(l.phys_qty <= v + 1e-9);
                         assert!((l.contracts_a - l.contracts_a.round()).abs() < 1e-8);
                         assert!((l.contracts_b - l.contracts_b.round()).abs() < 1e-8);

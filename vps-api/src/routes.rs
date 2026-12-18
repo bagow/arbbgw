@@ -20,11 +20,18 @@ fn json_err(status: StatusCode, msg: &str) -> Response {
 
 fn history_trade_view(t: crate::models::Trade) -> Value {
     let mut v = serde_json::to_value(&t).unwrap_or_default();
-    let display_comm = t.commission_cost.unwrap_or(0.0);
+    let fees_pending = t.accounting_status == "FEES_PENDING";
+    let funding_pending = fees_pending || t.accounting_status == "FUNDING_PENDING";
     let display_slip = t.slippage_cost.unwrap_or(0.0);
 
     if let Some(obj) = v.as_object_mut() {
-        obj.insert("commission_cost".into(), json!(display_comm));
+        // Open accounting must never present the partial order-fee sum or
+        // a pre-settlement placeholder as a finalized cost.
+        obj.insert("commission_cost".into(), if fees_pending {
+            Value::Null
+        } else {
+            json!(t.commission_cost)
+        });
         // Entry slippage (IOC target vs fill)
         obj.insert("slippage_cost".into(), json!(display_slip));
         // Exit slippage (separate for display)
@@ -32,13 +39,16 @@ fn history_trade_view(t: crate::models::Trade) -> Value {
             "exit_slippage_cost".into(),
             json!(t.exit_slippage_cost.unwrap_or(0.0)),
         );
-        let fund_cost = t.funding_cost.unwrap_or(0.0);
-        obj.insert("funding_cost".into(), json!(fund_cost));
+        obj.insert("funding_cost".into(), if funding_pending {
+            Value::Null
+        } else {
+            json!(t.funding_cost)
+        });
         // Gross PnL: actual fill-based PnL (slippage already baked in)
         let actual_gross = t.gross_pnl.or_else(|| t.pnl_a.zip(t.pnl_b).map(|(a,b)|a+b));
         obj.insert("gross_pnl".into(), json!(actual_gross));
         // Preserve the ledger's optional net PnL; pending fees/funding are not zero.
-        obj.insert("pnl".into(), json!(t.pnl));
+        obj.insert("pnl".into(), if funding_pending { Value::Null } else { json!(t.pnl) });
     }
     v
 }
@@ -1585,7 +1595,9 @@ async fn fetch_kucoin_klines(
     limit: i32,
     end_time: Option<i64>,
 ) -> Result<Vec<Kline>, String> {
-    let kc_pair = if pair.ends_with("USDT") {
+    let kc_pair = if pair == "BTCUSDT" {
+        "XBTUSDTM".to_string()
+    } else if pair.ends_with("USDT") {
         format!("{}USDTM", &pair[..pair.len() - 4])
     } else {
         pair.to_string()
@@ -2308,6 +2320,15 @@ mod integrity_api_tests {
         assert!(view["pnl"].is_null());
         assert_eq!(view["gross_pnl"],1.0);
         assert_eq!(view["accounting_status"],"FEES_PENDING");
+        assert!(view["commission_cost"].is_null() && view["funding_cost"].is_null());
+        let trade = db.call(|c| {
+            c.execute("UPDATE trades SET commission_cost=0.01333584, funding_cost=0,
+                       accounting_status='FUNDING_PENDING'", [])?;
+            c.query_row("SELECT * FROM trades", [], row_to_trade).map_err(Into::into)
+        }).await.unwrap();
+        let view = history_trade_view(trade);
+        assert!(view["pnl"].is_null() && view["funding_cost"].is_null());
+        assert_eq!(view["commission_cost"], 0.01333584);
     }
     #[tokio::test]
     async fn settings_require_auth_and_respect_owner_and_named_columns() {

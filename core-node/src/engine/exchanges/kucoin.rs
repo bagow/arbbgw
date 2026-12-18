@@ -560,7 +560,7 @@ impl ExchangeConnector for KucoinConnector {
 
 }
 
-fn managed_kucoin_symbol(pair: &str) -> String {
+pub(crate) fn managed_kucoin_symbol(pair: &str) -> String {
     if pair == "BTCUSDT" {
         "XBTUSDTM".into()
     } else {

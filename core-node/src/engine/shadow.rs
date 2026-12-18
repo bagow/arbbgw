@@ -149,6 +149,10 @@ fn capture_row(
         "min_quantity":value.min_quantity,"max_quantity":value.max_quantity,"min_notional":value.min_notional
     }))
     };
+    let funding = |exchange: &str| {
+        super::funding_guard::cached_info(ctx, exchange, &row.pair)
+            .map(|info| serde_json::json!({"rate":info.rate, "next_ts":info.next_ts}))
+    };
     // Demand is the scanner's requested set, not a subscription acknowledgement.
     // A non-requested book can still be streamed by the bounded warm-retention lane.
     // Include age explicitly: stale observations are evidence, never executable quotes.
@@ -158,9 +162,10 @@ fn capture_row(
         "capture_reason":capture_reason,
         "nomination_ms":nomination_ms,
         "spread":row,
-        "book_a":{"updated_ms":a.updated_ms,"age_ms":now-a.updated_ms,"bids":a.bids,"asks":a.asks,
+        "funding_a":funding(&row.exchange_a),"funding_b":funding(&row.exchange_b),
+        "book_a":{"updated_ms":a.updated_ms,"received_ms":a.received_ms,"age_ms":now-a.updated_ms,"bids":a.bids,"asks":a.asks,
             "requested":ctx.l2_wanted.contains(&key_a)},
-        "book_b":{"updated_ms":b.updated_ms,"age_ms":now-b.updated_ms,"bids":b.bids,"asks":b.asks,
+        "book_b":{"updated_ms":b.updated_ms,"received_ms":b.received_ms,"age_ms":now-b.updated_ms,"bids":b.bids,"asks":b.asks,
             "requested":ctx.l2_wanted.contains(&key_b)},
         "spec_a":spec_json(&key_a),"spec_b":spec_json(&key_b),
         "fee_a":super::utils::get_exchange_fee(&row.exchange_a,&row.pair,default_fee_rate,ctx),
@@ -223,7 +228,7 @@ mod tests {
                     bids: vec![(1.0, 10.0)],
                     asks: vec![(1.001, 10.0)],
                     updated_ms: 1_005,
-                    received_ms: 1_005,
+                    received_ms: 1_008,
                 },
             );
         }
@@ -244,6 +249,9 @@ mod tests {
         assert_eq!(record["nomination_ms"], 1_000);
         assert_eq!(record["book_a"]["age_ms"], 5);
         assert_eq!(record["book_b"]["age_ms"], 5);
+        assert_eq!(record["book_a"]["received_ms"], 1_008);
+        assert_eq!(record["book_b"]["received_ms"], 1_008);
+        assert!(record["funding_a"].is_null() && record["funding_b"].is_null());
         assert_eq!(record["book_a"]["requested"], false);
         assert_eq!(record["book_b"]["requested"], false);
     }
@@ -259,7 +267,7 @@ mod tests {
                     bids: vec![(1.0, 10.0)],
                     asks: vec![(1.001, 10.0)],
                     updated_ms: 1_005,
-                    received_ms: 1_005,
+                    received_ms: 1_008,
                 });
             }
             row

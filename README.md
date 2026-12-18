@@ -23,6 +23,8 @@ Trading credentials and execution stay on the VPS. Cloudflare and the browser ne
 - Unknown order outcomes are never retried as new orders. The original ID is checked until resolved; unresolved exposure pauses new entries.
 - Existing positions are supervised independently of new signals, market ticks, or an enabled profile. Emergency reduction may use reduce-only market orders and can realize a loss.
 
+Each route keeps the best executable price direction and, when different, the direction that receives funding. Matching directions share the same quote. Both use a common lot inside the notional tolerance of both venues. The scanner uses VWAP for costs and the last consumed exit levels for the hard stop. Before reserving an order the engine checks the tick-rounded IOC limits against the same budgets, exchange filters and hard stop.
+
 The default strategy uses an executable L2 spread, a verified EMA structural baseline, round-trip fees, depth, margin, lot-size, freshness, and risk checks. The optional funding-capture path enters only near synchronized funding settlements when conservative funding credit covers immediate liquidation costs and the retained profit target. Funding is reconciled from unique exchange-ledger events; missing evidence never becomes zero funding.
 
 ## Safety and accounting
@@ -40,13 +42,15 @@ Trade states are `ENTRY → OPEN → CLOSING → CLOSED`; `RECONCILING` means an
 
 Net PnL is actual price PnL minus actual fees and funding. `VERIFIED` means evidence was reconciled; pending or legacy rows must not be reported as exact results. Wallet-balance changes are not trading PnL.
 
+For funding captures, each leg has its own settlement time. The reconciler bounds exposure from the order journal, including partial fills. A close confirmed before the relevant settlement needs no scheduled payment. For old plans with only the later time, both legs are known to have closed early if confirmed more than 60 seconds before it. If a leg may have crossed a settlement, missing evidence keeps the trade pending. The 90-second allowance covers ledger publication delays only. A successful fee refresh moves the trade from `FEES_PENDING` to `FUNDING_PENDING` until settlement succeeds.
+
 ## Configuration and operation
 
 `trade_volume` is the target one-leg notional; leverage changes required margin, not notional. Spread, TP, stop, and slippage settings use percentage points; exchange fees use fractions (`0.0005 = 0.05%`).
 
 Before entry, the engine requires valid profile settings, current instrument limits, balanced lot sizes, executable full-size L2, fresh private account state, confirmed leverage, free margin, no owned position/open order for the symbol, current fees, and a positive post-cost budget. A disabled profile blocks new entries but never stops supervision of owned positions.
 
-`/health` reports process, market, private-account, order-lane, and trading readiness separately. Manual close is a request to close confirmed owned exposure; acceptance is not proof that exchanges have filled it.
+`/health` reports process, market, private-account, order-lane, and trading readiness separately. A healthy process can still have blocked entries. `accounting_blocks` lists the affected profile and trade IDs, status and `blocked_until_ms`. `trading_ready` requires at least one active real profile with no recent unresolved settlement. A seven-day block expiring does not verify a payment. Manual close is a request to close confirmed owned exposure; acceptance is not proof that exchanges have filled it.
 
 `shadow-books.db` is a bounded, passive L2 research log. Replay with:
 
@@ -55,7 +59,7 @@ scripts/replay_opportunities.py shadow-books.db \
   --run-config /path/to/config.json --settings-db vps-api.db
 ```
 
-Replay assumptions are research output, not proof of live profitability.
+New samples include local receipt times and the cached funding schedule for each leg. Replay uses a 400 ms receipt-time skew budget. `legacy_book_samples` counts older books that require exchange timestamps as a fallback. The `funding_capture` report counts candidates before confirmation and excludes forecast payments from PnL. Missing schedules cannot establish eligibility for funding capture. Simulated exits cover the EMA strategy only.
 
 ## Development and deployment
 

@@ -99,6 +99,42 @@ fn entry_ioc_limit(quote: super::book::DepthQuote, buy: bool, movement_budget_pc
             })
 }
 
+/// Evaluate both the expected fill and the actual IOC price boundaries.
+/// Funding pays for a VWAP unwind. The stop must also survive the last level.
+fn entry_budget(
+    profile: &TradingSettings,
+    gross: f64,
+    structural_spread: f64,
+    break_even_pct: f64,
+    funding_credit: Option<f64>,
+    liquidation: Option<super::scanner::Liquidation>,
+    movement_per_leg: f64,
+) -> Result<f64, &'static str> {
+    use super::scanner_common as risk;
+    if profile.hard_stop_percent > 0.0 && !liquidation.is_some_and(|net| {
+        risk::hard_stop_entry_is_compatible(
+            net.worst, profile.hard_stop_percent, movement_per_leg,
+        )
+    }) {
+        return Err("rejected_hard_stop_l2");
+    }
+    if let Some(credit) = funding_credit {
+        if !gross.is_finite()
+            || gross.abs() > profile.max_entry_spread.min(risk::FUNDING_CAPTURE_MAX_BASIS_PCT)
+        {
+            return Err("rejected_funding_basis");
+        }
+        liquidation.and_then(|net| risk::funding_capture_budget(
+            net.average, credit, risk::FUNDING_CAPTURE_MIN_PROFIT_PCT,
+        )).ok_or("rejected_funding_liquidation_budget")
+    } else {
+        risk::entry_execution_budget(
+            gross, profile.min_entry_spread, profile.max_entry_spread,
+            structural_spread, profile.min_structural_deviation, break_even_pct,
+        ).ok_or("rejected_entry_budget")
+    }
+}
+
 struct BusyGuard;
 impl Drop for BusyGuard {
     fn drop(&mut self) {
@@ -147,6 +183,13 @@ pub async fn kill(ctx: &EngineContext, j: &Journal, reason: String) {
     }
 }
 
+fn ticker_is_fresh(prices: &PriceMap, ex: &str, pair: &str, now: i64) -> bool {
+    prices.get(ex).and_then(|m| m.get(pair).map(|d| d.last_updated))
+        .is_some_and(|updated| super::utils::local_timestamp_is_fresh(
+            now, (updated as i64).saturating_mul(1_000), 1_999,
+        ))
+}
+
 fn executable_quote(
     prices: &PriceMap,
     ctx: &EngineContext,
@@ -159,14 +202,7 @@ fn executable_quote(
         return None;
     }
     let now = now_ms();
-    let d = prices.get(ex).and_then(|m| m.get(pair).cloned())?;
-    if d.last_updated == 0
-        || !super::utils::local_timestamp_is_fresh(
-            now,
-            (d.last_updated as i64).saturating_mul(1_000),
-            1_999,
-        )
-    {
+    if !ticker_is_fresh(prices, ex, pair, now) {
         return None;
     }
     if let Some(book) = ctx.l2_books.get(&format!("{}:{}", ex, pair)) {
@@ -969,19 +1005,10 @@ async fn enter(
                 continue;
             }
         };
-        let required_a = s.actual_vol_a_usd / (p.leverage as f64)
-            * ts.margin_check_multiplier.max(1.0)
-            + s.actual_vol_a_usd * 0.002;
-        let required_b = s.actual_vol_b_usd / (p.leverage as f64)
-            * ts.margin_check_multiplier.max(1.0)
-            + s.actual_vol_b_usd * 0.002;
-        if available_a < required_a || available_b < required_b {
-            record_entry_decision(ctx, "rejected_live_margin");
-            continue;
-        }
         let (
             funding_deadline_ms,
             funding_settlement_ms,
+            funding_settlements_ms,
             funding_rate_a,
             funding_rate_b,
             live_funding_edge_pct,
@@ -1031,6 +1058,7 @@ async fn enter(
                 (
                     Some(exit),
                     Some(settlement),
+                    Some([info_a.next_ts, info_b.next_ts]),
                     Some(info_a.rate),
                     Some(info_b.rate),
                     edge,
@@ -1045,55 +1073,40 @@ async fn enter(
                     record_entry_decision(ctx, "rejected_funding_cache");
                     continue;
                 }
-                (deadline, None, None, None, 0.0)
+                (deadline, None, None, None, None, 0.0)
             };
         s.expected_funding_pct = live_funding_edge_pct;
-        if !super::scanner::execution_books_are_fresh(
-            ctx,
-            &format!("{}:{}", s.exchange_a, s.pair),
-            &format!("{}:{}", s.exchange_b, s.pair),
-            now_ms(),
-        ) {
-            record_entry_decision(ctx, "rejected_l2_timestamp_skew");
+        let now = now_ms();
+        if s.target_qty_a != s.target_qty_b
+            || !ticker_is_fresh(prices, &s.exchange_a, &s.pair, now)
+            || !ticker_is_fresh(prices, &s.exchange_b, &s.pair, now)
+        {
+            record_entry_decision(ctx, "rejected_executable_l2");
             continue;
         }
-        let (quote_a, quote_b) = match (
-            executable_quote(
-                prices,
-                ctx,
-                &s.exchange_a,
-                &s.pair,
-                !s.is_a_higher,
-                s.target_qty_a,
-            ),
-            executable_quote(
-                prices,
-                ctx,
-                &s.exchange_b,
-                &s.pair,
-                s.is_a_higher,
-                s.target_qty_b,
-            ),
-        ) {
-            (Some(a), Some(b)) => (a, b),
-            _ => {
-                record_entry_decision(ctx, "rejected_executable_l2");
-                continue;
-            }
+        let Some(books) = super::scanner::entry_books(
+            ctx, &format!("{}:{}", s.exchange_a, s.pair),
+            &format!("{}:{}", s.exchange_b, s.pair),
+            s.is_a_higher, s.target_qty_a, now,
+        ) else {
+            record_entry_decision(ctx, "rejected_executable_l2");
+            continue;
         };
+        let (quote_a, quote_b) = (books.entry_a, books.entry_b);
         let (pa, pb) = (quote_a.vwap, quote_b.vwap);
-        let specs_ok = [
-            (&s.exchange_a, s.target_qty_a, pa, s.mult_a, s.tick_a),
-            (&s.exchange_b, s.target_qty_b, pb, s.mult_b, s.tick_b),
-        ]
-        .iter()
-        .all(|(ex, qty, price, step, tick)| {
-            ctx.specifications
-                .get(&format!("{ex}:{}", s.pair))
-                .map(|spec| spec.permits(now_ms(), *qty, *price, *step, *tick))
-                .unwrap_or(false)
-        });
-        if !specs_ok {
+        let specs_ok = |a: f64, b: f64| {
+            super::scanner_common::volumes_within_tolerance(
+                p.trade_volume, ts.vol_tolerance_pct, a * s.target_qty_a, b * s.target_qty_b,
+            ) && [
+                (&s.exchange_a, s.target_qty_a, a, s.mult_a, s.tick_a),
+                (&s.exchange_b, s.target_qty_b, b, s.mult_b, s.tick_b),
+            ].iter().all(|(ex, qty, price, step, tick)| {
+                *qty * *price >= ts.binance_min_notional
+                    && ctx.specifications.get(&format!("{ex}:{}", s.pair))
+                        .is_some_and(|spec| spec.permits(now, *qty, *price, *step, *tick))
+            })
+        };
+        if !specs_ok(pa, pb) {
             let spec_a = ctx
                 .specifications
                 .get(&format!("{}:{}", s.exchange_a, s.pair))
@@ -1121,78 +1134,17 @@ async fn enter(
             record_entry_decision(ctx, "rejected_contract_specification");
             continue;
         }
-        let gross = if s.is_a_higher {
-            (pa - pb) / pb * 100.0
-        } else {
-            (pb - pa) / pa * 100.0
-        };
-        let budget = if s.funding_capture {
-            if !gross.is_finite()
-                || gross.abs()
-                    > p.max_entry_spread
-                        .min(super::scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT)
-            {
-                record_entry_decision(ctx, "rejected_funding_basis");
+        let gross = books.spread_at(pa, pb);
+        let check_budget = |a, b, movement| entry_budget(
+            &p, books.spread_at(a, b), s.structural_spread, s.break_even_pct,
+            s.funding_capture.then_some(live_funding_edge_pct),
+            books.liquidation_at(a, b, fee_a, fee_b), movement,
+        );
+        let budget = match check_budget(pa, pb, p.slippage_percent) {
+            Ok(budget) => budget,
+            Err(reason) => {
+                record_entry_decision(ctx, reason);
                 continue;
-            }
-            let initial_net = super::scanner::initial_l2_liquidation_net_pct(
-                ctx,
-                &format!("{}:{}", s.exchange_a, s.pair),
-                &format!("{}:{}", s.exchange_b, s.pair),
-                s.is_a_higher,
-                s.target_qty_a,
-                fee_a,
-                fee_b,
-                now_ms(),
-            );
-            match initial_net.and_then(|initial| {
-                super::scanner_common::funding_capture_budget(
-                    initial,
-                    live_funding_edge_pct,
-                    super::scanner_common::FUNDING_CAPTURE_MIN_PROFIT_PCT,
-                )
-            }) {
-                Some(value) => value,
-                None => {
-                    tracing::info!(
-                        "[managed] Funding capture rejected {}: immediate_net={:?}% funding={:.4}% required_profit={:.4}%",
-                        s.pair,
-                        initial_net.map(|value| (value * 10_000.0).round() / 10_000.0),
-                        live_funding_edge_pct,
-                        p.take_profit_percent.max(0.05),
-                    );
-                    record_entry_decision(ctx, "rejected_funding_liquidation_budget");
-                    continue;
-                }
-            }
-        } else {
-            match super::scanner_common::entry_execution_budget(
-                gross,
-                p.min_entry_spread,
-                p.max_entry_spread,
-                s.structural_spread,
-                p.min_structural_deviation,
-                s.break_even_pct,
-            ) {
-                Some(value) => value,
-                None => {
-                    let required_floor = p.min_entry_spread.max(
-                        s.structural_spread + s.break_even_pct + p.min_structural_deviation,
-                    );
-                    tracing::info!(
-                        "[managed] Entry budget rejected {}: signal={:.4}% fresh_l2={:.4}% required={:.4}% structural={:.4}% break_even={:.4}% window={:.4}%..={:.4}%",
-                        s.pair,
-                        s.spread,
-                        gross,
-                        required_floor,
-                        s.structural_spread,
-                        s.break_even_pct,
-                        p.min_entry_spread,
-                        p.max_entry_spread,
-                    );
-                    record_entry_decision(ctx, "rejected_entry_budget");
-                    continue;
-                }
             }
         };
         // Compare the current executable books with the snapshot that emitted
@@ -1213,41 +1165,39 @@ async fn enter(
             record_entry_decision(ctx, "rejected_slippage_budget");
             continue;
         }
-        // The scanner's hard-stop gate used the configured slippage ceiling,
-        // but these IOC legs only get `half` of the remaining budget. Re-price
-        // the immediate liquidation on the fresh books with the actual
-        // allowance so an entry cannot start on its own stop boundary.
-        if !s.funding_capture && p.hard_stop_percent > 0.0 {
-            let key_a = format!("{}:{}", s.exchange_a, s.pair);
-            let key_b = format!("{}:{}", s.exchange_b, s.pair);
-            let initial_net = super::scanner::initial_l2_liquidation_net_pct(
-                ctx,
-                &key_a,
-                &key_b,
-                s.is_a_higher,
-                s.target_qty_a,
-                fee_a,
-                fee_b,
-                now_ms(),
-            );
-            if !initial_net.is_some_and(|value| {
-                super::scanner_common::hard_stop_entry_is_compatible(
-                    value,
-                    p.hard_stop_percent,
-                    half,
-                )
-            }) {
-                tracing::info!(
-                    "[managed] Hard-stop preflight rejected {}: initial_net={:?}% hard_stop={:.4}% ioc_budget={:.4}%",
-                    s.pair,
-                    initial_net.map(|value| (value * 10_000.0).round() / 10_000.0),
-                    p.hard_stop_percent,
-                    half,
-                );
-                record_entry_decision(ctx, "rejected_hard_stop_l2");
-                continue;
-            }
+        // A thin tail can put the last level far outside the VWAP budget.
+        // Price exactly what the adapters submit, with no second slippage buffer.
+        let limit_a = super::orders::bounded_price(
+            entry_ioc_limit(quote_a, !s.is_a_higher, half), s.tick_a, !s.is_a_higher,
+        );
+        let limit_b = super::orders::bounded_price(
+            entry_ioc_limit(quote_b, s.is_a_higher, half), s.tick_b, s.is_a_higher,
+        );
+        if !specs_ok(limit_a, limit_b) {
+            record_entry_decision(ctx, "rejected_ioc_specification");
+            continue;
         }
+        if let Err(reason) = check_budget(limit_a, limit_b, 0.0) {
+            tracing::info!(
+                "[managed] Rounded entry limits rejected {}: {} A={} B={}",
+                s.pair, reason, limit_a, limit_b,
+            );
+            record_entry_decision(ctx, "rejected_ioc_limits");
+            continue;
+        }
+        // A book may have moved since discovery. Use the higher notional of
+        // the refreshed quote and its limit for the final margin reservation.
+        s.actual_vol_a_usd = pa.max(limit_a) * s.target_qty_a;
+        s.actual_vol_b_usd = pb.max(limit_b) * s.target_qty_b;
+        let required = |value: f64| {
+            value / (p.leverage as f64) * ts.margin_check_multiplier.max(1.0) + value * 0.002
+        };
+        if available_a < required(s.actual_vol_a_usd) || available_b < required(s.actual_vol_b_usd) {
+            record_entry_decision(ctx, "rejected_live_margin");
+            continue;
+        }
+        s.limit_price_a = limit_a;
+        s.limit_price_b = limit_b;
         // Re-read local authorization immediately before reserving exposure.
         let authorized = if let Some(db) = &ctx.profiles_db {
             let profile_id = s.profile_id.clone();
@@ -1264,6 +1214,7 @@ async fn enter(
         let plan = Plan {
             funding_deadline_ms,
             funding_settlement_ms,
+            funding_settlements_ms,
             funding_rate_a,
             funding_rate_b,
             signal: s.clone(),
@@ -1276,24 +1227,12 @@ async fn enter(
             created_ms: now_ms(),
             plan: plan.clone(),
         };
-        // Both IOC limits consume at most half of the total movement budget.
+        // Persist the tick-rounded limits that passed both budget checks.
         // Persist both identities first, then poll both dedicated order sockets
         // in the same Tokio turn. The second leg no longer waits for the first
         // exchange's acknowledgement or fill report.
-        let mut order_a = request(
-            &t,
-            "A",
-            s.target_qty_a,
-            entry_ioc_limit(quote_a, !s.is_a_higher, half),
-            false,
-        );
-        let mut order_b = request(
-            &t,
-            "B",
-            s.target_qty_b,
-            entry_ioc_limit(quote_b, s.is_a_higher, half),
-            false,
-        );
+        let mut order_a = request(&t, "A", s.target_qty_a, limit_a, false);
+        let mut order_b = request(&t, "B", s.target_qty_b, limit_b, false);
         let id = match j.reserve_and_prepare_entry(plan, &[order_a.clone(), order_b.clone()]).await? {
             EntryReservation::Reserved(id) => id,
             EntryReservation::DailyLossLimit(daily) => {
@@ -1305,6 +1244,14 @@ async fn enter(
                     .insert(s.pair.clone(), now_ms() + ts.pair_cooldown_ms);
                 tracing::info!("[managed] Pair loss quarantine rejected {}: {} VERIFIED losses in the last 7d",s.pair,losses);
                 record_entry_decision(ctx, "rejected_pair_loss_quarantine");
+                continue;
+            }
+            EntryReservation::UnsettledAccounting(count) => {
+                tracing::info!(
+                    "[managed] Reservation blocked for {} by {} pending settlements",
+                    p.id, count,
+                );
+                record_entry_decision(ctx, "rejected_unsettled_accounting");
                 continue;
             }
             EntryReservation::Rejected => {
@@ -1836,6 +1783,41 @@ mod transport_tests {
         assert!(trailing_stop_reached(-0.01, 0.60, 0.10, 1.0));
         assert!(trailing_stop_reached(0.29, 0.60, 0.10, 0.30));
         assert!(!trailing_stop_reached(-0.50, 0.05, 0.10, 0.30));
+    }
+
+    #[test]
+    fn rounded_ioc_limits_can_consume_more_than_the_vwap_edge() {
+        let profile = TradingSettings {
+            min_entry_spread: 1.0, max_entry_spread: 5.0,
+            min_structural_deviation: 0.35, hard_stop_percent: 0.0,
+            ..Default::default()
+        };
+        let sell = super::super::book::DepthQuote { vwap: 101.193, worst_price: 100.50 };
+        let buy = super::super::book::DepthQuote { vwap: 100.007, worst_price: 100.70 };
+        let budget = |a: f64, b: f64| entry_budget(
+            &profile, (a - b) / b * 100.0, 0.0, 0.30, None, None, 0.0,
+        );
+        assert!(budget(sell.vwap, buy.vwap).is_ok());
+        let a = super::super::orders::bounded_price(entry_ioc_limit(sell, false, 0.05), 0.01, false);
+        let b = super::super::orders::bounded_price(entry_ioc_limit(buy, true, 0.05), 0.01, true);
+        assert!((a - 100.45).abs() < 1e-8 && (b - 100.75).abs() < 1e-8);
+        assert_eq!(budget(a, b), Err("rejected_entry_budget"));
+    }
+
+    #[test]
+    fn capture_must_survive_the_same_stop_even_when_funding_covers_average_costs() {
+        let profile = TradingSettings {
+            hard_stop_percent: 0.4, max_entry_spread: 5.0,
+            ..Default::default()
+        };
+        let check = |worst, movement| entry_budget(
+            &profile, 0.15, 0.0, 0.30, Some(0.3769144),
+            Some(super::super::scanner::Liquidation { average: -0.25, worst }), movement,
+        );
+        assert!(check(-0.26, 0.05).is_ok());
+        assert_eq!(check(-0.32, 0.05), Err("rejected_hard_stop_l2"));
+        assert!(check(-0.32, 0.0).is_ok());
+        assert_eq!(check(-0.40, 0.0), Err("rejected_hard_stop_l2"));
     }
 
     #[test]

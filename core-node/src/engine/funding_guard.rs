@@ -9,7 +9,7 @@ pub const EXIT_BUFFER_MS: i64 = 60_000;
 pub const CAPTURE_EXIT_DELAY_MS: i64 = 30_000;
 const CAPTURE_MIN_LEAD_MS: i64 = 60_000;
 const CAPTURE_MAX_LEAD_MS: i64 = 300_000;
-const CAPTURE_MAX_SETTLEMENT_SKEW_MS: i64 = 60_000;
+pub(super) const CAPTURE_MAX_SETTLEMENT_SKEW_MS: i64 = 60_000;
 const CAPTURE_SCHEDULE_REFRESH_MS: i64 = 300_000;
 // The schedule is stable for hours, but the rate being captured is not. The
 // preflight already refreshes open-order state every five seconds, so a
@@ -86,7 +86,12 @@ pub fn capture_watch_due(
     {
         return false;
     }
-    let entry_lead = CAPTURE_MAX_LEAD_MS.min(max_holding_ms - CAPTURE_EXIT_DELAY_MS);
+    // Keep the watch and capture gates consistent for unlimited holding time.
+    let entry_lead = if max_holding_ms == 0 {
+        CAPTURE_MAX_LEAD_MS
+    } else {
+        CAPTURE_MAX_LEAD_MS.min(max_holding_ms.saturating_sub(CAPTURE_EXIT_DELAY_MS))
+    };
     if entry_lead <= CAPTURE_MIN_LEAD_MS {
         return false;
     }
@@ -172,11 +177,7 @@ async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> anyhow::Result
             )
         }
         "kucoin" => {
-            let s = if pair == "BTCUSDT" {
-                "XBTUSDTM".into()
-            } else {
-                format!("{pair}M")
-            };
+            let s = super::exchanges::kucoin::managed_kucoin_symbol(pair);
             (
                 format!("https://api-futures.kucoin.com/api/v1/contracts/{s}"),
                 s,
@@ -352,6 +353,26 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn unlimited_holding_time_keeps_nearby_funding_candidates_warm() {
+        let ctx = EngineContext::default();
+        let now = now_ms();
+        for exchange in ["binance", "kucoin"] {
+            ctx.funding_rates.insert(
+                cache_key(exchange, "TESTUSDT"),
+                FundingInfo {
+                    rate: 0.002,
+                    next_ts: now + 240_000,
+                    fetched_at: now,
+                },
+            );
+        }
+        assert!(capture_watch_due(&ctx, "binance", "kucoin", "TESTUSDT", 0));
+        assert!(!capture_watch_due(
+            &ctx, "binance", "kucoin", "TESTUSDT", 90_000
+        ));
     }
 
     #[test]

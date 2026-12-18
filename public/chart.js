@@ -150,7 +150,7 @@ function fmtPrice(n) {
 }
 function fmtSpread(n) { return (n ?? 0).toFixed(4) + '%'; }
 function fmtTime(ts) { return new Date(ts).toLocaleTimeString('en-GB', { timeZone: 'Europe/Kyiv', hour: '2-digit', minute: '2-digit', second: '2-digit' }); }
-function rowKey(r) { return `${r.pair}_${r.exchangeA}_${r.exchangeB}`; }
+function rowKey(r) { return `${r.pair}_${r.exchangeA}_${r.exchangeB}_${r.direction || ''}`; }
 function signedSpread(pA, pB) {
     if (!pA || !pB) return 0;
     return ((pA - pB) / ((pA + pB) / 2)) * 100;

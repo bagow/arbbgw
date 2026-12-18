@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay recorded Binance/KuCoin L2 books through production entry economics.
+"""Replay Binance/KuCoin EMA exits and screen funding-capture entries.
 
 This is an opportunity audit, not a fill simulator: recorded snapshots cannot
 prove queue position, order acceptance, or the price observed between samples.
@@ -15,7 +15,12 @@ import sqlite3
 SCALE = 100_000_000
 EXPECTED_IOC_SLIPPAGE_PER_LEG_PCT = 0.02
 FEE_TTL_MS = 3_600_000
-MAX_EXECUTION_BOOK_SKEW_MS = 250
+MAX_EXECUTION_BOOK_SKEW_MS = 400
+CONCURRENT_UPDATE_TOLERANCE_MS = 1_000
+FUNDING_WATCH_EDGE_PCT = 0.10
+FUNDING_HAIRCUT = 0.80
+FUNDING_MAX_BASIS_PCT = 0.50
+FUNDING_MIN_PROFIT_PCT = 0.05
 
 
 def sample_fees(sample, profile):
@@ -42,7 +47,9 @@ def quote(levels, quantity, buy):
         if not isinstance(level, list) or len(level) != 2:
             return None
         price, size = level
-        if not finite_positive(price) or not finite_positive(size):
+        if not finite_positive(price) or not isinstance(size, (int, float)):
+            return None
+        if not math.isfinite(size) or size < 0:
             return None
         if previous is not None and ((buy and price < previous) or (not buy and price > previous)):
             return None
@@ -94,18 +101,47 @@ def common_quantity_step(a, b):
     return multiple / SCALE
 
 
-def lot_size(notional, price, step_a, step_b, tolerance_pct):
+def lot_size(notional, price, step_a, step_b, tolerance_pct, price_b=None):
+    """Nearest common lot within the notional ranges of both entry prices."""
     step = common_quantity_step(step_a, step_b)
-    if step is None or not finite_positive(notional) or not finite_positive(price):
+    if price_b is None:
+        price_b = price
+    if step is None or not all(finite_positive(v) for v in (notional, price, price_b)):
         return None
-    maximum = notional * (1 + tolerance_pct / 100) / price
-    preferred = max(1, round(notional / price / step))
-    steps = min(preferred, math.floor(maximum / step + 1e-10))
-    return steps * step if steps >= 1 else None
+    if not math.isfinite(tolerance_pct) or tolerance_pct < 0:
+        return None
+    lower = notional * max(0.0, 1 - tolerance_pct / 100)
+    upper = notional * (1 + tolerance_pct / 100)
+    low_steps = lower / min(price, price_b) / step
+    high_steps = upper / max(price, price_b) / step
+    if not math.isfinite(low_steps) or not math.isfinite(high_steps):
+        return None
+    minimum = max(1, math.ceil(low_steps - 1e-10))
+    maximum = math.floor(high_steps + 1e-10)
+    if maximum < minimum:
+        return None
+    # Rust f64::round rounds positive half-steps up, unlike Python round.
+    preferred = math.floor(notional / price / step + 0.5)
+    quantity = min(max(preferred, minimum), maximum) * step
+    epsilon = notional * 1e-9
+    if not all(lower - epsilon <= quantity * p <= upper + epsilon for p in (price, price_b)):
+        return None
+    return quantity
+
+
+def bounded_ioc_price(worst, buy, movement_pct, tick):
+    """Mirror entry_ioc_limit and orders::bounded_price before dispatch."""
+    if not finite_positive(tick):
+        return None
+    raw = worst * (1 + (movement_pct if buy else -movement_pct) / 100)
+    if not finite_positive(raw):
+        return None
+    steps = math.floor(raw / tick + 1e-10) if buy else math.ceil(raw / tick - 1e-10)
+    return steps * tick if steps > 0 else None
 
 
 def break_even_pct(fee_a, fee_b):
-    if not all(isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+    if not all(isinstance(value, (int, float)) and math.isfinite(value) and 0 <= value <= 0.01
                for value in (fee_a, fee_b)):
         return None
     return 2 * (fee_a + fee_b) * 100 + 4 * EXPECTED_IOC_SLIPPAGE_PER_LEG_PCT
@@ -182,212 +218,127 @@ def hard_stop_entry_is_compatible(
     )
 
 
+def fresh_timestamp(stamp, now_ms, max_age_ms):
+    return (
+        isinstance(stamp, int) and stamp > 0 and now_ms > 0
+        and -CONCURRENT_UPDATE_TOLERANCE_MS <= now_ms - stamp <= max_age_ms
+    )
+
+
 def valid_book(book, now_ms, freshness_ms=750):
     if not isinstance(book, dict):
         return False
-    updated = book.get("updated_ms")
-    if not isinstance(updated, (int, float)) or not 0 <= now_ms - updated <= freshness_ms:
+    if not fresh_timestamp(book.get("updated_ms"), now_ms, freshness_ms):
+        return False
+    if "received_ms" in book and not fresh_timestamp(book["received_ms"], now_ms, freshness_ms):
         return False
     bids, asks = book.get("bids"), book.get("asks")
     return (
         valid_levels(bids, False)
         and valid_levels(asks, True)
+        and bids[0][1] > 0 and asks[0][1] > 0
         and bids[0][0] < asks[0][0]
     )
 
 
+def book_rejection(book_a, book_b, now_ms, max_skew_ms):
+    if not valid_book(book_a, now_ms) or not valid_book(book_b, now_ms):
+        return "book_freshness"
+    if ("received_ms" in book_a) != ("received_ms" in book_b):
+        return "book_freshness"
+    # Legacy captures lack both receipt stamps. Never mix the two clocks.
+    clock = "received_ms" if "received_ms" in book_a else "updated_ms"
+    if abs(book_a[clock] - book_b[clock]) > max_skew_ms:
+        return "book_skew"
+    return None
+
+
 def specification_permits(spec, now_ms, quantity, price, step):
-    if not isinstance(spec, dict) or now_ms - spec.get("fetched_ms", 0) > 600_000:
+    if not isinstance(spec, dict) or not fresh_timestamp(spec.get("fetched_ms"), now_ms, 600_000):
         return False
-    minimum = float(spec.get("min_quantity", 0) or 0)
-    maximum = float(spec.get("max_quantity", 0) or 0)
-    min_notional = float(spec.get("min_notional", 0) or 0)
-    on_grid = abs(quantity / step - round(quantity / step)) <= 1e-8
+    minimum = spec.get("min_quantity")
+    maximum = spec.get("max_quantity")
+    min_notional = spec.get("min_notional")
+    if not all(finite_positive(v) for v in (quantity, step, price, minimum, maximum)):
+        return False
+    if not isinstance(min_notional, (int, float)) or not math.isfinite(min_notional) or min_notional < 0:
+        return False
+    steps = quantity / step
+    on_grid = abs(steps - round(steps)) <= max(1.0, abs(round(steps))) * 1e-12
     return (
-        finite_positive(quantity)
-        and finite_positive(price)
-        and finite_positive(step)
-        and quantity + 1e-10 >= minimum
-        and (maximum <= 0 or quantity <= maximum + 1e-10)
-        and quantity * price + 1e-10 >= min_notional
+        minimum <= quantity <= maximum
+        and quantity * price >= min_notional
         and on_grid
     )
 
 
 def evaluate(sample, profile):
+    """Price a candidate EMA entry using the captured books on both venues."""
+    return _price_candidate(sample, profile)
+
+
+def evaluate_funding(sample, profile):
+    """Screen a capture at a single instant using only fresh cached schedules."""
+    info_a, info_b = sample.get("funding_a"), sample.get("funding_b")
+    if not isinstance(info_a, dict) or not isinstance(info_b, dict):
+        return None, "funding_unavailable"
+    now = sample.get("recorded_ms")
+    next_a, next_b = info_a.get("next_ts"), info_b.get("next_ts")
+    if not all(isinstance(value, int) for value in (now, next_a, next_b)):
+        return None, "funding_unavailable"
+    settlement = max(next_a, next_b)
+    holding_ms = profile["max_holding_time_ms"]
+    if (
+        min(next_a, next_b) <= now + 60_000
+        or settlement > now + 300_000
+        or abs(next_a - next_b) > 60_000
+        or (holding_ms > 0 and settlement + 30_000 - now > holding_ms)
+    ):
+        return None, "funding_window"
+    rate_a, rate_b = info_a.get("rate"), info_b.get("rate")
+    if not all(isinstance(v, (int, float)) and abs(v) <= 0.1 for v in (rate_a, rate_b)):
+        return None, "funding_unavailable"
     spread = sample.get("spread") or {}
-    if {spread.get("exchangeA"), spread.get("exchangeB")} != {"binance", "kucoin"}:
-        return None, "venues"
-    now_ms = sample.get("recorded_ms")
-    if not isinstance(now_ms, int):
-        return None, "timestamp"
-    book_a, book_b = sample.get("book_a"), sample.get("book_b")
-    if not valid_book(book_a, now_ms) or not valid_book(book_b, now_ms):
-        return None, "book_freshness"
-    if abs(book_a["updated_ms"] - book_b["updated_ms"]) > profile["max_book_skew_ms"]:
-        return None, "book_skew"
-    if not directional_structural_regime_is_stable(spread):
-        return None, "structural_regime"
-    gross_l1 = spread.get("spread")
-    baseline = spread.get("structural_spread")
-    if not all(isinstance(value, (int, float)) and math.isfinite(value)
-               for value in (gross_l1, baseline)):
-        return None, "spread_values"
-    if not profile["min_entry_spread"] <= gross_l1 <= profile["max_entry_spread"]:
-        return None, "entry_window"
-    if min(float(spread.get("volA", 0)), float(spread.get("volB", 0))) < profile["min_volume_usd"]:
-        return None, "volume"
-    top_bid_a, top_ask_a = book_a["bids"][0][0], book_a["asks"][0][0]
-    top_bid_b, top_ask_b = book_b["bids"][0][0], book_b["asks"][0][0]
-    intra_a = (top_ask_a - top_bid_a) / top_bid_a * 100
-    intra_b = (top_ask_b - top_bid_b) / top_bid_b * 100
-    if intra_a > profile["max_intra_spread_pct"] or intra_b > profile["max_intra_spread_pct"]:
-        return None, "intra_spread"
-    spec_a, spec_b = sample.get("spec_a"), sample.get("spec_b")
-    if not isinstance(spec_a, dict) or not isinstance(spec_b, dict):
-        return None, "specification"
-    is_a_higher = str(spread.get("direction", "")).startswith(str(spread.get("exchangeA", "")))
-    discovery_entry_a = float(spread.get("bidA") if is_a_higher else spread.get("askA"))
-    quantity = lot_size(
-        profile["notional_usdt"],
-        discovery_entry_a,
-        float(spec_a.get("quantity_step", 0)),
-        float(spec_b.get("quantity_step", 0)),
-        profile["volume_tolerance_pct"],
-    )
-    if quantity is None:
-        return None, "lot_grid"
-    reserve_qty = profile["notional_usdt"] * profile["min_depth_percent"] / 100 / discovery_entry_a
-    reserve_a = quote(book_a["asks" if not is_a_higher else "bids"], reserve_qty, not is_a_higher)
-    reserve_b = quote(book_b["asks" if is_a_higher else "bids"], reserve_qty, is_a_higher)
-    if reserve_a is None or reserve_b is None:
-        return None, "reserve_depth"
-    entry_a = quote(book_a["asks" if not is_a_higher else "bids"], quantity, not is_a_higher)
-    entry_b = quote(book_b["asks" if is_a_higher else "bids"], quantity, is_a_higher)
-    if entry_a is None or entry_b is None:
-        return None, "entry_depth"
-    unwind_a = quote(book_a["asks" if is_a_higher else "bids"], quantity, is_a_higher)
-    unwind_b = quote(book_b["bids" if is_a_higher else "asks"], quantity, not is_a_higher)
-    gross = ((entry_a["vwap"] - entry_b["vwap"]) / entry_b["vwap"] * 100
-             if is_a_higher else
-             (entry_b["vwap"] - entry_a["vwap"]) / entry_a["vwap"] * 100)
-    if not profile["min_entry_spread"] <= gross <= profile["max_entry_spread"]:
-        return None, "l2_entry_window"
-    fee_overrides = profile.get("fee_overrides") or {}
-    exchange_a = str(spread.get("exchangeA", ""))
-    exchange_b = str(spread.get("exchangeB", ""))
-    fee_a, fee_b = sample_fees(sample, profile)
-    fee_stamps = (sample.get("fee_a_updated_ms"), sample.get("fee_b_updated_ms"))
-    fee_exchanges = (exchange_a, exchange_b)
-    if any(
-        exchange not in fee_overrides
-        and (not isinstance(stamp, int) or not 0 <= now_ms - stamp <= FEE_TTL_MS)
-        for exchange, stamp in zip(fee_exchanges, fee_stamps)
-    ):
-        return None, "fee_freshness"
-    fixed_costs = break_even_pct(fee_a, fee_b)
-    crossing_cost = (
-        crossing_cost_pct(
-            is_a_higher,
-            entry_a["vwap"],
-            entry_b["vwap"],
-            unwind_a["vwap"],
-            unwind_b["vwap"],
-        )
-        if unwind_a is not None and unwind_b is not None
-        else None
-    )
-    if fixed_costs is None:
-        return None, "fees"
-    initial_net_pct = (
-        initial_liquidation_net_pct(
-            is_a_higher,
-            entry_a["vwap"],
-            entry_b["vwap"],
-            unwind_a["vwap"],
-            unwind_b["vwap"],
-            quantity,
-            fee_a,
-            fee_b,
-        )
-        if unwind_a is not None and unwind_b is not None
-        else None
-    )
-    # The recorded structural_spread is already mid-price EMA plus the
-    # entry-to-exit half-spreads. Adding crossing_cost again would double count.
-    costs = fixed_costs
-    structural = max(0.0, baseline)
-    required = max(
-        profile["min_entry_spread"],
-        structural + costs + profile["min_structural_deviation"],
-    )
-    if gross <= required:
-        return None, "entry_budget"
-    hard_stop = profile["hard_stop_percent"]
-    if hard_stop > 0 and not hard_stop_entry_is_compatible(
-        initial_net_pct, hard_stop, profile["slippage_percent"]
-    ):
-        return None, "hard_stop_compatibility"
-    actual_a, actual_b = quantity * entry_a["vwap"], quantity * entry_b["vwap"]
-    lower = profile["notional_usdt"] * (1 - profile["volume_tolerance_pct"] / 100)
-    upper = profile["notional_usdt"] * (1 + profile["volume_tolerance_pct"] / 100)
-    if not lower <= actual_a <= upper or not lower <= actual_b <= upper:
-        return None, "actual_volume"
-    if not specification_permits(spec_a, now_ms, quantity, entry_a["vwap"], spec_a["quantity_step"]):
-        return None, "specification_a"
-    if not specification_permits(spec_b, now_ms, quantity, entry_b["vwap"], spec_b["quantity_step"]):
-        return None, "specification_b"
-    route = (
-        spread["pair"], spread["exchangeA"], spread["exchangeB"], spread["direction"]
-    )
-    return {
-        "route": route,
-        "recorded_ms": now_ms,
-        "gross_pct": gross,
-        "required_pct": required,
-        "headroom_pct": gross - required,
-        "quantity": quantity,
-        "entry_a": entry_a["vwap"],
-        "entry_b": entry_b["vwap"],
-        "fee_a": fee_a,
-        "fee_b": fee_b,
-        "fixed_cost_pct": fixed_costs,
-        "crossing_cost_pct": crossing_cost,
-        "initial_liquidation_net_pct": initial_net_pct,
-        "is_a_higher": is_a_higher,
-        "book_a_updated_ms": book_a["updated_ms"],
-        "book_b_updated_ms": book_b["updated_ms"],
-        "sample_index": sample.get("_replay_index"),
-    }, "eligible"
+    short_a = str(spread.get("direction", "")).partition(">")[0] == spread.get("exchangeA")
+    edge = (rate_a - rate_b if short_a else rate_b - rate_a) * 100
+    if edge < FUNDING_WATCH_EDGE_PCT:
+        return None, "funding_edge"
+    event, reason = _price_candidate(sample, profile, funding_credit=edge * FUNDING_HAIRCUT)
+    if event is not None:
+        event["settlement_ms"] = settlement
+    return event, reason
 
 
 def diagnose_nomination_sample(sample, profile, bypass_volume=False):
-    """Price a captured nomination without trusting its nominated safety gate.
+    """Price a rejected L1 nomination without structural and fee-age gates."""
+    return _price_candidate(sample, profile, diagnostic=True, bypass_volume=bypass_volume)
 
-    Production entry still requires every configured gate. This diagnostic path
-    deliberately bypasses structural stability, fee-timestamp freshness, and,
-    only for a low-volume nomination, the volume gate so the rejected L1 route
-    can be compared with executable L2 economics. All book freshness, skew,
-    lot-grid, depth, and contract checks remain.
-    """
+
+def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, funding_credit=None):
     spread = sample.get("spread") or {}
-    if {spread.get("exchangeA"), spread.get("exchangeB")} != {"binance", "kucoin"}:
+    exchange_a, exchange_b = spread.get("exchangeA"), spread.get("exchangeB")
+    if {exchange_a, exchange_b} != {"binance", "kucoin"}:
         return None, "venues"
     now_ms = sample.get("recorded_ms")
     if not isinstance(now_ms, int):
         return None, "timestamp"
     book_a, book_b = sample.get("book_a"), sample.get("book_b")
-    if not valid_book(book_a, now_ms) or not valid_book(book_b, now_ms):
-        return None, "book_freshness"
-    if abs(book_a["updated_ms"] - book_b["updated_ms"]) > profile["max_book_skew_ms"]:
-        return None, "book_skew"
-
+    rejection = book_rejection(book_a, book_b, now_ms, profile["max_book_skew_ms"])
+    if rejection:
+        return None, rejection
+    funding = funding_credit is not None
+    if not funding and not diagnostic and not directional_structural_regime_is_stable(spread):
+        return None, "structural_regime"
     gross_l1 = spread.get("spread")
-    baseline = spread.get("structural_spread")
+    baseline = 0.0 if funding else spread.get("structural_spread")
     if not all(isinstance(value, (int, float)) and math.isfinite(value)
                for value in (gross_l1, baseline)):
         return None, "spread_values"
-    if not profile["min_entry_spread"] <= gross_l1 <= profile["max_entry_spread"]:
+    basis_limit = min(FUNDING_MAX_BASIS_PCT, profile["max_entry_spread"])
+    if funding:
+        if abs(gross_l1) > basis_limit:
+            return None, "funding_basis"
+    elif not profile["min_entry_spread"] <= gross_l1 <= profile["max_entry_spread"]:
         return None, "entry_window"
     if (
         not bypass_volume
@@ -396,108 +347,223 @@ def diagnose_nomination_sample(sample, profile, bypass_volume=False):
     ):
         return None, "volume"
 
-    top_bid_a, top_ask_a = book_a["bids"][0][0], book_a["asks"][0][0]
-    top_bid_b, top_ask_b = book_b["bids"][0][0], book_b["asks"][0][0]
-    intra_a = (top_ask_a - top_bid_a) / top_bid_a * 100
-    intra_b = (top_ask_b - top_bid_b) / top_bid_b * 100
-    if intra_a > profile["max_intra_spread_pct"] or intra_b > profile["max_intra_spread_pct"]:
-        return None, "intra_spread"
+    # A retained diagnostic row may describe an old nomination while its
+    # execution books keep updating. Do not count the frozen ticker as live.
+    for venue, book in (("A", book_a), ("B", book_b)):
+        source = spread.get("sourceMs" + venue)
+        if not diagnostic and source is not None and (
+            not isinstance(source, int)
+            or not fresh_timestamp(source // 1_000 * 1_000, now_ms, 1_999)
+        ):
+            return None, "ticker_freshness"
+        bid, ask = book["bids"][0][0], book["asks"][0][0]
+        if not diagnostic:
+            bid = spread.get("bid" + venue, bid)
+            ask = spread.get("ask" + venue, ask)
+        if not finite_positive(bid) or not finite_positive(ask) or bid >= ask:
+            return None, "discovery_prices"
+        if (ask - bid) / bid * 100 > profile["max_intra_spread_pct"]:
+            return None, "intra_spread"
 
     spec_a, spec_b = sample.get("spec_a"), sample.get("spec_b")
     if not isinstance(spec_a, dict) or not isinstance(spec_b, dict):
         return None, "specification"
-    is_a_higher = str(spread.get("direction", "")).startswith(str(spread.get("exchangeA", "")))
-    discovery_entry_a = float(spread.get("bidA") if is_a_higher else spread.get("askA"))
-    quantity = lot_size(
-        profile["notional_usdt"],
-        discovery_entry_a,
-        float(spec_a.get("quantity_step", 0)),
-        float(spec_b.get("quantity_step", 0)),
-        profile["volume_tolerance_pct"],
-    )
+    direction = spread.get("direction")
+    if direction not in (f"{exchange_a}>{exchange_b}", f"{exchange_b}>{exchange_a}"):
+        return None, "direction"
+    short_a = direction.partition(">")[0] == exchange_a
+    discovery_a = spread.get("bidA" if short_a else "askA")
+    discovery_b = spread.get("askB" if short_a else "bidB")
+    if not finite_positive(discovery_a) or not finite_positive(discovery_b):
+        return None, "discovery_prices"
+    target, tolerance = profile["notional_usdt"], profile["volume_tolerance_pct"]
+    step_a, step_b = spec_a.get("quantity_step"), spec_b.get("quantity_step")
+    quantity = lot_size(target, discovery_a, step_a, step_b, tolerance, discovery_b)
     if quantity is None:
         return None, "lot_grid"
 
-    reserve_qty = profile["notional_usdt"] * profile["min_depth_percent"] / 100 / discovery_entry_a
-    reserve_a = quote(book_a["asks" if not is_a_higher else "bids"], reserve_qty, not is_a_higher)
-    reserve_b = quote(book_b["asks" if is_a_higher else "bids"], reserve_qty, is_a_higher)
-    if reserve_a is None or reserve_b is None:
-        return None, "reserve_depth"
-    entry_a = quote(book_a["asks" if not is_a_higher else "bids"], quantity, not is_a_higher)
-    entry_b = quote(book_b["asks" if is_a_higher else "bids"], quantity, is_a_higher)
+    opening_a = book_a["bids" if short_a else "asks"]
+    opening_b = book_b["asks" if short_a else "bids"]
+    if profile["min_depth_percent"] > 0:
+        reserve_qty = target * profile["min_depth_percent"] / 100 / discovery_a
+        if quote(opening_a, reserve_qty, not short_a) is None or quote(opening_b, reserve_qty, short_a) is None:
+            return None, "reserve_depth"
+    entry_a = quote(opening_a, quantity, not short_a)
+    entry_b = quote(opening_b, quantity, short_a)
     if entry_a is None or entry_b is None:
         return None, "entry_depth"
-    unwind_a = quote(book_a["asks" if is_a_higher else "bids"], quantity, is_a_higher)
-    unwind_b = quote(book_b["bids" if is_a_higher else "asks"], quantity, not is_a_higher)
-    if unwind_a is None or unwind_b is None:
+    unwind_a = quote(book_a["asks" if short_a else "bids"], quantity, short_a)
+    unwind_b = quote(book_b["bids" if short_a else "asks"], quantity, not short_a)
+    stop = profile["hard_stop_percent"]
+    if (unwind_a is None or unwind_b is None) and (stop > 0 or funding or diagnostic):
         return None, "unwind_depth"
 
-    actual_a, actual_b = quantity * entry_a["vwap"], quantity * entry_b["vwap"]
-    lower = profile["notional_usdt"] * (1 - profile["volume_tolerance_pct"] / 100)
-    upper = profile["notional_usdt"] * (1 + profile["volume_tolerance_pct"] / 100)
-    volume_diagnostic = {
-        "quantity": quantity,
-        "actual_volume_a_usdt": actual_a,
-        "actual_volume_b_usdt": actual_b,
-        "allowed_volume_min_usdt": lower,
-        "allowed_volume_max_usdt": upper,
-    }
-    if not lower <= actual_a <= upper or not lower <= actual_b <= upper:
-        return volume_diagnostic, "actual_volume"
-    if not specification_permits(spec_a, now_ms, quantity, entry_a["vwap"], spec_a["quantity_step"]):
-        return None, "specification_a"
-    if not specification_permits(spec_b, now_ms, quantity, entry_b["vwap"], spec_b["quantity_step"]):
-        return None, "specification_b"
+    def spread_pct(price_a, price_b):
+        sell, buy = (price_a, price_b) if short_a else (price_b, price_a)
+        return (sell - buy) / buy * 100
 
+    pa, pb = entry_a["vwap"], entry_b["vwap"]
+    gross = spread_pct(pa, pb)
+    if funding:
+        if abs(gross) > basis_limit:
+            return None, "funding_basis"
+    elif not diagnostic and not profile["min_entry_spread"] <= gross <= profile["max_entry_spread"]:
+        return None, "l2_entry_window"
+
+    fee_overrides = profile.get("fee_overrides") or {}
+    funding_deadline = None
+    if not diagnostic:
+        for exchange, key in ((exchange_a, "fee_a_updated_ms"), (exchange_b, "fee_b_updated_ms")):
+            stamp = sample.get(key)
+            if exchange not in fee_overrides and (
+                not isinstance(stamp, int) or not 0 <= now_ms - stamp <= FEE_TTL_MS
+            ):
+                return None, "fee_freshness"
+        # New captures record explicit nulls when the live cache is stale.
+        # Pre-upgrade books lacked these keys and cannot prove the blackout.
+        if not funding and ("funding_a" in sample or "funding_b" in sample):
+            schedules = [sample.get(key) for key in ("funding_a", "funding_b")]
+            if not all(isinstance(info, dict) and isinstance(info.get("next_ts"), int)
+                       for info in schedules):
+                return None, "funding_unavailable"
+            first = min(info["next_ts"] for info in schedules)
+            runway = min(3_600_000, max(300_000, profile["max_holding_time_ms"]))
+            if not now_ms + runway < first <= now_ms + 86_400_000:
+                return None, "funding_blackout"
+            funding_deadline = first - 60_000
     fee_a, fee_b = sample_fees(sample, profile)
     fixed_costs = break_even_pct(fee_a, fee_b)
     if fixed_costs is None:
         return None, "fees"
-    gross = (
-        (entry_a["vwap"] - entry_b["vwap"]) / entry_b["vwap"] * 100
-        if is_a_higher else
-        (entry_b["vwap"] - entry_a["vwap"]) / entry_a["vwap"] * 100
+
+    def liquidation_net(price_a, price_b, level):
+        if unwind_a is None or unwind_b is None:
+            return None
+        return initial_liquidation_net_pct(
+            short_a, price_a, price_b, unwind_a[level], unwind_b[level], quantity, fee_a, fee_b
+        )
+
+    initial_net = liquidation_net(pa, pb, "vwap")
+    initial_stop_net = liquidation_net(pa, pb, "worst")
+    if funding:
+        if initial_net is None:
+            return None, "funding_liquidation_budget"
+        budget = initial_net + funding_credit - FUNDING_MIN_PROFIT_PCT
+        required = None
+    else:
+        # The structural reserve already includes the cost of crossing on exit.
+        structural_floor = max(0.0, baseline) + fixed_costs
+        required = max(profile["min_entry_spread"], structural_floor + profile["min_structural_deviation"])
+        sigma = spread.get("spread_sigma_pct") or 0.0
+        deviation = gross_l1 - max(0.0, baseline) - fixed_costs
+        if not diagnostic and (deviation <= 0 or deviation < max(
+            profile["min_structural_deviation"], profile.get("k_sigma", 0.0) * sigma
+        )):
+            return None, "l1_deviation"
+        budget = gross - required
+    budget_pass = budget > 0 and gross <= profile["max_entry_spread"]
+    if not diagnostic and not budget_pass:
+        return None, "funding_liquidation_budget" if funding else "entry_budget"
+    stop_pass = stop <= 0 or hard_stop_entry_is_compatible(
+        initial_stop_net, stop, profile["slippage_percent"]
     )
-    crossing_cost = crossing_cost_pct(
-        is_a_higher,
-        entry_a["vwap"],
-        entry_b["vwap"],
-        unwind_a["vwap"],
-        unwind_b["vwap"],
-    )
-    initial_net_pct = initial_liquidation_net_pct(
-        is_a_higher,
-        entry_a["vwap"],
-        entry_b["vwap"],
-        unwind_a["vwap"],
-        unwind_b["vwap"],
-        quantity,
-        fee_a,
-        fee_b,
-    )
-    required = max(
-        profile["min_entry_spread"],
-        max(0.0, baseline) + fixed_costs + profile["min_structural_deviation"],
-    )
-    budget_pass = gross > required
-    hard_stop_pass = hard_stop_entry_is_compatible(
-        initial_net_pct,
-        profile["hard_stop_percent"],
-        profile["slippage_percent"],
-    )
-    return {
-        **volume_diagnostic,
-        "fee_a": fee_a,
-        "fee_b": fee_b,
+    if not diagnostic and not stop_pass:
+        return None, "hard_stop_compatibility"
+
+    lower = target * max(0.0, 1 - tolerance / 100)
+    upper = target * (1 + tolerance / 100)
+    epsilon = target * 1e-9
+
+    def valid_volumes(price_a, price_b):
+        return all(lower - epsilon <= price * quantity <= upper + epsilon for price in (price_a, price_b))
+
+    volume_data = {
+        "quantity": quantity,
+        "actual_volume_a_usdt": quantity * pa,
+        "actual_volume_b_usdt": quantity * pb,
+        "allowed_volume_min_usdt": lower,
+        "allowed_volume_max_usdt": upper,
+    }
+    if not valid_volumes(pa, pb):
+        return (volume_data if diagnostic else None), "actual_volume"
+    min_notional = profile.get("binance_min_notional", 5.05)
+    if min(pa, pb) * quantity < min_notional:
+        return None, "min_notional"
+    if not specification_permits(spec_a, now_ms, quantity, pa, step_a):
+        return None, "specification_a"
+    if not specification_permits(spec_b, now_ms, quantity, pb, step_b):
+        return None, "specification_b"
+
+    # Apply the managed entry checks to the same snapshot. Actual fills may
+    # differ from the displayed VWAP, but must respect both rounded limits.
+    limit_a = limit_b = limit_gross = limit_stop_net = None
+    limit_rejection = None
+    if budget_pass:
+        half = min(budget / 2, profile["slippage_percent"])
+        limit_a = bounded_ioc_price(entry_a["worst"], not short_a, half, spec_a.get("price_tick"))
+        limit_b = bounded_ioc_price(entry_b["worst"], short_a, half, spec_b.get("price_tick"))
+        if limit_a is None or limit_b is None:
+            limit_rejection = "ioc_price"
+        elif not valid_volumes(limit_a, limit_b):
+            limit_rejection = "ioc_volume"
+        elif min(limit_a, limit_b) * quantity < min_notional:
+            limit_rejection = "ioc_min_notional"
+        elif not specification_permits(spec_a, now_ms, quantity, limit_a, step_a):
+            limit_rejection = "ioc_specification_a"
+        elif not specification_permits(spec_b, now_ms, quantity, limit_b, step_b):
+            limit_rejection = "ioc_specification_b"
+        else:
+            limit_gross = spread_pct(limit_a, limit_b)
+            limit_stop_net = liquidation_net(limit_a, limit_b, "worst")
+            if funding:
+                limit_avg = liquidation_net(limit_a, limit_b, "vwap")
+                if (abs(limit_gross) > basis_limit or limit_avg is None
+                        or limit_avg + funding_credit <= FUNDING_MIN_PROFIT_PCT):
+                    limit_rejection = "ioc_funding_budget"
+            elif not required < limit_gross <= profile["max_entry_spread"]:
+                limit_rejection = "ioc_entry_budget"
+            if stop > 0 and not hard_stop_entry_is_compatible(limit_stop_net, stop, 0.0):
+                limit_rejection = "ioc_hard_stop"
+    if not diagnostic and limit_rejection:
+        return None, limit_rejection
+
+    crossing = None
+    if unwind_a is not None and unwind_b is not None:
+        crossing = crossing_cost_pct(short_a, pa, pb, unwind_a["vwap"], unwind_b["vwap"])
+    event = {
         "recorded_ms": now_ms,
         "gross_pct": gross,
         "required_pct": required,
-        "initial_liquidation_net_pct": initial_net_pct,
-        "crossing_cost_pct": crossing_cost,
-        "budget_pass": budget_pass,
-        "hard_stop_pass": hard_stop_pass,
-        "both_pass": budget_pass and hard_stop_pass,
-    }, "priced"
+        "quantity": quantity,
+        "fee_a": fee_a,
+        "fee_b": fee_b,
+        "crossing_cost_pct": crossing,
+        "initial_liquidation_net_pct": initial_net,
+        "initial_stop_net_pct": initial_stop_net,
+        "ioc_limit_spread_pct": limit_gross,
+        "ioc_stop_net_pct": limit_stop_net,
+    }
+    if diagnostic:
+        return {
+            **volume_data, **event,
+            "budget_pass": budget_pass,
+            "hard_stop_pass": stop_pass,
+            "ioc_rejection": limit_rejection,
+            "both_pass": budget_pass and stop_pass and limit_rejection is None,
+        }, "priced"
+    return {
+        **event,
+        "route": (spread["pair"], exchange_a, exchange_b, direction),
+        "headroom_pct": budget,
+        "entry_a": pa,
+        "entry_b": pb,
+        "fixed_cost_pct": fixed_costs,
+        "is_a_higher": short_a,
+        "book_a_updated_ms": book_a["updated_ms"],
+        "book_b_updated_ms": book_b["updated_ms"],
+        "sample_index": sample.get("_replay_index"),
+        "funding_deadline_ms": funding_deadline,
+    }, "eligible"
 
 
 def summarize_nomination_diagnostics(samples, profile, since_ms=0):
@@ -589,6 +655,9 @@ def summarize_nomination_diagnostics(samples, profile, since_ms=0):
             "gross_pct",
             "required_pct",
             "initial_liquidation_net_pct",
+            "initial_stop_net_pct",
+            "ioc_limit_spread_pct",
+            "ioc_stop_net_pct",
             "crossing_cost_pct",
             "quantity",
         ):
@@ -607,6 +676,9 @@ def summarize_nomination_diagnostics(samples, profile, since_ms=0):
             group[f"diagnostic_{field}_max"] = maximum
         group["budget_pass_samples"] = sum(event["budget_pass"] for event in events)
         group["hard_stop_pass_samples"] = sum(event["hard_stop_pass"] for event in events)
+        group["ioc_rejections"] = dict(Counter(
+            event["ioc_rejection"] for event in events if event["ioc_rejection"]
+        ))
         group["both_pass_samples"] = sum(event["both_pass"] for event in events)
         report.append(group)
     return report
@@ -650,7 +722,10 @@ def confirmed_entry(rows, confirmation_ms, max_observation_gap_ms=250):
             continue
         discontinuous = (
             previous is not None
-            and observed["recorded_ms"] - previous["recorded_ms"] > max_observation_gap_ms
+            and (
+                observed["recorded_ms"] - previous["recorded_ms"] > max_observation_gap_ms
+                or observed.get("reset_at_ms") != previous.get("reset_at_ms")
+            )
         )
         regressed = (
             initial is not None
@@ -698,9 +773,7 @@ def exit_valuation(entry, sample, max_book_skew_ms=MAX_EXECUTION_BOOK_SKEW_MS):
     if books is None or not isinstance(now_ms, int):
         return None
     book_a, book_b = books
-    if not valid_book(book_a, now_ms) or not valid_book(book_b, now_ms):
-        return None
-    if abs(book_a["updated_ms"] - book_b["updated_ms"]) > max_book_skew_ms:
+    if book_rejection(book_a, book_b, now_ms, max_book_skew_ms):
         return None
     quantity = entry["quantity"]
     is_a_higher = entry["is_a_higher"]
@@ -742,9 +815,15 @@ def exit_valuation(entry, sample, max_book_skew_ms=MAX_EXECUTION_BOOK_SKEW_MS):
 
 def simulate_exit(samples, entry, profile):
     first_ms = entry["recorded_ms"]
-    deadline_ms = first_ms + profile["max_holding_time_ms"]
+    holding_ms = profile["max_holding_time_ms"]
+    deadline_ms = first_ms + holding_ms if holding_ms > 0 else None
+    funding_deadline = entry.get("funding_deadline_ms")
+    first_deadline = min(
+        (value for value in (deadline_ms, funding_deadline) if value is not None),
+        default=None,
+    )
     hard_stop = profile["hard_stop_percent"]
-    take_profit = profile["take_profit_percent"]
+    take_profit = max(0.05, profile["take_profit_percent"])
     # Optional experiment: cap TP at a fraction of the convergence the entry
     # budget actually implies. Off by default so the baseline is unchanged.
     if profile.get("tp_from_headroom"):
@@ -756,14 +835,15 @@ def simulate_exit(samples, entry, profile):
     time_stop_is_exit = bool(profile.get("time_stop_is_exit"))
     best_pct = -math.inf
     worst_pct = math.inf
-    peak_pct = -math.inf
+    peak_pct = 0.0
     last = None
     last_stamp = None
     for sample in samples:
         stamp = sample.get("recorded_ms")
         if not isinstance(stamp, int) or stamp < first_ms:
             continue
-        if stamp > deadline_ms:
+        # A late observation cannot establish an exit price at the deadline.
+        if first_deadline is not None and stamp > first_deadline + 250:
             break
         valuation = exit_valuation(entry, sample, profile["max_book_skew_ms"])
         if valuation is None:
@@ -774,38 +854,35 @@ def simulate_exit(samples, entry, profile):
         best_pct = max(best_pct, net_pct)
         worst_pct = min(worst_pct, net_pct)
         peak_pct = max(peak_pct, net_pct)
-        if valuation["worst"]["net_pct"] >= take_profit:
-            return {
-                "outcome": "TP",
-                "exit_ms": stamp,
-                "net_pct": valuation["average"]["net_pct"],
-                "net_usdt": valuation["average"]["net_usdt"],
-                "best_pct": best_pct,
-                "worst_pct": worst_pct,
-            }
-        if net_pct <= -hard_stop:
-            return {
-                "outcome": "HARD_STOP",
-                "exit_ms": stamp,
-                "net_pct": net_pct,
-                "net_usdt": valuation["average"]["net_usdt"],
-                "best_pct": best_pct,
-                "worst_pct": worst_pct,
-            }
-        if (
+        # A worst-level breach triggers the exit. Estimate realized proceeds
+        # from the complete book at the decision time, not the last level.
+        worst_exit_pct = valuation["worst"]["net_pct"]
+        if hard_stop > 0 and worst_exit_pct <= -hard_stop:
+            outcome = "HARD_STOP"
+        elif (
             trailing_distance > 0
             and peak_pct >= trailing_activation
             and net_pct <= max(peak_pct - trailing_distance, 0.0)
         ):
-            return {
-                "outcome": "TRAILING_STOP",
-                "exit_ms": stamp,
-                "net_pct": net_pct,
-                "net_usdt": valuation["average"]["net_usdt"],
-                "best_pct": best_pct,
-                "worst_pct": worst_pct,
-            }
-    if time_stop_is_exit and last is not None:
+            outcome = "TRAILING_STOP"
+        elif worst_exit_pct >= take_profit:
+            outcome = "TP"
+        elif funding_deadline is not None and stamp >= funding_deadline:
+            outcome = "FUNDING_BOUNDARY"
+        elif deadline_ms is not None and stamp > deadline_ms:
+            outcome = "TIME_STOP"
+        else:
+            continue
+        return {
+            "outcome": outcome,
+            "exit_ms": stamp,
+            "net_pct": net_pct,
+            "net_usdt": valuation["average"]["net_usdt"],
+            "worst_exit_net_pct": worst_exit_pct,
+            "best_pct": best_pct,
+            "worst_pct": worst_pct,
+        }
+    if time_stop_is_exit and deadline_ms is not None and last is not None:
         return {
             "outcome": "TIME_STOP",
             "exit_ms": last_stamp,
@@ -834,21 +911,51 @@ def select_sequential_cycles(cycles, max_holding_ms):
             continue
         selected.append(cycle)
         if cycle["exit_ms"] is None:
-            available_at[pair] = cycle["entry_ms"] + max_holding_ms
+            available_at[pair] = cycle["entry_ms"] + max_holding_ms if max_holding_ms > 0 else math.inf
         else:
-            cooldown = 60_000 if cycle["outcome"] == "TP" else 30 * 60_000
+            cooldown = 60_000 if cycle["outcome"] in ("TP", "FUNDING_BOUNDARY") else 30 * 60_000
             available_at[pair] = cycle["exit_ms"] + cooldown
     return selected
 
 
+def new_replay_state():
+    return {
+        "reasons": Counter(), "events": [], "reset_at_ms": {},
+        "funding_reasons": Counter(), "funding_routes": set(),
+    }
+
+
+def observe_sample(sample, profile, state):
+    funding, funding_reason = evaluate_funding(sample, profile)
+    state["funding_reasons"][funding_reason] += 1
+    spread = sample.get("spread") or {}
+    key = (spread.get("pair"), spread.get("direction"))
+    if funding is not None:
+        # A capture supersedes an EMA entry on the same row. The settlement
+        # event and actual fills are absent, so never book a forecast as PnL.
+        pair, _, _, direction = funding["route"]
+        state["funding_routes"].add((pair, direction, funding["settlement_ms"]))
+        event, reason = None, "funding_priority"
+    else:
+        event, reason = evaluate(sample, profile)
+    state["reasons"][reason] += 1
+    if event is not None:
+        event["reset_at_ms"] = state["reset_at_ms"].get(key)
+        state["events"].append(event)
+    else:
+        # A recorded rejection invalidates the run even when the surrounding
+        # eligible samples are less than 250 ms apart.
+        state["reset_at_ms"][key] = sample.get("recorded_ms")
+
+
 def summarize_evaluated(
     sample_count,
-    reasons,
-    events,
+    state,
     profile,
     exit_samples,
     gap_ms=5_000,
     confirmation_ms=500,
+    legacy_book_samples=0,
 ):
     """Finish a replay from compact eligibility events.
 
@@ -857,6 +964,7 @@ def summarize_evaluated(
     Keeping full L2 books for every rejected sample previously exhausted the
     small production VPS during parameter grids.
     """
+    events = state["events"]
     windows = group_windows(events, gap_ms)
     durable = []
     cycles = []
@@ -894,7 +1002,13 @@ def summarize_evaluated(
     sequential_counts = Counter(cycle["outcome"] for cycle in sequential)
     return {
         "samples": sample_count,
-        "reasons": dict(reasons),
+        "legacy_book_samples": legacy_book_samples,
+        "reasons": dict(state["reasons"]),
+        "funding_capture": {
+            "reasons": dict(state["funding_reasons"]),
+            "eligible_samples": state["funding_reasons"]["eligible"],
+            "distinct_route_settlements": len(state["funding_routes"]),
+        },
         "eligible_samples": len(events),
         "independent_windows": len(windows),
         "durable_windows": durable,
@@ -905,34 +1019,19 @@ def summarize_evaluated(
         "effective_profile": profile,
         "fee_overrides": profile.get("fee_overrides") or {},
         "limitations": [
-            "Rejection counts include unrequested cached books; they are not active-feed latency or missed-trade rates. Use the demand-aware shadow audit for feed-quality grouping.",
+            "Rejection counts include unrequested cached books. Use the demand-aware shadow audit for feed quality.",
             "Recorded snapshots cannot prove fills, queue position, or prices between samples.",
-            "Listing-age and private-account preflight are not present in shadow snapshots.",
-            "A durable opportunity is necessary, not sufficient, evidence of a profitable trade.",
-            "Each window is replayed independently; overlapping windows are not simultaneous trades.",
-            "Only candidate snapshots were retained, so UNRESOLVED is not proof of a loss.",
-            "Entry confirmation resets when eligible observations are more than 250 ms apart; legacy one-hertz samples cannot prove continuous eligibility.",
+            "Older books without received_ms use exchange event times for skew. Their local freshness cannot be established.",
+            "Funding counts cover instantaneous entry economics. They exclude confirmation, orders and realized payments. Only EMA entries have simulated exits.",
+            "Snapshots omit account preflight, listing age, L1 emergency exits and some settlement deadlines.",
+            "Windows are independent. UNRESOLVED means no exit was established.",
+            "Confirmation resets after a gap over 250 ms between eligible observations.",
         ],
     }
 
 
 def summarize(samples, profile, gap_ms=5_000, confirmation_ms=500):
-    reasons = Counter()
-    events = []
-    for sample in samples:
-        event, reason = evaluate(sample, profile)
-        reasons[reason] += 1
-        if event is not None:
-            events.append(event)
-    return summarize_evaluated(
-        len(samples),
-        reasons,
-        events,
-        profile,
-        lambda: iter(samples),
-        gap_ms,
-        confirmation_ms,
-    )
+    return summarize_profiles(lambda: iter(samples), {"one": profile}, gap_ms, confirmation_ms)["one"]
 
 
 def iter_samples(path, build=None):
@@ -964,28 +1063,30 @@ def summarize_database_profiles(
     confirmation_ms=500,
 ):
     """Replay a parameter grid in one streaming eligibility pass."""
-    states = {
-        key: {"reasons": Counter(), "events": []}
-        for key in profiles
-    }
+    return summarize_profiles(lambda: iter_samples(path, build), profiles, gap_ms, confirmation_ms)
+
+
+def summarize_profiles(sample_source, profiles, gap_ms, confirmation_ms):
+    states = {key: new_replay_state() for key in profiles}
     sample_count = 0
-    for sample in iter_samples(path, build):
+    legacy_count = 0
+    for sample in sample_source():
         sample_count += 1
+        if all(isinstance(sample.get(key), dict) and "received_ms" not in sample[key]
+               for key in ("book_a", "book_b")):
+            legacy_count += 1
         for key, profile in profiles.items():
-            event, reason = evaluate(sample, profile)
-            states[key]["reasons"][reason] += 1
-            if event is not None:
-                states[key]["events"].append(event)
+            observe_sample(sample, profile, states[key])
 
     return {
         key: summarize_evaluated(
             sample_count,
-            states[key]["reasons"],
-            states[key]["events"],
+            states[key],
             profile,
-            lambda path=path, build=build: iter_samples(path, build),
+            sample_source,
             gap_ms,
             confirmation_ms,
+            legacy_count,
         )
         for key, profile in profiles.items()
     }
@@ -1009,6 +1110,8 @@ def profile_from_args(args, deviation):
         "min_volume_usd": args.min_volume_millions * 1_000_000,
         "max_intra_spread_pct": args.max_intra_spread,
         "volume_tolerance_pct": args.volume_tolerance,
+        "k_sigma": args.k_sigma,
+        "binance_min_notional": args.min_notional,
         "take_profit_percent": args.take_profit,
         "hard_stop_percent": args.hard_stop,
         "slippage_percent": args.slippage_percent,
@@ -1039,6 +1142,8 @@ def profile_from_run_config(config, technical, fee_overrides=None):
         "min_volume_usd": float(config["min_volume_millions"]) * 1_000_000,
         "max_intra_spread_pct": float(technical["intra_spread_max_pct"]),
         "volume_tolerance_pct": float(technical["vol_tolerance_pct"]),
+        "k_sigma": float(technical.get("k_sigma", 0.0)),
+        "binance_min_notional": float(technical.get("binance_min_notional", 5.05)),
         "max_book_skew_ms": MAX_EXECUTION_BOOK_SKEW_MS,
         # Optional experiment knobs; absent means the production baseline.
         "trailing_activation_percent": float(config.get("trailing_activation_percent", 0.0)),
@@ -1071,6 +1176,8 @@ def main():
     parser.add_argument("--min-volume-millions", type=float, default=0.5)
     parser.add_argument("--max-intra-spread", type=float, default=1.0)
     parser.add_argument("--volume-tolerance", type=float, default=15.0)
+    parser.add_argument("--k-sigma", type=float, default=0.0)
+    parser.add_argument("--min-notional", type=float, default=5.05)
     parser.add_argument("--window-gap-ms", type=int, default=5_000)
     parser.add_argument("--confirmation-ms", type=int, default=500)
     parser.add_argument("--take-profit", type=float, default=0.1)
@@ -1082,7 +1189,7 @@ def main():
         "--trailing-activation",
         type=float,
         default=0.0,
-        help="arm the trailing stop after this average net percent (0 disables)",
+        help="arm the trailing stop after this average net percent",
     )
     parser.add_argument(
         "--trailing-distance",
@@ -1103,7 +1210,7 @@ def main():
     parser.add_argument(
         "--time-stop-is-exit",
         action="store_true",
-        help="report a holding-deadline exit as TIME_STOP instead of UNRESOLVED",
+        help="estimate TIME_STOP from the last mark when no deadline observation is available",
     )
     parser.add_argument(
         "--binance-fee",
@@ -1134,7 +1241,7 @@ def main():
             with sqlite3.connect(uri, uri=True) as db:
                 technical = dict(db.execute(
                     "SELECT key,value FROM technical_settings WHERE key IN "
-                    "('intra_spread_max_pct','vol_tolerance_pct')"
+                    "('intra_spread_max_pct','vol_tolerance_pct','k_sigma','binance_min_notional')"
                 ))
         try:
             profile = profile_from_run_config(

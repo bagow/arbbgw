@@ -11,11 +11,35 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tracing::info;
 
-use crate::spreads::{warmup_ema_from_premiums, unverified_ema_keys};
+use crate::spreads::{unverified_ema_keys, warmup_ema_from_premiums};
 use crate::state::{L2OrderbookMap, PriceMap};
 
 const LOOKBACK_SECS: u64 = 86_400; // 24 hours
+const CANDLE_SECS: u64 = 900;
 const MAX_CONCURRENT: usize = 2;
+
+// 97 consecutive closes span 24 hours. Anchor both requests to closed
+// 15-minute buckets so two partial candles cannot invent a direction flip.
+fn history_start(now: u64) -> u64 {
+    (now - now % CANDLE_SECS).saturating_sub(LOOKBACK_SECS + CANDLE_SECS)
+}
+
+// All adapters return epoch seconds. BitMEX timestamps its five-minute
+// buckets at the close. Keep only the last close of each 15-minute interval.
+fn normalize_candles(exchange: &str, candles: &mut Vec<(f64, f64)>, requested_at: u64) {
+    let step = CANDLE_SECS as f64;
+    let earliest = history_start(requested_at) as f64 + step;
+    candles.retain_mut(|(stamp, price)| {
+        if exchange != "bitmex" {
+            *stamp += step;
+        }
+        *stamp >= earliest
+            && *stamp <= requested_at as f64
+            && *stamp % step == 0.0
+            && price.is_finite()
+            && *price > 0.0
+    });
+}
 
 async fn wait_for_market_headroom(books: &L2OrderbookMap) {
     // Bounded: on startup the BTC baseline or a KuCoin book may never become
@@ -41,7 +65,7 @@ async fn wait_for_market_headroom(books: &L2OrderbookMap) {
 async fn fetch_gate_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)>> {
     // Gate contract name: BTCUSDT → BTC_USDT
     let contract = pair.replace("USDT", "_USDT");
-    let from = now_secs() - LOOKBACK_SECS;
+    let from = history_start(now_secs());
     let url = format!(
         "https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract={}&interval=15m&from={}&limit=100",
         contract, from
@@ -80,9 +104,8 @@ async fn fetch_gate_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)>
 // ─── KuCoin Futures: fetch 15-min klines ──────────────────────────────────────
 
 async fn fetch_kucoin_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)>> {
-    // KuCoin symbol: XBTUSDTM or BTCUSDTM pattern — pair ends with USDT → add M
-    let sym = format!("{}M", pair);
-    let from = now_secs() - LOOKBACK_SECS;
+    let sym = crate::engine::exchanges::kucoin::managed_kucoin_symbol(pair);
+    let from = history_start(now_secs());
     let url =
         format!(
         "https://api-futures.kucoin.com/api/v1/kline/query?symbol={}&granularity=15&from={}&to={}",
@@ -271,7 +294,7 @@ async fn fetch_binance_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f6
         }
     }
 
-    let from = now_secs() - LOOKBACK_SECS;
+    let from = history_start(now_secs());
     let url = format!(
         "https://fapi.binance.com/fapi/v1/klines?symbol={}&interval=15m&startTime={}&limit=100",
         pair,
@@ -319,7 +342,7 @@ async fn fetch_binance_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f6
 // ─── Bybit: fetch 15-min klines ───────────────────────────────────────────────
 
 async fn fetch_bybit_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)>> {
-    let from = now_secs() - LOOKBACK_SECS;
+    let from = history_start(now_secs());
     let url = format!(
         "https://api.bybit.com/v5/market/kline?category=linear&symbol={}&interval=15&start={}&limit=100",
         pair, from * 1000
@@ -421,8 +444,9 @@ pub async fn run(http: Client, prices: PriceMap, books: L2OrderbookMap, ts: shar
             let ex_b = exchanges[j].clone();
 
             let pairs: Vec<String> = {
-                let map_a = match prices.get(ex_a.as_str()) {
-                    Some(m) => m,
+                // Release the first DashMap guard before taking the next one.
+                let symbols: Vec<_> = match prices.get(ex_a.as_str()) {
+                    Some(m) => m.keys().cloned().collect(),
                     None => continue,
                 };
                 let map_b = match prices.get(ex_b.as_str()) {
@@ -431,10 +455,9 @@ pub async fn run(http: Client, prices: PriceMap, books: L2OrderbookMap, ts: shar
                 };
 
                 // Only warm pairs present on BOTH exchanges
-                map_a
-                    .keys()
+                symbols
+                    .into_iter()
                     .filter(|k| map_b.contains_key(k.as_str()))
-                    .cloned()
                     .collect()
             };
 
@@ -509,9 +532,8 @@ pub async fn run(http: Client, prices: PriceMap, books: L2OrderbookMap, ts: shar
         warmed
     );
 
-    // Spawn background re-warmup task — retries unverified pairs every 10 minutes.
-    // New listings (e.g. FOLKSUSDT) that had no candle history at startup
-    // will be verified as soon as they accumulate 2+ candles on both exchanges.
+    // Retry missing historical windows even after live EMA verification.
+    // Ten minutes of ticks alone cannot establish directional persistence.
     let http2 = http.clone();
     let prices2 = prices.clone();
     let books2 = books.clone();
@@ -527,7 +549,7 @@ pub async fn run(http: Client, prices: PriceMap, books: L2OrderbookMap, ts: shar
     });
 }
 
-/// Retry warmup for pairs in STRUCTURAL_EMA that are not yet VERIFIED.
+/// Retry pairs in STRUCTURAL_EMA without validated candle history.
 /// Called every 10 minutes so new listings get verified as candle data accumulates.
 async fn run_retry_unverified(
     http: &Client,
@@ -595,7 +617,7 @@ async fn run_retry_unverified(
 // ─── Toobit: fetch 15-min klines (Binance-compatible format) ──────────────────
 
 async fn fetch_toobit_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)>> {
-    let from = now_secs() - LOOKBACK_SECS;
+    let from = history_start(now_secs());
     let url = format!(
         "https://api.toobit.com/quote/v1/klines?symbol={}&interval=15m&startTime={}&limit=100",
         pair,
@@ -637,7 +659,7 @@ async fn fetch_toobit_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64
 async fn fetch_ascendex_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)>> {
     // AscendEX symbol: BTCUSDT → BTC-PERP
     let sym = pair.replace("USDT", "-PERP");
-    let from = (now_secs() - LOOKBACK_SECS) * 1000;
+    let from = history_start(now_secs()) * 1000;
     let to = now_secs() * 1000;
     let url = format!(
         "https://ascendex.com/api/pro/v1/barhist?symbol={}&interval=15&from={}&to={}",
@@ -684,9 +706,9 @@ async fn fetch_bitmex_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64
     } else {
         pair.to_string()
     };
-    let start_time = chrono_format_secs(now_secs() - LOOKBACK_SECS);
+    let start_time = chrono_format_secs(history_start(now_secs()));
     let url = format!(
-        "https://www.bitmex.com/api/v1/trade/bucketed?binSize=5m&symbol={}&count=100&startTime={}&reverse=false",
+        "https://www.bitmex.com/api/v1/trade/bucketed?binSize=5m&symbol={}&count=300&startTime={}&reverse=false",
         sym, start_time
     );
     let v: Value = match http
@@ -777,7 +799,8 @@ fn parse_iso_timestamp(s: &str) -> Option<f64> {
 // ─── Dispatch to the right exchange API ──────────────────────────────────────
 
 async fn fetch_candles_for(http: &Client, exchange: &str, pair: &str) -> Option<Vec<(f64, f64)>> {
-    match exchange {
+    let requested_at = now_secs();
+    let mut candles = match exchange {
         "gate" => fetch_gate_candles(http, pair).await,
         "kucoin" => fetch_kucoin_candles(http, pair).await,
         "htx" => fetch_htx_candles(http, pair).await,
@@ -790,7 +813,9 @@ async fn fetch_candles_for(http: &Client, exchange: &str, pair: &str) -> Option<
         "ascendex" => fetch_ascendex_candles(http, pair).await,
         "bitmex" => fetch_bitmex_candles(http, pair).await,
         _ => Some(vec![]),
-    }
+    }?;
+    normalize_candles(exchange, &mut candles, requested_at);
+    Some(candles)
 }
 
 async fn fetch_candles_for_with_retry(
@@ -810,20 +835,17 @@ async fn fetch_candles_for_with_retry(
     vec![]
 }
 
-// ─── Merge two (timestamp, price) series by nearest 15-minute ──────────────────
+// ─── Merge at identical 15-minute close times ──────────────────
 
 fn merge_candles(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64, f64)> {
     use std::collections::HashMap;
     let map_b: HashMap<i64, f64> = b
         .iter()
-        .map(|(ts, p)| ((*ts / 900.0).round() as i64, *p))
+        .map(|(ts, p)| (*ts as i64, *p))
         .collect();
 
     a.iter()
-        .filter_map(|(ts, pa)| {
-            let bucket = (*ts / 900.0).round() as i64;
-            map_b.get(&bucket).map(|pb| (*ts, *pa, *pb))
-        })
+        .filter_map(|(ts, pa)| map_b.get(&(*ts as i64)).map(|pb| (*ts, *pa, *pb)))
         .collect()
 }
 
@@ -832,4 +854,49 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_uses_closed_candles_for_a_full_day() {
+        let now = 1_800_000_123;
+        let start = history_start(now);
+        let mut candles: Vec<_> = (start..=now)
+            .step_by(CANDLE_SECS as usize)
+            .map(|open| (open as f64, 1.0))
+            .collect();
+        candles.push((f64::NAN, 1.0));
+        normalize_candles("kucoin", &mut candles, now);
+        assert_eq!(candles.len(), 97);
+        assert_eq!(candles[96].0 - candles[0].0, LOOKBACK_SECS as f64);
+        assert_eq!(candles[96].0, (now - now % CANDLE_SECS) as f64);
+    }
+
+    #[test]
+    fn only_equal_closes_are_joined_across_venues() {
+        let now = 1_800_000_123;
+        let end = (now - now % CANDLE_SECS) as f64;
+        let mut bitmex = vec![(end - 300.0, 9.0), (end, 10.0), (end + 300.0, 11.0)];
+        normalize_candles("bitmex", &mut bitmex, now);
+        assert_eq!(bitmex, vec![(end, 10.0)]);
+        for venue in [
+            "gate", "kucoin", "htx", "binance", "bybit", "bingx", "bitget", "xt", "toobit",
+            "ascendex",
+        ] {
+            let mut rows = vec![(end - 900.0, 10.1), (end - 600.0, 9.9), (end, 10.2)];
+            normalize_candles(venue, &mut rows, now);
+            assert_eq!(rows, vec![(end, 10.1)]);
+            assert_eq!(merge_candles(&rows, &bitmex), vec![(end, 10.1, 10.0)]);
+        }
+    }
+
+    #[test]
+    fn warmup_and_execution_use_the_same_kucoin_contract() {
+        use crate::engine::exchanges::kucoin::managed_kucoin_symbol;
+        assert_eq!(managed_kucoin_symbol("BTCUSDT"), "XBTUSDTM");
+        assert_eq!(managed_kucoin_symbol("ETHUSDT"), "ETHUSDTM");
+    }
 }

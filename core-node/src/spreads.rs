@@ -7,27 +7,125 @@ use shared::{SpreadRow, TechnicalSettings, TradingSettings};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// Named struct replacing the previous 9-element tuple for safety and readability.
+const STRUCTURAL_WINDOW_SECS: f64 = 86_000.0;
+/// Apply the same coverage limit to candle history and a resumed live feed.
+const MAX_HISTORY_GAP_SECS: f64 = 1_800.0;
+
+/// One direction of the signed mid-price premium. A positive first sample
+/// starts coverage, but provides no evidence of a zero crossing.
+#[derive(Clone, Copy)]
+struct Premium {
+    ema: f64,
+    max: f64,
+    min: f64,
+    last_nonpositive: Option<f64>,
+    last_x: f64,
+    var_rate: f64,
+    sigma_n: u32,
+}
+
+impl Premium {
+    fn new(value: f64, stamp: f64) -> Self {
+        Self {
+            ema: value,
+            max: value,
+            min: value,
+            last_nonpositive: (value <= 0.0).then_some(stamp),
+            last_x: value,
+            var_rate: 0.0,
+            sigma_n: 0,
+        }
+    }
+
+    fn observe(&mut self, value: f64, stamp: f64, alpha: f64, sigma_dt: f64, tau: f64) {
+        self.ema += alpha * (value - self.ema);
+        self.max = self.max.max(value);
+        self.min = self.min.min(value);
+        if value <= 0.0 {
+            self.last_nonpositive = Some(stamp);
+        }
+        update_variance_rate(
+            &mut self.var_rate,
+            &mut self.sigma_n,
+            &mut self.last_x,
+            value,
+            sigma_dt,
+            tau,
+        );
+    }
+
+    fn merge_live(&mut self, live: Self, alpha: f64) {
+        self.ema += alpha * (live.ema - self.ema);
+        self.max = self.max.max(live.max);
+        self.min = self.min.min(live.min);
+        if let Some(stamp) = live.last_nonpositive {
+            self.last_nonpositive = Some(self.last_nonpositive.unwrap_or(stamp).max(stamp));
+        }
+        self.var_rate = self.var_rate.max(live.var_rate);
+        self.sigma_n = self.sigma_n.max(live.sigma_n);
+    }
+
+    fn persistent(&self, observed_since: f64, now: f64) -> bool {
+        let start = self
+            .last_nonpositive
+            .unwrap_or(observed_since)
+            .max(observed_since);
+        observed_since.is_finite() && observed_since > 0.0 && now - start > STRUCTURAL_WINDOW_SECS
+    }
+}
+
 #[derive(Clone, Copy)]
 struct EmaEntry {
-    ema_12: f64,
-    ema_21: f64,
-    max_12: f64,
-    min_12: f64,
-    max_21: f64,
-    min_21: f64,
-    last_cross_12: f64,
-    last_cross_21: f64,
+    premium_12: Premium,
+    premium_21: Premium,
+    observed_since: f64,
     last_ts: f64,
-    // Quadratic-variation estimates (percent²/second) used as the premium's
-    // own scale. Two independent directions; shared sampling clock.
-    last_x_12: f64,
-    last_x_21: f64,
-    var_rate_12: f64,
-    var_rate_21: f64,
-    sigma_n_12: u32,
-    sigma_n_21: u32,
     sigma_last_ts: f64,
+}
+
+impl EmaEntry {
+    fn new(stamp: f64, p12: f64, p21: f64) -> Self {
+        Self {
+            premium_12: Premium::new(p12, stamp),
+            premium_21: Premium::new(p21, stamp),
+            observed_since: stamp,
+            last_ts: stamp,
+            sigma_last_ts: stamp,
+        }
+    }
+
+    fn observe(&mut self, stamp: f64, p12: f64, p21: f64, tau: f64) {
+        let stamp = stamp.max(self.last_ts);
+        let dt = stamp - self.last_ts;
+        let valid_tau = tau.is_finite() && tau > 0.0;
+        let alpha = if dt > 0.0 && valid_tau {
+            1.0 - (-dt / tau).exp()
+        } else {
+            0.0
+        };
+        let sigma_dt = stamp - self.sigma_last_ts;
+        self.premium_12.observe(p12, stamp, alpha, sigma_dt, tau);
+        self.premium_21.observe(p21, stamp, alpha, sigma_dt, tau);
+        if sigma_dt >= SIGMA_MIN_DT_SECS && valid_tau {
+            self.sigma_last_ts = stamp;
+        }
+        self.last_ts = stamp;
+    }
+
+    fn merge_live(&mut self, live: Self, tau: f64) {
+        let alpha = 1.0 - (-(live.last_ts - self.last_ts).max(0.0) / tau).exp();
+        self.premium_12.merge_live(live.premium_12, alpha);
+        self.premium_21.merge_live(live.premium_21, alpha);
+        if live.sigma_last_ts > self.sigma_last_ts {
+            self.premium_12.last_x = live.premium_12.last_x;
+            self.premium_21.last_x = live.premium_21.last_x;
+            self.sigma_last_ts = live.sigma_last_ts;
+        }
+        // Keep the start of validated history. Only an observed nonpositive
+        // live premium can shorten its directional window.
+        // Completing a REST request is not a new market observation.
+        self.last_ts = self.last_ts.max(live.last_ts);
+    }
 }
 
 /// Reference horizon for the exported standard deviation (30 minutes).
@@ -82,8 +180,7 @@ fn sigma_for_horizon(var_rate: f64, n: u32, age_secs: f64) -> f64 {
 
 static STRUCTURAL_EMA: OnceLock<DashMap<String, EmaEntry>> = OnceLock::new();
 
-/// Set of EMA keys that have been verified from 24h historical warmup data.
-/// Pairs NOT in this set are "on probation" — entry is blocked.
+/// Baseline verified by historical candles or continuous live observations.
 static VERIFIED_KEYS: OnceLock<DashSet<String>> = OnceLock::new();
 
 /// Subset of VERIFIED_KEYS whose baseline was reconstructed from a complete
@@ -92,7 +189,7 @@ static HISTORICALLY_VERIFIED_KEYS: OnceLock<DashSet<String>> = OnceLock::new();
 
 /// Tracks when each pair (ema_key) was FIRST observed with a valid spread.
 /// Live verification requires distinct fresh observations over at least ten minutes.
-/// Independent of zero-cross timer so WS reconnects don't reset the clock.
+/// Historical verification survives a transient gap in the live feed.
 #[derive(Clone, Copy, Default)]
 struct ObservationQuality {
     first: f64,
@@ -120,34 +217,16 @@ static FIRST_SEEN: OnceLock<DashMap<String, ObservationQuality>> = OnceLock::new
 pub const DISCOVERY_PREWARM_RATIO: f64 = 0.4;
 const MAX_DISCOVERY_SOURCE_SKEW_MS: i64 = 3_000;
 
-/// Returns the executable spread for the selected direction, whether that
-/// direction is A→B (true) or B→A (false), and whether a funding watch drove
-/// the selection. The direction string is built only for rows that are
-/// actually emitted, so the per-pair hot path does not allocate.
-fn select_price_or_funding_direction(
-    a_over_b: f64,
-    b_over_a: f64,
-    funding_a: f64,
-    funding_b: f64,
-) -> (f64, bool, bool) {
-    let funding_diff_pct = (funding_a - funding_b).abs() * 100.0;
-    let funding_watch = funding_a.is_finite()
+/// Choose the receive-funding side independently of the best executable
+/// price. When they agree, one row can be evaluated by both strategies.
+fn funding_direction(funding_a: f64, funding_b: f64) -> Option<bool> {
+    (funding_a.is_finite()
         && funding_b.is_finite()
         && funding_a.abs() <= 0.1
         && funding_b.abs() <= 0.1
-        && funding_diff_pct
-            >= crate::engine::scanner_common::FUNDING_CAPTURE_WATCH_EDGE_PCT;
-    if funding_watch {
-        if funding_a >= funding_b {
-            (a_over_b, true, true)
-        } else {
-            (b_over_a, false, true)
-        }
-    } else if a_over_b >= b_over_a {
-        (a_over_b, true, false)
-    } else {
-        (b_over_a, false, false)
-    }
+        && (funding_a - funding_b).abs() * 100.0
+            >= crate::engine::scanner_common::FUNDING_CAPTURE_WATCH_EDGE_PCT)
+        .then_some(funding_a >= funding_b)
 }
 
 fn exact_discovery_sources_are_fresh(
@@ -269,15 +348,11 @@ pub fn compute_spreads(
     let verified = VERIFIED_KEYS.get_or_init(|| DashSet::new());
     let historically_verified = HISTORICALLY_VERIFIED_KEYS.get_or_init(|| DashSet::new());
     let first_seen_map = FIRST_SEEN.get_or_init(|| DashMap::new());
-    let blacklist: std::collections::HashSet<String> =
-        ts.blacklist_vec().into_iter().collect();
+    let blacklist: std::collections::HashSet<String> = ts.blacklist_vec().into_iter().collect();
     // Case-insensitive membership without allocating per pair: symbols are
     // normally already upper-case, so the exact hash probe hits first.
     let is_blacklisted = |sym: &str| {
-        blacklist.contains(sym)
-            || blacklist
-                .iter()
-                .any(|bl| sym.eq_ignore_ascii_case(bl))
+        blacklist.contains(sym) || blacklist.iter().any(|bl| sym.eq_ignore_ascii_case(bl))
     };
     let max_stale = ts.stale_secs.min(5);
     let max_intra_mult = 1.0 + ts.intra_spread_max_pct / 100.0;
@@ -408,20 +483,11 @@ pub fn compute_spreads(
                 // ── DIRECTIONAL ARBITRAGE SPREAD ──
                 let a_over_b = (data_a.bid - data_b.ask) / data_b.ask * 100.0;
                 let b_over_a = (data_b.bid - data_a.ask) / data_a.ask * 100.0;
-                // A large one-payment funding edge must be observed in the
-                // actual receive-funding direction, even when that means
-                // buying the higher-priced venue and the executable basis is
-                // negative. Final admission never counts that basis as profit.
-                let (spread, a_first, funding_watch) = select_price_or_funding_direction(
-                    a_over_b,
-                    b_over_a,
-                    data_a.funding_rate,
-                    data_b.funding_rate,
-                );
+                let price_a_first = a_over_b >= b_over_a;
+                let funding_a_first = funding_direction(data_a.funding_rate, data_b.funding_rate);
 
-                // ── STRUCTURAL SPREAD (EXECUTABLE SPREAD EMA) ──
+                // ── STRUCTURAL SPREAD (MID-PRICE PREMIUM EMA) ──
                 let is_a_first = name_a < name_b;
-                let is_dir_1_over_2_early = if is_a_first { a_first } else { !a_first };
                 let (name1, name2) = if is_a_first {
                     (name_a.as_str(), name_b.as_str())
                 } else {
@@ -442,168 +508,33 @@ pub fn compute_spreads(
                 let mid2 = (data2.bid + data2.ask) / 2.0;
 
                 let ema_key = format!("{}|{}|{}", sym, name1, name2);
-                let gap = ema_map
-                    .get(&ema_key)
-                    .map(|e| now_f64 - e.last_ts > 5.0)
-                    .unwrap_or(false);
-                if gap {
-                    reset_live_verification_after_gap(
-                        &ema_key,
-                        verified,
-                        historically_verified,
-                        first_seen_map,
-                    );
-                }
-
-                let (ema_12, ema_21, max_12, min_12, max_21, min_21, cross_12, cross_21, sigma_pct) =
-                    if let Some(mut entry) = ema_map.get_mut(&ema_key) {
-                        let e = *entry;
-                        let dt = (now_f64 - e.last_ts).max(0.0);
-                        let alpha = if dt > 0.0 && tau_valid {
-                            1.0 - (-dt / ts.ema_tau_secs).exp()
-                        } else {
-                            0.0
-                        };
-
-                        // EMA tracks the same signed mid-price premium as historical warmup
-                        let new_12 = e.ema_12 + alpha * (exec_12 - e.ema_12);
-                        let new_21 = e.ema_21 + alpha * (exec_21 - e.ema_21);
-
-                        let new_max_12 = e.max_12.max(exec_12);
-                        let new_min_12 = e.min_12.min(exec_12);
-                        let new_max_21 = e.max_21.max(exec_21);
-                        let new_min_21 = e.min_21.min(exec_21);
-
-                        // Zero-crossing on the mid premium (identical to the
-                        // mid ratio tracked by the EMA; no separate division).
-                        let new_cross_12 = if exec_12 <= 0.0 {
-                            now_f64
-                        } else {
-                            e.last_cross_12
-                        };
-                        let new_cross_21 = if exec_21 <= 0.0 {
-                            now_f64
-                        } else {
-                            e.last_cross_21
-                        };
-
-                        let mut var_12 = e.var_rate_12;
-                        let mut var_21 = e.var_rate_21;
-                        let mut n_12 = e.sigma_n_12;
-                        let mut n_21 = e.sigma_n_21;
-                        let mut last_x_12 = e.last_x_12;
-                        let mut last_x_21 = e.last_x_21;
-                        let sigma_dt = now_f64 - e.sigma_last_ts;
-                        let sigma_advanced = sigma_dt >= SIGMA_MIN_DT_SECS && tau_valid;
-                        if sigma_advanced {
-                            update_variance_rate(
-                                &mut var_12,
-                                &mut n_12,
-                                &mut last_x_12,
-                                exec_12,
-                                sigma_dt,
-                                ts.ema_tau_secs,
-                            );
-                            update_variance_rate(
-                                &mut var_21,
-                                &mut n_21,
-                                &mut last_x_21,
-                                exec_21,
-                                sigma_dt,
-                                ts.ema_tau_secs,
-                            );
+                // Both directions share a single observation and sampling clock.
+                // Hold the entry while updating it so concurrent history cannot
+                // overwrite a live crossing or be replaced by a cold start.
+                let indicator = {
+                    let mut entry = ema_map.get_mut(&ema_key).unwrap_or_else(|| {
+                        ema_map
+                            .entry(ema_key.clone())
+                            .or_insert_with(|| EmaEntry::new(now_f64, exec_12, exec_21))
+                    });
+                    let gap = now_f64 - entry.last_ts;
+                    if gap > 5.0 {
+                        if gap > MAX_HISTORY_GAP_SECS {
+                            historically_verified.remove(&ema_key);
+                            *entry = EmaEntry::new(now_f64, exec_12, exec_21);
                         }
-                        let sigma_last_ts = if sigma_advanced {
-                            now_f64
-                        } else {
-                            e.sigma_last_ts
-                        };
-                        let (var_rate, n) = if is_dir_1_over_2_early {
-                            (var_12, n_12)
-                        } else {
-                            (var_21, n_21)
-                        };
-                        let sigma_pct = sigma_for_horizon(
-                            var_rate,
-                            n,
-                            now_f64 - sigma_last_ts,
+                        reset_live_verification_after_gap(
+                            &ema_key,
+                            verified,
+                            historically_verified,
+                            first_seen_map,
                         );
-
-                        *entry = EmaEntry {
-                            ema_12: new_12,
-                            ema_21: new_21,
-                            max_12: new_max_12,
-                            min_12: new_min_12,
-                            max_21: new_max_21,
-                            min_21: new_min_21,
-                            last_cross_12: new_cross_12,
-                            last_cross_21: new_cross_21,
-                            last_ts: now_f64,
-                            last_x_12,
-                            last_x_21,
-                            var_rate_12: var_12,
-                            var_rate_21: var_21,
-                            sigma_n_12: n_12,
-                            sigma_n_21: n_21,
-                            sigma_last_ts,
-                        };
-                        (
-                            new_12,
-                            new_21,
-                            new_max_12,
-                            new_min_12,
-                            new_max_21,
-                            new_min_21,
-                            new_cross_12,
-                            new_cross_21,
-                            sigma_pct,
-                        )
-                    } else {
-                        let cross_12 = now_f64;
-                        let cross_21 = now_f64;
-                        ema_map.insert(
-                            ema_key.clone(),
-                            EmaEntry {
-                                ema_12: exec_12,
-                                ema_21: exec_21,
-                                max_12: exec_12,
-                                min_12: exec_12,
-                                max_21: exec_21,
-                                min_21: exec_21,
-                                last_cross_12: cross_12,
-                                last_cross_21: cross_21,
-                                last_ts: now_f64,
-                                last_x_12: exec_12,
-                                last_x_21: exec_21,
-                                var_rate_12: 0.0,
-                                var_rate_21: 0.0,
-                                sigma_n_12: 0,
-                                sigma_n_21: 0,
-                                sigma_last_ts: now_f64,
-                            },
-                        );
-                        (
-                            exec_12, exec_21, exec_12, exec_12, exec_21, exec_21, cross_12,
-                            cross_21, 0.0,
-                        )
-                    };
-
-                // Map EMA values to trade direction
-                let is_dir_1_over_2 = is_dir_1_over_2_early;
-
-                let (structural_max, structural_min, last_cross) = if is_dir_1_over_2 {
-                    (max_12, min_12, cross_12)
-                } else {
-                    (max_21, min_21, cross_21)
+                    }
+                    entry.observe(now_f64, exec_12, exec_21, ts.ema_tau_secs);
+                    *entry
                 };
-
-                // Expected directional exit premium includes crossing both bid/ask spreads.
                 let close_cross_cost =
                     ((data1.ask - data1.bid) / mid1 + (data2.ask - data2.bid) / mid2) * 50.0;
-                let structural_spread =
-                    (if is_dir_1_over_2 { ema_12 } else { ema_21 }).max(0.0) + close_cross_cost;
-
-                let has_structural_spread = tau_valid && (now_f64 - last_cross) > 86000.0;
 
                 let stamp = data_a.last_updated.min(data_b.last_updated) as f64;
                 let observed_qualifies = match first_seen_map.get_mut(&ema_key) {
@@ -621,53 +552,75 @@ pub fn compute_spreads(
                 }
                 let is_verified = tau_valid && (already_verified || observed_qualifies);
 
-                if (spread < ts.spread_threshold && !funding_watch)
-                    || spread > ts.spread_max
-                    || spread < -ts.spread_max
-                {
-                    cnt_spread_range += 1;
-                    continue;
-                }
-
-                cnt_passed += 1;
-
-                rows.push(SpreadRow {
-                    pair: sym.clone(),
-                    exchange_a: name_a.clone(),
-                    exchange_b: name_b.clone(),
-                    price_a: data_a.price,
-                    price_b: data_b.price,
-                    bid_a: data_a.bid,
-                    ask_a: data_a.ask,
-                    bid_b: data_b.bid,
-                    ask_b: data_b.ask,
-                    bid_size_a_usd: data_a.bid_size,
-                    ask_size_a_usd: data_a.ask_size,
-                    bid_size_b_usd: data_b.bid_size,
-                    ask_size_b_usd: data_b.ask_size,
-                    source_ms_a: exact_source_ms_a
-                        .unwrap_or((data_a.last_updated as i64).saturating_mul(1_000)),
-                    source_ms_b: exact_source_ms_b
-                        .unwrap_or((data_b.last_updated as i64).saturating_mul(1_000)),
-                    vol_a: data_a.vol,
-                    vol_b: data_b.vol,
-                    funding_a: data_a.funding_rate,
-                    funding_b: data_b.funding_rate,
-                    // Negative directional premiums are conservatively floored before reserving crossing costs.
-                    // Negative EMA = no premium in this direction → structural = 0.
-                    structural_spread: (structural_spread.max(0.0) * 10000.0).round() / 10000.0,
-                    spread_sigma_pct: (sigma_pct * 10000.0).round() / 10000.0,
-                    structural_max,
-                    structural_min,
-                    spread: (spread * 10000.0).round() / 10000.0,
-                    direction: if a_first {
-                        format!("{name_a}>{name_b}")
+                let before = rows.len();
+                for a_first in [price_a_first, !price_a_first] {
+                    let funding_watch = funding_a_first == Some(a_first);
+                    if !funding_watch && a_first != price_a_first {
+                        continue;
+                    }
+                    let spread = if a_first { a_over_b } else { b_over_a };
+                    if !spread.is_finite()
+                        || (spread < ts.spread_threshold && !funding_watch)
+                        || spread.abs() > ts.spread_max
+                    {
+                        continue;
+                    }
+                    let premium = if a_first == is_a_first {
+                        indicator.premium_12
                     } else {
-                        format!("{name_b}>{name_a}")
-                    },
-                    has_structural_spread,
-                    structural_verified: is_verified,
-                });
+                        indicator.premium_21
+                    };
+                    let structural_spread = premium.ema.max(0.0) + close_cross_cost;
+                    let has_structural_spread =
+                        tau_valid && premium.persistent(indicator.observed_since, now_f64);
+                    let sigma_pct = sigma_for_horizon(
+                        premium.var_rate,
+                        premium.sigma_n,
+                        now_f64 - indicator.sigma_last_ts,
+                    );
+
+                    rows.push(SpreadRow {
+                        pair: sym.clone(),
+                        exchange_a: name_a.clone(),
+                        exchange_b: name_b.clone(),
+                        price_a: data_a.price,
+                        price_b: data_b.price,
+                        bid_a: data_a.bid,
+                        ask_a: data_a.ask,
+                        bid_b: data_b.bid,
+                        ask_b: data_b.ask,
+                        bid_size_a_usd: data_a.bid_size,
+                        ask_size_a_usd: data_a.ask_size,
+                        bid_size_b_usd: data_b.bid_size,
+                        ask_size_b_usd: data_b.ask_size,
+                        source_ms_a: exact_source_ms_a
+                            .unwrap_or((data_a.last_updated as i64).saturating_mul(1_000)),
+                        source_ms_b: exact_source_ms_b
+                            .unwrap_or((data_b.last_updated as i64).saturating_mul(1_000)),
+                        vol_a: data_a.vol,
+                        vol_b: data_b.vol,
+                        funding_a: data_a.funding_rate,
+                        funding_b: data_b.funding_rate,
+                        structural_spread: (structural_spread * 10000.0).round() / 10000.0,
+                        spread_sigma_pct: (sigma_pct * 10000.0).round() / 10000.0,
+                        structural_max: premium.max,
+                        structural_min: premium.min,
+                        spread: (spread * 10000.0).round() / 10000.0,
+                        direction: if a_first {
+                            format!("{name_a}>{name_b}")
+                        } else {
+                            format!("{name_b}>{name_a}")
+                        },
+                        has_structural_spread,
+                        structural_verified: is_verified,
+                    });
+                }
+                // Count pairs here, even when both directions are emitted.
+                if rows.len() == before {
+                    cnt_spread_range += 1;
+                } else {
+                    cnt_passed += 1;
+                }
             }
         }
     }
@@ -725,7 +678,7 @@ pub fn compute_spreads(
 
 /// Pre-seed the STRUCTURAL_EMA from historical canonical premiums.
 /// Tuple: (timestamp_secs, premium_12, premium_21, pair, ex1_canonical, ex2_canonical)
-/// All keys seeded here are marked as VERIFIED — they have real 24h history.
+/// A verified baseline can remain too young to pass the directional time gate.
 /// Returns the number of keys that passed validation and were newly seeded.
 pub fn warmup_ema_from_premiums(
     history: &[(f64, f64, f64, String, String, String)],
@@ -759,8 +712,10 @@ pub fn warmup_ema_from_premiums(
         rows.dedup_by(|a, b| a.0 == b.0);
         if rows.len() < 80
             || rows.last().unwrap().0 - rows[0].0 < 20.0 * 3600.0
-            || now - rows.last().unwrap().0 > 1800.0
-            || rows.windows(2).any(|r| r[1].0 - r[0].0 > 1800.0)
+            || now - rows.last().unwrap().0 > MAX_HISTORY_GAP_SECS
+            || rows
+                .windows(2)
+                .any(|r| r[1].0 - r[0].0 > MAX_HISTORY_GAP_SECS)
         {
             continue;
         }
@@ -768,90 +723,31 @@ pub fn warmup_ema_from_premiums(
             continue;
         };
         let (first, a, b) = rows[0];
-        let mut e = EmaEntry {
-            ema_12: warm_12,
-            ema_21: warm_21,
-            max_12: a,
-            min_12: a,
-            max_21: b,
-            min_21: b,
-            last_cross_12: first,
-            last_cross_21: first,
-            last_ts: first,
-            last_x_12: a,
-            last_x_21: b,
-            var_rate_12: 0.0,
-            var_rate_21: 0.0,
-            sigma_n_12: 0,
-            sigma_n_21: 0,
-            sigma_last_ts: first,
-        };
-        let mut previous_stamp = first;
+        let mut historical = EmaEntry::new(first, a, b);
         for (stamp, a, b) in rows.into_iter().skip(1) {
-            let dt = stamp - previous_stamp;
-            update_variance_rate(
-                &mut e.var_rate_12,
-                &mut e.sigma_n_12,
-                &mut e.last_x_12,
-                a,
-                dt,
-                ts.ema_tau_secs,
-            );
-            update_variance_rate(
-                &mut e.var_rate_21,
-                &mut e.sigma_n_21,
-                &mut e.last_x_21,
-                b,
-                dt,
-                ts.ema_tau_secs,
-            );
-            e.sigma_last_ts = stamp;
-            previous_stamp = stamp;
-            e.max_12 = e.max_12.max(a);
-            e.min_12 = e.min_12.min(a);
-            e.max_21 = e.max_21.max(b);
-            e.min_21 = e.min_21.min(b);
-            if a <= 0.0 {
-                e.last_cross_12 = stamp;
-            }
-            if b <= 0.0 {
-                e.last_cross_21 = stamp;
-            }
-            e.last_ts = stamp;
+            historical.observe(stamp, a, b, ts.ema_tau_secs);
         }
-        if let Some(live) = ema_map.get(&key) {
-            let alpha = 1.0 - (-(now - e.last_ts).max(0.0) / ts.ema_tau_secs).exp();
-            e.ema_12 += alpha * (live.ema_12 - e.ema_12);
-            e.ema_21 += alpha * (live.ema_21 - e.ema_21);
-            // Historical candles must never resurrect a 24h regime flag that
-            // the live feed already invalidated with a recent zero crossing.
-            e.last_cross_12 = e.last_cross_12.max(live.last_cross_12);
-            e.last_cross_21 = e.last_cross_21.max(live.last_cross_21);
-            e.max_12 = e.max_12.max(live.max_12);
-            e.min_12 = e.min_12.min(live.min_12);
-            e.max_21 = e.max_21.max(live.max_21);
-            e.min_21 = e.min_21.min(live.min_21);
-            // Never let 24h-old candles lower a live variance estimate.
-            e.var_rate_12 = e.var_rate_12.max(live.var_rate_12);
-            e.var_rate_21 = e.var_rate_21.max(live.var_rate_21);
-            e.sigma_n_12 = e.sigma_n_12.max(live.sigma_n_12);
-            e.sigma_n_21 = e.sigma_n_21.max(live.sigma_n_21);
-            e.sigma_last_ts = e.sigma_last_ts.max(live.sigma_last_ts);
+        historical.premium_12.ema = warm_12;
+        historical.premium_21.ema = warm_21;
+
+        let mut slot = ema_map.entry(key.clone()).or_insert(historical);
+        if historically_verified.contains(&key) {
+            continue;
         }
-        e.last_ts = now;
-        ema_map.insert(key.clone(), e);
-        verified.insert(key.clone());
-        historically_verified.insert(key);
+        historical.merge_live(*slot, ts.ema_tau_secs);
+        *slot = historical;
+        historically_verified.insert(key.clone());
+        verified.insert(key);
         verified_count += 1;
     }
     verified_count
 }
 
-/// Returns all EMA keys that are being tracked but not yet verified.
-/// Used by the background re-warmup task to retry candle fetches for new listings.
+/// Retry incomplete history even if ten minutes of live ticks have already
+/// verified the baseline. Directional stability still needs a full window.
 pub fn unverified_ema_keys() -> Vec<String> {
-    let ema_map = STRUCTURAL_EMA.get_or_init(|| DashMap::new());
-    let verified = VERIFIED_KEYS.get_or_init(|| DashSet::new());
+    let ema_map = STRUCTURAL_EMA.get_or_init(DashMap::new);
+    let verified = HISTORICALLY_VERIFIED_KEYS.get_or_init(DashSet::new);
     ema_map
         .iter()
         .filter_map(|e| {
@@ -914,18 +810,170 @@ mod quality_tests {
         assert!((var - seeded * decay).abs() < 1e-15);
     }
 
-    #[test]
-    fn large_funding_difference_selects_the_receive_direction() {
-        let (spread, a_first, funding_watch) =
-            select_price_or_funding_direction(0.2, -0.3, -0.004, -0.001);
-        assert!(funding_watch);
-        assert!(!a_first, "direction must start at the higher-funding venue");
-        assert_eq!(spread, -0.3);
+    fn test_prices(pair: &str, funding_a: f64, funding_b: f64) -> PriceMap {
+        let prices = PriceMap::default();
+        for (venue, bid, ask, rate) in [
+            ("binance", 101.0, 101.01, funding_a),
+            ("kucoin", 99.99, 100.0, funding_b),
+        ] {
+            let quote = shared::TickerData {
+                bid,
+                ask,
+                price: (bid + ask) / 2.0,
+                vol: 2_000_000.0,
+                funding_rate: rate,
+                last_updated: crate::engine::utils::now_secs() as u64,
+                ..Default::default()
+            };
+            prices.insert(venue.into(), HashMap::from([(pair.into(), quote)]));
+        }
+        prices
+    }
 
-        let (_, a_first, funding_watch) =
-            select_price_or_funding_direction(0.2, -0.3, 0.0001, 0.0001);
-        assert!(!funding_watch);
-        assert!(a_first);
+    fn positive_history(
+        pair: &str,
+        intervals: u32,
+    ) -> Vec<(f64, f64, f64, String, String, String)> {
+        let end = crate::engine::utils::now_secs() as f64 - 1.0;
+        (0..=intervals)
+            .map(|n| {
+                (
+                    end - f64::from(intervals - n) * 900.0,
+                    0.1 + f64::from(n % 2) * 0.01,
+                    -0.1,
+                    pair.into(),
+                    "binance".into(),
+                    "kucoin".into(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn warmup_preserves_both_directions_and_ignores_a_fictitious_startup_cross() {
+        let pair = "TESTOPPOSITEUSDT";
+        let ts = TechnicalSettings {
+            spread_threshold: 0.5,
+            ..Default::default()
+        };
+        let prices = test_prices(pair, 0.0, 0.002);
+        let initial = compute_spreads(&prices, 0.0, &ts);
+        assert_eq!(initial.len(), 2);
+        assert!(initial
+            .iter()
+            .all(|row| !row.has_structural_spread && !row.structural_verified));
+        assert_eq!(
+            warmup_ema_from_premiums(&positive_history(pair, 96), &ts),
+            1
+        );
+
+        let rows = compute_spreads(&prices, 0.0, &ts);
+        assert_eq!(rows.len(), 2);
+        let (price, funding) = (&rows[0], &rows[1]);
+        assert_eq!(price.direction, "binance>kucoin");
+        assert_eq!(price.spread, 1.0);
+        assert!(price.structural_verified && price.has_structural_spread);
+        assert!(price.structural_min > 0.0);
+        assert_eq!(funding.direction, "kucoin>binance");
+        assert_eq!(funding.spread, -1.0098);
+        assert!(funding.structural_verified && !funding.has_structural_spread);
+        assert!(funding.structural_max < 0.0);
+        assert!(price.structural_spread > funding.structural_spread);
+        assert!(price.spread_sigma_pct > funding.spread_sigma_pct);
+    }
+
+    #[test]
+    fn actual_live_cross_survives_history_merge_even_on_first_tick() {
+        for first in [-0.1, 0.0, 0.1] {
+            let mut historical = EmaEntry::new(1_000.0, 0.1, -0.1);
+            let mut live = EmaEntry::new(90_000.0, first, -first);
+            if first > 0.0 {
+                live.observe(90_001.0, -0.1, 0.1, 86_400.0);
+            }
+            live.observe(90_002.0, 0.1, -0.1, 86_400.0);
+            historical.merge_live(live, 86_400.0);
+            assert!(!historical
+                .premium_12
+                .persistent(historical.observed_since, 90_003.0));
+            assert!(historical
+                .premium_12
+                .persistent(historical.observed_since, 176_002.0));
+        }
+    }
+
+    #[test]
+    fn stale_history_expires_until_fresh_coverage_is_loaded() {
+        let pair = "TESTSTALEUSDT";
+        let key = format!("{pair}|binance|kucoin");
+        let ts = TechnicalSettings::default();
+        let prices = test_prices(pair, 0.0, 0.0);
+        let history = positive_history(pair, 96);
+        assert_eq!(warmup_ema_from_premiums(&history, &ts), 1);
+        let map = STRUCTURAL_EMA.get().unwrap();
+        assert_eq!(map.get(&key).unwrap().last_ts, history.last().unwrap().0);
+
+        map.get_mut(&key).unwrap().last_ts -= 60.0;
+        let rows = compute_spreads(&prices, 0.0, &ts);
+        assert!(rows[0].structural_verified && rows[0].has_structural_spread);
+
+        map.get_mut(&key).unwrap().last_ts -= MAX_HISTORY_GAP_SECS + 1.0;
+        let rows = compute_spreads(&prices, 0.0, &ts);
+        assert!(!rows[0].structural_verified && !rows[0].has_structural_spread);
+        assert!(unverified_ema_keys().contains(&key));
+
+        let mut stale = history.clone();
+        for row in &mut stale {
+            row.0 -= MAX_HISTORY_GAP_SECS + 1.0;
+        }
+        assert_eq!(warmup_ema_from_premiums(&stale, &ts), 0);
+        assert_eq!(warmup_ema_from_premiums(&history, &ts), 1);
+        let rows = compute_spreads(&prices, 0.0, &ts);
+        assert!(rows[0].structural_verified && rows[0].has_structural_spread);
+    }
+
+    #[test]
+    fn short_history_does_not_grant_directional_persistence() {
+        let pair = "TESTPARTIALUSDT";
+        let prices = test_prices(pair, 0.0, 0.0);
+        let ts = TechnicalSettings::default();
+        assert_eq!(
+            warmup_ema_from_premiums(&positive_history(pair, 80), &ts),
+            1
+        );
+        let rows = compute_spreads(&prices, 0.0, &ts);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].structural_verified);
+        assert!(!rows[0].has_structural_spread);
+        let p = Premium::new(0.5, 1_000.0);
+        assert!(!p.persistent(1_000.0, 87_000.0));
+        assert!(p.persistent(1_000.0, 87_001.0));
+    }
+
+    #[test]
+    fn aligned_or_immaterial_funding_never_duplicates_the_price_row() {
+        let ts = TechnicalSettings {
+            spread_threshold: 0.5,
+            ..Default::default()
+        };
+        for (a, b) in [(0.002, 0.0), (0.0, 0.0001), (f64::NAN, 0.002)] {
+            let rows = compute_spreads(&test_prices("TESTALIGNEDUSDT", a, b), 0.0, &ts);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].direction, "binance>kucoin");
+        }
+    }
+
+    #[test]
+    fn price_threshold_does_not_suppress_the_funding_watch_or_relax_the_maximum() {
+        let prices = test_prices("TESTWATCHUSDT", 0.0, 0.002);
+        let mut ts = TechnicalSettings {
+            spread_threshold: 2.0,
+            ..Default::default()
+        };
+        let rows = compute_spreads(&prices, 0.0, &ts);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].direction, "kucoin>binance");
+        ts.spread_max = 0.5;
+        assert!(compute_spreads(&prices, 0.0, &ts).is_empty());
     }
 
     #[test]

@@ -98,8 +98,8 @@ fn confirmation_route(signal: &TradeSignal) -> (String, String, String) {
     };
     (
         format!(
-            "{}:{}:{}>{}",
-            signal.profile_id, signal.pair, sell_exchange, buy_exchange
+            "{}:{}:{}>{}:{}",
+            signal.profile_id, signal.pair, sell_exchange, buy_exchange, signal.funding_capture
         ),
         format!("{}:{}", sell_exchange, signal.pair),
         format!("{}:{}", buy_exchange, signal.pair),
@@ -112,39 +112,30 @@ fn confirmation_route(signal: &TradeSignal) -> (String, String, String) {
 /// market and a lagging peer.
 pub(crate) const MAX_EXECUTION_BOOK_SKEW_MS: i64 = 400;
 
+fn execution_book_is_fresh(book: &crate::state::L2Snapshot, now: i64) -> bool {
+    // Check both clocks. A venue clock ahead of ours must not keep an old
+    // local snapshot fresh, even within the clock-skew tolerance.
+    local_timestamp_is_fresh(now, book.updated_ms, 750)
+        && local_timestamp_is_fresh(now, book.received_ms, 750)
+        && book.bids.first().zip(book.asks.first()).is_some_and(|(bid, ask)| {
+            [bid.0, bid.1, ask.0, ask.1].iter().all(|v| v.is_finite() && *v > 0.0)
+                && bid.0 < ask.0
+        })
+}
+
 pub(crate) fn execution_books_are_fresh(
-    e_ctx: &EngineContext,
+    ctx: &EngineContext,
     key_a: &str,
     key_b: &str,
-    now_ms: i64,
+    now: i64,
 ) -> bool {
-    let valid = |key: &str| {
-        e_ctx.l2_books.get(key).is_some_and(|book| {
-            let top = book.bids.first().zip(book.asks.first());
-            // `updated_ms` is exchange event time and the shared helper tolerates
-            // up to one second of future time for locally written stamps. Also
-            // bound the locally recorded receipt time so an exchange clock ahead
-            // of ours cannot keep an old book "fresh".
-            local_timestamp_is_fresh(now_ms, book.updated_ms, 750)
-                && local_timestamp_is_fresh(now_ms, book.received_ms, 750)
-                && top.is_some_and(|(bid, ask)| {
-                    [bid.0, bid.1, ask.0, ask.1]
-                        .iter()
-                        .all(|value| value.is_finite() && *value > 0.0)
-                        && bid.0 < ask.0
-                })
-        })
+    let received = |key: &str| {
+        let book = ctx.l2_books.get(key)?;
+        execution_book_is_fresh(&book, now).then_some(book.received_ms)
     };
-    if !valid(key_a) || !valid(key_b) {
-        return false;
-    }
-    let Some(received_a) = e_ctx.l2_books.get(key_a).map(|book| book.received_ms) else {
-        return false;
-    };
-    let Some(received_b) = e_ctx.l2_books.get(key_b).map(|book| book.received_ms) else {
-        return false;
-    };
-    received_a.abs_diff(received_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64
+    received(key_a).zip(received(key_b)).is_some_and(|(a, b)| {
+        a.abs_diff(b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64
+    })
 }
 
 /// Price the complete physical quantity against both executable books.
@@ -158,85 +149,71 @@ fn executable_l2_spread(
     quantity: f64,
     now_ms: i64,
 ) -> Option<(f64, f64, f64)> {
-    if !execution_books_are_fresh(e_ctx, key_a, key_b, now_ms) {
-        return None;
-    }
-    let book_a = e_ctx.l2_books.get(key_a)?;
-    let book_b = e_ctx.l2_books.get(key_b)?;
-    let quote_a = crate::engine::book::quote(
-        &book_a.bids,
-        &book_a.asks,
-        !is_a_higher,
-        quantity,
-    )?;
-    let quote_b = crate::engine::book::quote(
-        &book_b.bids,
-        &book_b.asks,
-        is_a_higher,
-        quantity,
-    )?;
-    let spread = if is_a_higher {
-        (quote_a.vwap - quote_b.vwap) / quote_b.vwap * 100.0
-    } else {
-        (quote_b.vwap - quote_a.vwap) / quote_a.vwap * 100.0
-    };
-    spread
-        .is_finite()
-        .then_some((quote_a.vwap, quote_b.vwap, spread))
+    let books = entry_books(e_ctx, key_a, key_b, is_a_higher, quantity, now_ms)?;
+    let (a, b) = (books.entry_a.vwap, books.entry_b.vwap);
+    let spread = books.spread_at(a, b);
+    spread.is_finite().then_some((a, b, spread))
 }
 
-/// Price the immediate reduce-only unwind that managed risk evaluates after
-/// entry. The scanner rejects a signal if ordinary crossing costs would put a
-/// new position on its own hard-stop boundary before any adverse move.
-pub(crate) fn initial_l2_liquidation_net_pct(
-    e_ctx: &EngineContext,
+/// Keep the entry and both liquidation valuations on the same book per venue.
+#[derive(Clone, Copy)]
+pub(crate) struct EntryBooks {
+    pub entry_a: super::book::DepthQuote,
+    pub entry_b: super::book::DepthQuote,
+    pub exit_a: Option<super::book::DepthQuote>,
+    pub exit_b: Option<super::book::DepthQuote>,
+    pub is_a_higher: bool,
+    pub quantity: f64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Liquidation {
+    pub average: f64,
+    pub worst: f64,
+}
+
+impl EntryBooks {
+    pub fn liquidation_at(&self, a: f64, b: f64, fee_a: f64, fee_b: f64) -> Option<Liquidation> {
+        let (exit_a, exit_b) = (self.exit_a?, self.exit_b?);
+        let net = |pa, pb| {
+            super::scanner_common::initial_liquidation_net_pct(
+                self.is_a_higher, a, b, pa, pb, self.quantity, fee_a, fee_b,
+            )
+        };
+        Some(Liquidation {
+            average: net(exit_a.vwap, exit_b.vwap)?,
+            worst: net(exit_a.worst_price, exit_b.worst_price)?,
+        })
+    }
+
+    pub fn spread_at(&self, a: f64, b: f64) -> f64 {
+        let (sell, buy) = if self.is_a_higher { (a, b) } else { (b, a) };
+        (sell - buy) / buy * 100.0
+    }
+}
+
+pub(crate) fn entry_books(
+    ctx: &EngineContext,
     key_a: &str,
     key_b: &str,
     is_a_higher: bool,
     quantity: f64,
-    fee_a: f64,
-    fee_b: f64,
-    now_ms: i64,
-) -> Option<f64> {
-    if !execution_books_are_fresh(e_ctx, key_a, key_b, now_ms) {
-        return None;
-    }
-    let book_a = e_ctx.l2_books.get(key_a)?;
-    let book_b = e_ctx.l2_books.get(key_b)?;
-    let entry_a = crate::engine::book::quote(
-        &book_a.bids,
-        &book_a.asks,
-        !is_a_higher,
-        quantity,
-    )?;
-    let entry_b = crate::engine::book::quote(
-        &book_b.bids,
-        &book_b.asks,
-        is_a_higher,
-        quantity,
-    )?;
-    let exit_a = crate::engine::book::quote(
-        &book_a.bids,
-        &book_a.asks,
-        is_a_higher,
-        quantity,
-    )?;
-    let exit_b = crate::engine::book::quote(
-        &book_b.bids,
-        &book_b.asks,
-        !is_a_higher,
-        quantity,
-    )?;
-    crate::engine::scanner_common::initial_liquidation_net_pct(
-        is_a_higher,
-        entry_a.vwap,
-        entry_b.vwap,
-        exit_a.vwap,
-        exit_b.vwap,
-        quantity,
-        fee_a,
-        fee_b,
-    )
+    now: i64,
+) -> Option<EntryBooks> {
+    // Drop each DashMap guard before acquiring the next one.
+    let leg = |key: &str, buy: bool| {
+        let book = ctx.l2_books.get(key)?;
+        if !execution_book_is_fresh(&book, now) {
+            return None;
+        }
+        let quote = |side| super::book::quote(&book.bids, &book.asks, side, quantity);
+        Some((quote(buy)?, quote(!buy), book.received_ms))
+    };
+    let (entry_a, exit_a, time_a) = leg(key_a, !is_a_higher)?;
+    let (entry_b, exit_b, time_b) = leg(key_b, is_a_higher)?;
+    (time_a.abs_diff(time_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some(EntryBooks {
+        entry_a, entry_b, exit_a, exit_b, is_a_higher, quantity,
+    })
 }
 
 fn funding_capture_context(
@@ -388,6 +365,7 @@ pub fn generate_signals(
         let is_a_higher =
             crate::engine::scanner_common::direction_starts_at(&row.direction, &row.exchange_a);
         let entry_a = if is_a_higher { row.bid_a } else { row.ask_a };
+        let entry_b = if is_a_higher { row.ask_b } else { row.bid_b };
 
         // Check if this spread is worth diagnosing (ordinary EMA window or a
         // material funding route which needs executable books before payment).
@@ -675,7 +653,7 @@ pub fn generate_signals(
 
             // ENSURE PERFECT PHYSICAL BALANCE (0.0% COIN DUST)
             let lot = match crate::engine::scanner_common::compute_lot_size(
-                profile.trade_volume, entry_a, mult_a, mult_b, ts.vol_tolerance_pct,
+                profile.trade_volume, entry_a, entry_b, mult_a, mult_b, ts.vol_tolerance_pct,
             ) {
                 Some(l) => l,
                 None => {
@@ -720,36 +698,23 @@ pub fn generate_signals(
                 }
             }
 
-            let (entry_a, entry_b, executable_spread) = match executable_l2_spread(
-                e_ctx,
-                &key_a,
-                &key_b,
-                is_a_higher,
-                phys_qty,
-                now,
-            ) {
-                Some(quote) => quote,
-                None => {
-                    depth_rejections += 1;
-                    if let Some(p) = &diag_prefix {
-                        tracing::info!("{} -> no full-quantity executable L2 quote", p);
-                    }
-                    continue;
+            let Some(books) = entry_books(e_ctx, &key_a, &key_b, is_a_higher, phys_qty, now) else {
+                depth_rejections += 1;
+                if let Some(p) = &diag_prefix {
+                    tracing::info!("{} -> no full-quantity executable L2 quote", p);
                 }
+                continue;
             };
-            let initial_net_pct = initial_l2_liquidation_net_pct(
-                e_ctx,
-                &key_a,
-                &key_b,
-                is_a_higher,
-                phys_qty,
-                fee_a,
-                fee_b,
-                now,
-            );
+            let (entry_a, entry_b) = (books.entry_a.vwap, books.entry_b.vwap);
+            let executable_spread = books.spread_at(entry_a, entry_b);
+            let liquidation = books.liquidation_at(entry_a, entry_b, fee_a, fee_b);
+            let initial_net_pct = liquidation.map(|value| value.average);
             let minimum_capture_profit =
                 crate::engine::scanner_common::FUNDING_CAPTURE_MIN_PROFIT_PCT;
-            let funding_budget = capture_context.and_then(|(edge, _, _)| {
+            let funding_budget = capture_context.filter(|_| {
+                executable_spread.is_finite() && executable_spread.abs()
+                    <= profile.max_entry_spread.min(super::scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT)
+            }).and_then(|(edge, _, _)| {
                 initial_net_pct.and_then(|initial| {
                     crate::engine::scanner_common::funding_capture_budget(
                         initial,
@@ -790,9 +755,10 @@ pub fn generate_signals(
             };
 
             if profile.hard_stop_percent > 0.0 {
-                if !initial_net_pct.is_some_and(|value| {
+                // The live supervisor tests the last consumed exit levels.
+                if !liquidation.is_some_and(|value| {
                     crate::engine::scanner_common::hard_stop_entry_is_compatible(
-                        value,
+                        value.worst,
                         profile.hard_stop_percent,
                         profile.slippage_percent,
                     )
@@ -800,9 +766,9 @@ pub fn generate_signals(
                     hard_stop_compatibility_rejections += 1;
                     if let Some(p) = &diag_prefix {
                         tracing::info!(
-                            "{} -> initial liquidation net {:?}% conflicts with {:.4}% hard stop",
+                            "{} -> worst liquidation net {:?}% conflicts with {:.4}% hard stop",
                             p,
-                            initial_net_pct.map(|value| (value * 10_000.0).round() / 10_000.0),
+                            liquidation.map(|value| (value.worst * 10_000.0).round() / 10_000.0),
                             profile.hard_stop_percent,
                         );
                     }
@@ -1292,6 +1258,26 @@ mod l2_gate_tests {
     }
 
     #[test]
+    fn thin_exit_tail_triggers_stop_even_when_average_is_safe() {
+        let ctx = EngineContext::default();
+        for (key, bids, asks) in [
+            ("sell", vec![(101.20, 1.0)], vec![(101.21, 0.99), (102.20, 0.01)]),
+            ("buy", vec![(99.99, 1.0)], vec![(100.0, 1.0)]),
+        ] {
+            ctx.l2_books.insert(key.into(), L2Snapshot {
+                bids, asks, updated_ms: 10_000, received_ms: 10_000,
+            });
+        }
+        let books = entry_books(&ctx, "sell", "buy", true, 1.0, 10_000).unwrap();
+        let net = books.liquidation_at(101.20, 100.0, 0.0005, 0.0006).unwrap();
+        assert!(net.average > -0.3);
+        assert!(net.worst < -1.2);
+        assert!(!super::super::scanner_common::hard_stop_entry_is_compatible(
+            net.worst, 1.0, 0.05,
+        ));
+    }
+
+    #[test]
     fn round_trip_l2_quote_exposes_immediate_hard_stop_conflict() {
         let ctx = EngineContext::default();
         let now = 10_000;
@@ -1313,17 +1299,12 @@ mod l2_gate_tests {
                 received_ms: now,
             },
         );
-        let immediate = initial_l2_liquidation_net_pct(
-            &ctx,
-            "binance:TESTUSDT",
-            "kucoin:TESTUSDT",
-            true,
-            1.0,
-            0.0005,
-            0.0005,
-            now,
-        )
-        .unwrap();
+        let books = entry_books(
+            &ctx, "binance:TESTUSDT", "kucoin:TESTUSDT", true, 1.0, now,
+        ).unwrap();
+        let immediate = books.liquidation_at(
+            books.entry_a.vwap, books.entry_b.vwap, 0.0005, 0.0005,
+        ).unwrap().worst;
         assert!(immediate < -0.4);
         assert!(!crate::engine::scanner_common::hard_stop_entry_is_compatible(
             immediate, 0.4, 0.05
@@ -1347,17 +1328,12 @@ mod l2_gate_tests {
                 received_ms: now,
             },
         );
-        let tight = initial_l2_liquidation_net_pct(
-            &ctx,
-            "binance:TESTUSDT",
-            "kucoin:TESTUSDT",
-            true,
-            1.0,
-            0.0005,
-            0.0005,
-            now,
-        )
-        .unwrap();
+        let books = entry_books(
+            &ctx, "binance:TESTUSDT", "kucoin:TESTUSDT", true, 1.0, now,
+        ).unwrap();
+        let tight = books.liquidation_at(
+            books.entry_a.vwap, books.entry_b.vwap, 0.0005, 0.0005,
+        ).unwrap().worst;
         assert!(crate::engine::scanner_common::hard_stop_entry_is_compatible(
             tight, 0.4, 0.05
         ));
