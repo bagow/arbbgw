@@ -99,6 +99,26 @@ def trial_event(sample, config):
     return event, "eligible"
 
 
+def check_next_quote(entry, sample, config):
+    """Test reachability at the first subsequent observation, without assuming fills."""
+    books = replay.books_for_route(sample, entry["route"])
+    now = sample["recorded_ms"]
+    if not books or replay.book_rejection(*books, now, config["max_book_skew_ms"]):
+        return "NO_ENTRY_QUOTE"
+    if not 0 < now - entry["recorded_ms"] <= 250:
+        return "NO_ENTRY_QUOTE"
+    hits = 0
+    for book, side, cap in zip(books, (not entry["is_a_higher"], entry["is_a_higher"]),
+                               (entry["entry_a"], entry["entry_b"])):
+        if not book.get("received_ms"):
+            return "NO_ENTRY_QUOTE"
+        quote = replay.quote(book["asks" if side else "bids"], entry["quantity"], side)
+        if quote and (quote["worst"] <= cap * (1 + 1e-12) if side
+                      else quote["worst"] >= cap * (1 - 1e-12)):
+            hits += 1
+    return ("NO_FILL", "ONE_SIDED", "REACHABLE")[hits]
+
+
 class Forward:
     """One position per virtual strategy and pair. Never writes to trading DBs."""
 
@@ -128,6 +148,7 @@ class Forward:
         tally = self.totals.setdefault(lane, dict(wins=0, losses=0, net_usdt=0.0, incomplete=0))
         if value is None:
             tally["incomplete"] += 1
+            tally[reason] = tally.get(reason, 0) + 1
         else:
             tally["wins"] += int(value > 1e-8)
             tally["losses"] += int(value < -1e-8)
@@ -139,7 +160,9 @@ class Forward:
             return
         self.last = now
         for key, pos in list(self.open.items()):
-            if now - pos["last"] > 750:
+            if pos.get("pending_fill") and now - pos["last"] > 250:
+                self.close(key, now, "NO_ENTRY_QUOTE")
+            elif now - pos["last"] > 750:
                 self.close(key, now, "MISSING_BOOKS")
         if now // 1000 != getattr(self, "pruned", None):
             self.pruned = now // 1000
@@ -155,6 +178,12 @@ class Forward:
             if key[1] != pair or now <= pos["last"]:
                 continue
             entry, config = pos["entry"], pos["config"]
+            if pos.get("pending_fill"):
+                check = check_next_quote(entry, sample, config)
+                if check != "REACHABLE":
+                    self.close(key, now, check)
+                    continue
+                pos["pending_fill"] = False
             valuation = replay.exit_valuation(entry, sample, config["max_book_skew_ms"])
             if valuation is None:
                 continue
@@ -181,7 +210,7 @@ class Forward:
                 continue
             self.close(key, now, outcome, valuation["worst"]["net_usdt"])
 
-    def consider(self, lane, sample, event, config):
+    def consider(self, lane, sample, event, config, *, next_quote=False):
         sp = sample["spread"]
         key = lane, sp["pair"]
         route = key + (sp["direction"], sample.get("nomination_ms"))
@@ -208,7 +237,8 @@ class Forward:
         deadline = now + (config["max_holding_time_ms"] or 3_600_000)
         if entry.get("funding_deadline_ms"):
             deadline = min(deadline, entry["funding_deadline_ms"])
-        self.open[key] = dict(entry=entry, config=config, last=now, peak=0.0, deadline=deadline)
+        self.open[key] = dict(entry=entry, config=config, last=now, peak=0.0, deadline=deadline,
+                              pending_fill=next_quote)
 
 
 class Analysis:
@@ -220,6 +250,38 @@ class Analysis:
         self.execution = {}
         self.last_build = None
         self.last_profile = None
+
+    def research(self, row, config):
+        """Two fixed forward tests use the executable books and the next tick.
+
+        Restrict the input to ordinary observations. Relabeling a frozen
+        nomination as live would bias both the direction and the lot size.
+        """
+        sp = row["spread"]
+        if sp["spread"] <= 0 or min(sp["volA"], sp["volB"]) < config["min_volume_usd"]:
+            return
+        a, b = row.get("book_a"), row.get("book_b")
+        quote = None
+        if (sp.get("structural_verified") and a and b and a.get("bids") and a.get("asks")
+                and b.get("bids") and b.get("asks")):
+            short_a = sp["direction"].partition(">")[0] == sp["exchangeA"]
+            high, low = (a, b) if short_a else (b, a)
+            sell, buy = high["bids"][0][0], low["asks"][0][0]
+            gross = 100 * (sell / buy - 1) if buy > 0 else 0
+            if 0.50 <= gross <= config["max_entry_spread"]:
+                quote = dict(row, spread=dict(sp, spread=gross,
+                             bidA=a["bids"][0][0], askA=a["asks"][0][0],
+                             bidB=b["bids"][0][0], askB=b["asks"][0][0]))
+        for name, cap in (("ema_next", 0.05), ("tight_next", 0.025)):
+            event = None
+            model = config
+            if quote is not None:
+                model = dict(config, min_entry_spread=0.50, min_structural_deviation=0.10,
+                             slippage_percent=min(cap, config["slippage_percent"]))
+                event, reason = trial_event(quote, model)
+                self.counters[name + "/" + reason] += 1
+            if event is not None or self.forward.pending:
+                self.forward.consider(name, row, event, model, next_quote=True)
 
     def economics(self, row, config):
         """Check the price hurdle independently of fee refresh and L2 availability."""
@@ -266,11 +328,18 @@ class Analysis:
     def sample(self, row, config):
         now = row["recorded_ms"]
         sp = row["spread"]
-        self.counters["sampled"] += 1
         if self.last_profile != config or self.last_build != row.get("build_sha"):
-            self.forward.interrupt(now, "CONFIG_CHANGE")
+            # Compare paper outcomes only within the same engine and settings.
+            # Live ledger reconciliation always keeps its original baseline.
+            self.forward = Forward()
+            self.pairs.clear()
+            self.nearest.clear()
+            self.execution.clear()
+            self.counters.clear()
+            self.started_ms = now
             self.last_profile = config
             self.last_build = row.get("build_sha")
+        self.counters["sampled"] += 1
         if self.forward.open:
             self.forward.mark(row)
         if row.get("capture_reason") == "outcome_followup":
@@ -282,6 +351,8 @@ class Analysis:
             return
         name = sp["pair"]
         regular = row.get("capture_reason") == "discovery"
+        if regular:
+            self.research(row, config)
         funded = None
         if regular and row.get("funding_a") and row.get("funding_b"):
             funded, why = replay.evaluate_funding(row, config)
@@ -385,7 +456,8 @@ def cycle(datadir, out, after_id, profile_id, once=False):
                 config = None
                 analysis.forward.interrupt(t, "MISSING_CONFIG")
                 failures += 1
-            state = dict(started_ms=started, as_of_ms=t, after_id=after_id, profile_id=profile_id,
+            state = dict(started_ms=getattr(analysis, "started_ms", started),
+                         as_of_ms=t, after_id=after_id, profile_id=profile_id,
                          ledger=ledger, goal_met=target_met(ledger), profile=config,
                          analysis=analysis.snapshot(), shadow_last_ms=last_row, data_errors=failures)
             report(out, state)

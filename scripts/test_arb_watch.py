@@ -67,6 +67,42 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(a.counters["outcome_followup"], 1)
         self.assertFalse(a.forward.pending)
 
+    def test_build_change_removes_preceding_research_outcomes(self):
+        a = watch.Analysis()
+        for row in self.samples[:6]:
+            a.sample(row, self.profile)
+        self.assertTrue(a.forward.open)
+        a.forward.totals["old"] = dict(wins=3)
+        row = dict(self.samples[6], build_sha="new-build")
+        a.sample(row, self.profile)
+        self.assertEqual(a.started_ms, row["recorded_ms"])
+        self.assertEqual(a.counters["sampled"], 1)
+        self.assertFalse(a.forward.open)
+        self.assertFalse(a.forward.totals)
+
+    def test_next_quote_requires_both_sides_before_counting_a_paper_exit(self):
+        for kind in ("both", "one", "late"):
+            a = watch.Analysis()
+            rows = copy.deepcopy(self.samples)
+            for row in rows:
+                row["capture_reason"] = "discovery"
+            for row in rows[:6]:
+                a.sample(row, self.profile)
+            self.assertTrue(a.forward.open["ema_next", "TESTUSDT"]["pending_fill"])
+            if kind == "one":
+                rows[6]["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+            if kind == "late":
+                rows[6]["recorded_ms"] += 151
+            a.sample(rows[6], self.profile)
+            rows[7]["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+            a.sample(rows[7], self.profile)
+            for lane in ("ema_next", "tight_next"):
+                totals = a.forward.totals[lane]
+                self.assertEqual(totals["wins"], int(kind == "both"))
+                if kind != "both":
+                    self.assertEqual(totals["ONE_SIDED" if kind == "one" else "NO_ENTRY_QUOTE"], 1)
+                    self.assertEqual(totals["net_usdt"], 0)
+
     def test_rejection_profile_change_or_build_change_restarts_clock(self):
         for kind in ("profile", "build", "stale", "spread", "volume"):
             a = watch.Analysis()
