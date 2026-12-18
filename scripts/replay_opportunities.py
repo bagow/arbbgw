@@ -607,7 +607,10 @@ def nomination_paper_trade(entry, samples, profile, nomination_ms):
     def path():
         nonlocal last_seen, largest_gap
         for sample in samples:
-            if sample.get("nomination_ms") != nomination_ms:
+            # A matching pair and both matching venues can mark an existing
+            # position even if the original nomination vanished or flipped.
+            if (sample.get("capture_reason") is None
+                    and sample.get("nomination_ms") != nomination_ms):
                 continue
             stamp = sample.get("recorded_ms")
             if not isinstance(stamp, int) or stamp < last_seen:
@@ -615,6 +618,9 @@ def nomination_paper_trade(entry, samples, profile, nomination_ms):
             if exit_valuation(entry, sample, profile["max_book_skew_ms"]) is None:
                 continue
             largest_gap = max(largest_gap, stamp - last_seen)
+            if largest_gap > 750:
+                # The position may already have stopped while out of view.
+                return
             last_seen = stamp
             yield sample
 
@@ -1009,6 +1015,11 @@ def new_replay_state():
 
 
 def observe_sample(sample, profile, state):
+    if sample.get("capture_reason") == "outcome_followup":
+        # A retained quote can mark a previously opened position. It cannot
+        # create a candidate or interrupt a fresh confirmation sequence.
+        state["reasons"]["outcome_followup"] += 1
+        return
     funding, funding_reason = evaluate_funding(sample, profile)
     state["funding_reasons"][funding_reason] += 1
     spread = sample.get("spread") or {}

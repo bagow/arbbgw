@@ -644,6 +644,31 @@ class ReplayParityTests(unittest.TestCase):
         )[0]
         self.assertIsNone(report["paper_trade"])
 
+    def test_followup_marks_nominated_position_but_cannot_generate_an_entry(self):
+        rows = self._paper_samples()
+        follow = rows[-1]
+        follow["capture_reason"] = "outcome_followup"
+        follow["spread"] = {key: follow["spread"][key] for key in ("pair", "exchangeA", "exchangeB")}
+        follow["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+        state = replay.new_replay_state()
+        replay.observe_sample(follow, self.profile, state)
+        self.assertEqual(state["events"], [])
+        self.assertFalse(state["reset_at_ms"])
+        self.assertFalse(state["funding_reasons"])
+        for delayed, expected in ((False, "TP"), (True, "UNRESOLVED")):
+            if delayed:
+                follow["recorded_ms"] += 800
+                for key in ("book_a", "book_b"):
+                    follow[key]["updated_ms"] += 800
+                    follow[key]["received_ms"] += 800
+            result, = replay.summarize_nomination_diagnostics(
+                rows, self.profile, exit_samples=lambda: iter(rows)
+            )
+            trade = result["paper_trade"]
+            self.assertEqual(trade["outcome"], expected)
+            if delayed:
+                self.assertIsNone(trade["net_usdt"])
+
     def test_intersection_can_round_up_or_down_and_reject_empty_grids(self):
         self.assertEqual(replay.lot_size(6, 0.171, 10, 1, 15, 0.174), 30)
         self.assertEqual(replay.lot_size(6, 0.174, 10, 1, 16, 0.165), 40)

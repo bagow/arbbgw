@@ -106,6 +106,25 @@ def render(s, now, offline=False):
             lines.append(f"| {p['pair']} | {p['gross_pct']:.4f} | {p['hurdle_pct']:.4f} "
                          f"| {p['delta_pct']:+.4f} | {stamp(p['recorded_ms'])} |")
         lines.append("")
+    if analysis.get("execution"):
+        lines += ["### Что осталось от спреда на полном объёме", "",
+                  "Лучший расчёт каждой пары после прохождения порога на лучших ценах. "
+                  "Последняя колонка оценивает немедленное закрытие по худшим уровням с комиссиями. "
+                  "Это оценка по стаканам до окончательной проверки комиссий и фандинга.", "",
+                  "| Пара | Монет | Лучшие цены, % | На объёме, % | Нужно, % | Выход, % |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for p in analysis["execution"]:
+            lines.append(f"| {p['pair']} | {p['quantity']:g} | {p['l1_pct']:.4f} | "
+                         f"{p['gross_pct']:.4f} | {p['required_pct']:.4f} | {p['stop_net_pct']:+.4f} |")
+        lines.append("")
+    if reached:
+        lines += ["Для снимков, достигших порога на лучших ценах, отдельно проверена глубина стаканов.", ""]
+        for k, n in sorted(counts.items()):
+            if k.startswith("l2/"):
+                name = k.split("/", 1)[1]
+                check = "расчёт по объёму прошёл" if name == "priced" else CHECKS.get(name, name)
+                lines.append(f"- {check} — {n}")
+        lines.append("")
     reasons = [(k.split("/", 1)[1], n) for k, n in counts.items() if k.startswith("profile/")]
     if reasons:
         lines += ["| Первое условие при проверке профиля | Снимков |", "|---|---:|"]

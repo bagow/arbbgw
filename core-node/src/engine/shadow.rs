@@ -1,5 +1,5 @@
 //! Passive, bounded book recording. This module has no order transport or exchange keys.
-use crate::state::EngineContext;
+use crate::state::{DiagnosticL2Nomination, EngineContext, L2Snapshot};
 use shared::SpreadRow;
 use tokio::sync::mpsc;
 use tokio_rusqlite::{params, Connection};
@@ -81,29 +81,199 @@ pub async fn start(path: std::path::PathBuf) -> anyhow::Result<mpsc::Sender<Vec<
     });
     Ok(tx)
 }
-pub fn capture(
-    spreads: &[SpreadRow],
-    ctx: &EngineContext,
-    now: i64,
-    default_fee_rate: f64,
-) -> Vec<String> {
-    // A cached book can outlive its subscription. Record those rows as evidence,
-    // but never let them consume all slots ahead of currently requested routes.
-    let requested = |row: &&SpreadRow| {
-        ctx.l2_wanted.contains(&format!("{}:{}", row.exchange_a, row.pair))
-            || ctx.l2_wanted.contains(&format!("{}:{}", row.exchange_b, row.pair))
-    };
-    spreads
-        .iter()
-        .filter(requested)
-        .chain(spreads.iter().filter(|row| !requested(row)))
-        .filter_map(|row| capture_row(row, ctx, now, default_fee_rate, "discovery", None))
-        .take(20)
-        .collect()
+
+const MAX_RECORDS: usize = 20;
+const MAX_DIAGNOSTICS: usize = 2;
+const MAX_FOLLOWUPS: usize = 4;
+const FOLLOWUP_MS: i64 = 610_000;
+const RELEASE_AFTER_GAP_MS: i64 = 5_000;
+
+/// The two books can mark either direction of a previous trade. Keep only the
+/// route identity, never an old discovery ticker, fee estimate or order book.
+struct Followup {
+    pair: String,
+    exchange_a: String,
+    exchange_b: String,
+    key_a: String,
+    key_b: String,
+    started_ms: i64,
+    expires_ms: i64,
+    diagnostic: bool,
+    last_covered_ms: i64,
+    pending: bool,
+}
+
+impl Followup {
+    fn new(row: &SpreadRow, now: i64) -> Self {
+        Self {
+            pair: row.pair.clone(),
+            exchange_a: row.exchange_a.clone(),
+            exchange_b: row.exchange_b.clone(),
+            key_a: format!("{}:{}", row.exchange_a, row.pair),
+            key_b: format!("{}:{}", row.exchange_b, row.pair),
+            started_ms: now,
+            expires_ms: now.saturating_add(FOLLOWUP_MS),
+            diagnostic: false,
+            last_covered_ms: now,
+            pending: false,
+        }
+    }
+
+    fn covers(&self, row: &SpreadRow) -> bool {
+        self.pair == row.pair
+            && ((self.exchange_a == row.exchange_a && self.exchange_b == row.exchange_b)
+                || (self.exchange_a == row.exchange_b && self.exchange_b == row.exchange_a))
+    }
+
+    fn mark(&self, ctx: &EngineContext, now: i64) -> Option<String> {
+        // Release each shard before touching another. These lookups never
+        // change l2_wanted or issue a request to an exchange.
+        let a = ctx.l2_books.get(&self.key_a)?.clone();
+        let b = ctx.l2_books.get(&self.key_b)?.clone();
+        Some(serde_json::json!({
+            "recorded_ms": now,
+            "build_sha": option_env!("BUILD_SHA"),
+            "capture_reason": "outcome_followup",
+            "nomination_ms": self.started_ms,
+            "spread": {"pair": self.pair, "exchangeA": self.exchange_a, "exchangeB": self.exchange_b},
+            "book_a": book_view(&a, now, ctx.l2_wanted.contains(&self.key_a)),
+            "book_b": book_view(&b, now, ctx.l2_wanted.contains(&self.key_b)),
+        }).to_string())
+    }
+}
+
+/// Owned by the 100 ms sampler. The one-slot writer and its total batch limit
+/// stay unchanged. A discovery/diagnostic record already contains an exit mark.
+#[derive(Default)]
+pub struct Recorder {
+    followups: Vec<Followup>,
+}
+
+impl Recorder {
+    // Diagnostic entries can occur near the end of their nomination. Preserve
+    // the original identifier while allowing an exit horizon after expiry.
+    // Diagnostic routes get first refusal on the same four slots.
+    fn retain_nominations(&mut self, nominations: &[DiagnosticL2Nomination], now: i64) {
+        for nomination in nominations {
+            if self.followups.iter().any(|w| w.covers(&nomination.row)) {
+                continue;
+            }
+            if self.followups.len() == MAX_FOLLOWUPS {
+                let replace = self
+                    .followups
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| !nominations.iter().any(|n| w.covers(&n.row)))
+                    .min_by_key(|(_, w)| (w.diagnostic, w.expires_ms))
+                    .map(|(index, _)| index);
+                let Some(index) = replace else { continue };
+                self.followups.swap_remove(index);
+            }
+            self.followups.push(Followup::new(&nomination.row, now));
+        }
+    }
+
+    pub fn capture(
+        &mut self,
+        spreads: &[SpreadRow],
+        nominations: &[DiagnosticL2Nomination],
+        ctx: &EngineContext,
+        now: i64,
+        default_fee_rate: f64,
+    ) -> Vec<String> {
+        let nominations = &nominations[..nominations.len().min(MAX_DIAGNOSTICS)];
+        self.retain_nominations(nominations, now);
+        self.followups.retain_mut(|watch| {
+            if let Some(n) = nominations.iter().find(|n| watch.covers(&n.row)) {
+                watch.started_ms = n.nominated_ms;
+                watch.expires_ms = n.expires_ms.saturating_add(FOLLOWUP_MS);
+                watch.diagnostic = true;
+                // Begin the gap grace period when the diagnostic lane leaves,
+                // independently of the timestamps in the actual books.
+                watch.last_covered_ms = now;
+                watch.pending = false;
+                return true; // capture_diagnostics supplies this tick's books.
+            }
+            if now < watch.started_ms || now >= watch.expires_ms {
+                return false;
+            }
+            let fresh =
+                super::scanner::execution_books_are_fresh(ctx, &watch.key_a, &watch.key_b, now);
+            if fresh {
+                watch.last_covered_ms = now;
+            }
+            watch.pending = fresh;
+            now.saturating_sub(watch.last_covered_ms) <= RELEASE_AFTER_GAP_MS
+        });
+        let mut reserved = self.followups.iter().filter(|w| w.pending).count();
+        let mut records = Vec::with_capacity(MAX_RECORDS);
+        // Prefer live demand to cached books that have outlived their subscription.
+        let requested = |row: &&SpreadRow| {
+            ctx.l2_wanted
+                .contains(&format!("{}:{}", row.exchange_a, row.pair))
+                || ctx
+                    .l2_wanted
+                    .contains(&format!("{}:{}", row.exchange_b, row.pair))
+        };
+        for row in spreads
+            .iter()
+            .filter(requested)
+            .chain(spreads.iter().filter(|row| !requested(row)))
+        {
+            let Some((record, interesting)) =
+                capture_row(row, ctx, now, default_fee_rate, "discovery", None)
+            else {
+                continue;
+            };
+            records.push(record);
+            if let Some(watch) = self.followups.iter_mut().find(|w| w.covers(row)) {
+                // Both directions can be nominated on the same tick.
+                if watch.pending {
+                    watch.pending = false;
+                    reserved -= 1;
+                }
+            } else if interesting && self.followups.len() < MAX_FOLLOWUPS {
+                self.followups.push(Followup::new(row, now));
+            }
+            if records.len() + reserved >= MAX_RECORDS {
+                break;
+            }
+        }
+        records.extend(
+            self.followups
+                .iter()
+                .filter(|w| w.pending)
+                .filter_map(|w| w.mark(ctx, now)),
+        );
+        records
+    }
+}
+
+// Serialize depth directly into the enclosing record, without allocating a
+// second JSON tree for every level of each book.
+#[derive(serde::Serialize)]
+struct RecordedBook<'a> {
+    updated_ms: i64,
+    received_ms: i64,
+    age_ms: i64,
+    bids: &'a [(f64, f64)],
+    asks: &'a [(f64, f64)],
+    requested: bool,
+}
+
+fn book_view(book: &L2Snapshot, now: i64, requested: bool) -> RecordedBook<'_> {
+    RecordedBook {
+        updated_ms: book.updated_ms,
+        received_ms: book.received_ms,
+        age_ms: now.saturating_sub(book.updated_ms),
+        bids: &book.bids,
+        asks: &book.asks,
+        requested,
+    }
 }
 
 pub fn capture_diagnostics(
-    nominations: &[crate::state::DiagnosticL2Nomination],
+    nominations: &[DiagnosticL2Nomination],
     ctx: &EngineContext,
     now: i64,
     default_fee_rate: f64,
@@ -119,8 +289,9 @@ pub fn capture_diagnostics(
                 nomination.capture_reason,
                 Some(nomination.nominated_ms),
             )
+            .map(|(record, _)| record)
         })
-        .take(2)
+        .take(MAX_DIAGNOSTICS)
         .collect()
 }
 
@@ -131,7 +302,7 @@ fn capture_row(
     default_fee_rate: f64,
     capture_reason: &str,
     nomination_ms: Option<i64>,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     if ![&row.exchange_a, &row.exchange_b].iter().all(|exchange| {
         super::exchanges::get_connector(exchange)
             .map(|connector| connector.supports_managed_orders())
@@ -153,32 +324,56 @@ fn capture_row(
         super::funding_guard::cached_info(ctx, exchange, &row.pair)
             .map(|info| serde_json::json!({"rate":info.rate, "next_ts":info.next_ts}))
     };
+    let requested_a = ctx.l2_wanted.contains(&key_a);
+    let requested_b = ctx.l2_wanted.contains(&key_b);
+    let fee_a = super::utils::get_exchange_fee(&row.exchange_a, &row.pair, default_fee_rate, ctx);
+    let fee_b = super::utils::get_exchange_fee(&row.exchange_b, &row.pair, default_fee_rate, ctx);
+    // Sampling priority only. A positive spread on both the ticker and the
+    // displayed top after estimated costs is no assertion of an eligible fill.
+    let costs = super::scanner_common::ioc_break_even_pct(fee_a, fee_b);
+    let interesting = capture_reason == "discovery"
+        && requested_a
+        && requested_b
+        && row.spread > costs + row.structural_spread.max(0.0)
+        && [a.updated_ms, a.received_ms, b.updated_ms, b.received_ms]
+            .iter()
+            .all(|&ts| super::utils::local_timestamp_is_fresh(now, ts, 750))
+        && a.received_ms.abs_diff(b.received_ms)
+            <= super::scanner::MAX_EXECUTION_BOOK_SKEW_MS as u64
+        && {
+            let (sell, buy) =
+                if super::scanner_common::direction_starts_at(&row.direction, &row.exchange_a) {
+                    (a.bids.first(), b.asks.first())
+                } else {
+                    (b.bids.first(), a.asks.first())
+                };
+            sell.zip(buy)
+                .is_some_and(|(bid, ask)| ask.0 > 0.0 && (bid.0 / ask.0 - 1.0) * 100.0 > costs)
+        };
     // Demand is the scanner's requested set, not a subscription acknowledgement.
     // A non-requested book can still be streamed by the bounded warm-retention lane.
     // Include age explicitly: stale observations are evidence, never executable quotes.
-    Some(serde_json::json!({
+    let record = serde_json::json!({
         "recorded_ms":now,
         "build_sha":option_env!("BUILD_SHA"),
         "capture_reason":capture_reason,
         "nomination_ms":nomination_ms,
         "spread":row,
         "funding_a":funding(&row.exchange_a),"funding_b":funding(&row.exchange_b),
-        "book_a":{"updated_ms":a.updated_ms,"received_ms":a.received_ms,"age_ms":now-a.updated_ms,"bids":a.bids,"asks":a.asks,
-            "requested":ctx.l2_wanted.contains(&key_a)},
-        "book_b":{"updated_ms":b.updated_ms,"received_ms":b.received_ms,"age_ms":now-b.updated_ms,"bids":b.bids,"asks":b.asks,
-            "requested":ctx.l2_wanted.contains(&key_b)},
+        "book_a":book_view(&a, now, requested_a),
+        "book_b":book_view(&b, now, requested_b),
         "spec_a":spec_json(&key_a),"spec_b":spec_json(&key_b),
-        "fee_a":super::utils::get_exchange_fee(&row.exchange_a,&row.pair,default_fee_rate,ctx),
-        "fee_b":super::utils::get_exchange_fee(&row.exchange_b,&row.pair,default_fee_rate,ctx),
+        "fee_a":fee_a, "fee_b":fee_b,
         "fee_a_updated_ms":ctx.fee_updated_ms.get(&key_a).map(|value|*value),
         "fee_b_updated_ms":ctx.fee_updated_ms.get(&key_b).map(|value|*value)
-    }).to_string())
+    })
+    .to_string();
+    Some((record, interesting))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{DiagnosticL2Nomination, L2Snapshot};
 
     fn row() -> SpreadRow {
         SpreadRow {
@@ -210,6 +405,156 @@ mod tests {
             structural_verified: true,
             spread_sigma_pct: 0.1,
         }
+    }
+
+    fn install_books(ctx: &EngineContext, pair: &str, now: i64) {
+        for (venue, bid) in [("kucoin", 0.999), ("binance", 1.01)] {
+            ctx.l2_books.insert(
+                format!("{venue}:{pair}"),
+                L2Snapshot {
+                    bids: vec![(bid, 10.0)],
+                    asks: vec![(bid + 0.001, 10.0)],
+                    updated_ms: now - 7,
+                    received_ms: now - 3,
+                },
+            );
+        }
+    }
+
+    fn requested_pair(ctx: &EngineContext, pair: &str) -> SpreadRow {
+        install_books(ctx, pair, 1_010);
+        for venue in ["kucoin", "binance"] {
+            ctx.l2_wanted.insert(format!("{venue}:{pair}"));
+        }
+        let mut candidate = row();
+        candidate.pair = pair.into();
+        candidate
+    }
+
+    #[test]
+    fn followup_uses_new_books_without_subscribing_or_replaying_a_ticker() {
+        let ctx = EngineContext::default();
+        let candidate = requested_pair(&ctx, "TESTUSDT");
+        let mut recorder = Recorder::default();
+        let initial = recorder.capture(&[candidate], &[], &ctx, 1_010, 0.0005);
+        assert_eq!(initial.len(), 1);
+        ctx.l2_wanted.clear();
+        install_books(&ctx, "TESTUSDT", 1_210);
+        let marks = recorder.capture(&[], &[], &ctx, 1_215, 0.0005);
+        assert_eq!(marks.len(), 1);
+        let mark: serde_json::Value = serde_json::from_str(&marks[0]).unwrap();
+        assert_eq!(mark["capture_reason"], "outcome_followup");
+        assert_eq!(mark["nomination_ms"], 1_010);
+        assert_eq!(mark["recorded_ms"], 1_215);
+        assert_eq!(
+            mark["spread"],
+            serde_json::json!({
+                "pair": "TESTUSDT", "exchangeA": "kucoin", "exchangeB": "binance"
+            })
+        );
+        assert_eq!(mark["book_a"]["updated_ms"], 1_203);
+        assert_eq!(mark["book_b"]["received_ms"], 1_207);
+        assert_eq!(mark["book_a"]["age_ms"], 12);
+        assert_eq!(mark["book_a"]["requested"], false);
+        assert!(ctx.l2_wanted.is_empty());
+    }
+
+    #[test]
+    fn discovery_covers_both_directions_without_renewing_a_watch() {
+        let ctx = EngineContext::default();
+        let candidate = requested_pair(&ctx, "TESTUSDT");
+        let mut recorder = Recorder::default();
+        recorder.capture(&[candidate.clone()], &[], &ctx, 1_010, 0.0005);
+        let mut reverse = candidate.clone();
+        reverse.direction = "kucoin>binance".into();
+        let tick = recorder.capture(&[reverse, candidate], &[], &ctx, 1_110, 0.0005);
+        assert_eq!(tick.len(), 2);
+        assert!(tick
+            .iter()
+            .all(|record| !record.contains("outcome_followup")));
+        assert_eq!(recorder.followups.len(), 1);
+        assert_eq!(recorder.followups[0].started_ms, 1_010);
+        install_books(&ctx, "TESTUSDT", 1_010 + FOLLOWUP_MS);
+        assert!(recorder
+            .capture(&[], &[], &ctx, 1_010 + FOLLOWUP_MS, 0.0005)
+            .is_empty());
+        assert!(recorder.followups.is_empty());
+    }
+
+    #[test]
+    fn expired_diagnostic_keeps_its_nomination_id_and_books_after_a_full_horizon() {
+        let ctx = EngineContext::default();
+        let mut recorder = Recorder::default();
+        let rows: Vec<_> = (0..MAX_FOLLOWUPS)
+            .map(|i| requested_pair(&ctx, &format!("TEST{i}USDT")))
+            .collect();
+        recorder.capture(&rows, &[], &ctx, 1_010, 0.0005);
+        assert_eq!(recorder.followups.len(), MAX_FOLLOWUPS);
+
+        let expiry = 1_000 + FOLLOWUP_MS;
+        let nomination = DiagnosticL2Nomination {
+            row: row(),
+            capture_reason: "unstable_l1_nomination",
+            nominated_ms: 1_000,
+            expires_ms: expiry,
+        };
+        install_books(&ctx, "ZROUSDT", expiry - 100);
+        assert!(recorder
+            .capture(&[], &[nomination], &ctx, expiry - 100, 0.0005)
+            .is_empty());
+        ctx.l2_books.remove("binance:ZROUSDT");
+        assert!(recorder.capture(&[], &[], &ctx, expiry, 0.0005).is_empty());
+        install_books(&ctx, "ZROUSDT", expiry + 100);
+        let marks = recorder.capture(&[], &[], &ctx, expiry + 100, 0.0005);
+        assert_eq!(marks.len(), 1);
+        let mark: serde_json::Value = serde_json::from_str(&marks[0]).unwrap();
+        assert_eq!(mark["capture_reason"], "outcome_followup");
+        assert_eq!(mark["nomination_ms"], 1_000);
+        assert_eq!(mark["spread"]["pair"], "ZROUSDT");
+        assert_eq!(mark["book_a"]["updated_ms"], expiry + 93);
+        assert!(mark["spread"].get("spread").is_none());
+        install_books(&ctx, "ZROUSDT", expiry + FOLLOWUP_MS);
+        assert!(recorder
+            .capture(&[], &[], &ctx, expiry + FOLLOWUP_MS, 0.0005)
+            .is_empty());
+    }
+
+    #[test]
+    fn full_batch_reserves_at_most_four_marks_even_when_rank_collapses() {
+        let ctx = EngineContext::default();
+        let mut recorder = Recorder::default();
+        let rows: Vec<_> = (0..25)
+            .map(|i| requested_pair(&ctx, &format!("TEST{i}USDT")))
+            .collect();
+        let first = recorder.capture(&rows, &[], &ctx, 1_010, 0.0005);
+        assert_eq!(first.len(), MAX_RECORDS);
+        assert_eq!(recorder.followups.len(), MAX_FOLLOWUPS);
+        let next = recorder.capture(&rows[MAX_FOLLOWUPS..], &[], &ctx, 1_110, 0.0005);
+        assert_eq!(next.len(), MAX_RECORDS);
+        assert_eq!(
+            next.iter()
+                .filter(|s| s.contains("outcome_followup"))
+                .count(),
+            MAX_FOLLOWUPS
+        );
+        let restored = recorder.capture(&rows, &[], &ctx, 1_210, 0.0005);
+        assert_eq!(restored.len(), MAX_RECORDS);
+        assert!(restored.iter().all(|s| !s.contains("outcome_followup")));
+    }
+
+    #[test]
+    fn stale_books_neither_create_nor_permanently_occupy_followup_slots() {
+        let ctx = EngineContext::default();
+        let mut recorder = Recorder::default();
+        let candidate = requested_pair(&ctx, "TESTUSDT");
+        recorder.capture(&[candidate.clone()], &[], &ctx, 2_010, 0.0005);
+        assert!(recorder.followups.is_empty());
+        install_books(&ctx, "TESTUSDT", 2_110);
+        recorder.capture(&[candidate], &[], &ctx, 2_110, 0.0005);
+        assert_eq!(recorder.followups.len(), 1);
+        assert!(recorder.capture(&[], &[], &ctx, 3_110, 0.0005).is_empty());
+        assert!(recorder.capture(&[], &[], &ctx, 7_111, 0.0005).is_empty());
+        assert!(recorder.followups.is_empty());
     }
 
     #[test]
@@ -259,22 +604,27 @@ mod tests {
     #[test]
     fn requested_route_is_not_crowded_out_by_twenty_cached_routes() {
         let ctx = EngineContext::default();
-        let rows: Vec<_> = (0..21).map(|index| {
-            let mut row = row();
-            row.pair = format!("SHADOW{index}USDT");
-            for exchange in ["kucoin", "binance"] {
-                ctx.l2_books.insert(format!("{exchange}:{}", row.pair), L2Snapshot {
-                    bids: vec![(1.0, 10.0)],
-                    asks: vec![(1.001, 10.0)],
-                    updated_ms: 1_005,
-                    received_ms: 1_008,
-                });
-            }
-            row
-        }).collect();
+        let rows: Vec<_> = (0..21)
+            .map(|index| {
+                let mut row = row();
+                row.pair = format!("SHADOW{index}USDT");
+                for exchange in ["kucoin", "binance"] {
+                    ctx.l2_books.insert(
+                        format!("{exchange}:{}", row.pair),
+                        L2Snapshot {
+                            bids: vec![(1.0, 10.0)],
+                            asks: vec![(1.001, 10.0)],
+                            updated_ms: 1_005,
+                            received_ms: 1_008,
+                        },
+                    );
+                }
+                row
+            })
+            .collect();
         // Even a partially requested route is important diagnostic evidence.
         ctx.l2_wanted.insert("kucoin:SHADOW20USDT".to_string());
-        let records = capture(&rows, &ctx, 1_010, 0.0005);
+        let records = Recorder::default().capture(&rows, &[], &ctx, 1_010, 0.0005);
         assert_eq!(records.len(), 20);
         let record: serde_json::Value = serde_json::from_str(&records[0]).unwrap();
         assert_eq!(record["spread"]["pair"], "SHADOW20USDT");
@@ -282,7 +632,7 @@ mod tests {
         assert_eq!(record["book_b"]["requested"], false);
 
         ctx.l2_wanted.insert("binance:SHADOW20USDT".to_string());
-        let records = capture(&rows, &ctx, 1_010, 0.0005);
+        let records = Recorder::default().capture(&rows, &[], &ctx, 1_010, 0.0005);
         let record: serde_json::Value = serde_json::from_str(&records[0]).unwrap();
         assert_eq!(record["book_a"]["requested"], true);
         assert_eq!(record["book_b"]["requested"], true);

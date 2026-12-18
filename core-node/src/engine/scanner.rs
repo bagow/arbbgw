@@ -42,11 +42,15 @@ static LAST_DIAG_LOG: AtomicI64 = AtomicI64::new(0);
 /// confirming market event carries a fresh quote and can be dispatched
 /// immediately.
 const ENTRY_CONFIRMATION_MS: i64 = 500;
+// Match replay_opportunities.confirmed_entry. A paused scanner cannot
+// establish that the route remained executable through the gap.
+const MAX_CONFIRMATION_GAP_MS: i64 = 250;
 const ENTRY_WIDENING_EPSILON_PCT: f64 = 0.000001;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct EntryConfirmation {
     first_seen_ms: i64,
+    last_seen_ms: i64,
     initial_spread: f64,
     initial_sell_book_ms: i64,
     initial_buy_book_ms: i64,
@@ -63,14 +67,16 @@ fn advance_entry_confirmation(
 ) -> (EntryConfirmation, bool) {
     let reset = || EntryConfirmation {
         first_seen_ms: now_ms,
+        last_seen_ms: now_ms,
         initial_spread: spread,
         initial_sell_book_ms: sell_book_ms,
         initial_buy_book_ms: buy_book_ms,
     };
-    let Some(state) = previous else {
+    let Some(mut state) = previous else {
         return (reset(), false);
     };
     if now_ms < state.first_seen_ms
+        || now_ms.saturating_sub(state.last_seen_ms) > MAX_CONFIRMATION_GAP_MS
         || sell_book_ms < state.initial_sell_book_ms
         || buy_book_ms < state.initial_buy_book_ms
     {
@@ -84,6 +90,7 @@ fn advance_entry_confirmation(
     }
     let both_books_advanced = sell_book_ms > state.initial_sell_book_ms
         && buy_book_ms > state.initial_buy_book_ms;
+    state.last_seen_ms = now_ms;
     (
         state,
         elapsed >= ENTRY_CONFIRMATION_MS && both_books_advanced,
@@ -1179,25 +1186,45 @@ mod l2_gate_tests {
         let (initial, ready) = advance_entry_confirmation(None, 1_000, 1.0, 990, 995);
         assert!(!ready);
 
-        let (_, ready) = advance_entry_confirmation(Some(initial), 1_600, 0.9, 1_100, 995);
+        let (middle, ready) = advance_entry_confirmation(Some(initial), 1_250, 0.9, 1_100, 995);
+        assert!(!ready);
+        let (_, ready) = advance_entry_confirmation(Some(middle), 1_500, 0.9, 1_100, 995);
         assert!(!ready, "one unchanged venue book cannot confirm entry");
 
-        let (_, ready) = advance_entry_confirmation(Some(initial), 1_499, 0.9, 1_100, 1_105);
+        let (_, ready) = advance_entry_confirmation(Some(middle), 1_499, 0.9, 1_100, 1_105);
         assert!(!ready, "fresh books cannot bypass the duration guard");
 
         let (confirmed, ready) =
-            advance_entry_confirmation(Some(initial), 1_500, 0.9, 1_100, 1_105);
+            advance_entry_confirmation(Some(middle), 1_500, 0.9, 1_100, 1_105);
         assert!(ready);
-        assert_eq!(confirmed, initial);
+        assert_eq!(confirmed.first_seen_ms, initial.first_seen_ms);
+        assert_eq!(confirmed.last_seen_ms, 1_500);
+    }
+
+    #[test]
+    fn observation_gap_restarts_confirmation_only_above_250_ms() {
+        let (initial, _) = advance_entry_confirmation(None, 1_000, 1.0, 990, 995);
+        let (middle, _) = advance_entry_confirmation(Some(initial), 1_249, 1.0, 1_200, 1_205);
+        let (reset, ready) = advance_entry_confirmation(Some(middle), 1_500, 0.9, 1_490, 1_495);
+        assert!(!ready, "251 ms without a scan breaks continuous eligibility");
+        assert_eq!(reset.first_seen_ms, 1_500);
+        assert_eq!(reset.last_seen_ms, 1_500);
+        assert_eq!(reset.initial_spread, 0.9);
+        let (middle, ready) = advance_entry_confirmation(Some(reset), 1_750, 0.9, 1_740, 1_745);
+        assert!(!ready);
+        let (_, ready) = advance_entry_confirmation(Some(middle), 2_000, 0.9, 1_990, 1_995);
+        assert!(ready, "two intervals of exactly 250 ms are continuous");
     }
 
     #[test]
     fn widening_at_the_confirmation_boundary_resets_the_window() {
         let (initial, _) = advance_entry_confirmation(None, 1_000, 1.0, 990, 995);
+        let (middle, _) = advance_entry_confirmation(Some(initial), 1_200, 1.0, 1_100, 1_105);
         let (before_boundary, ready) =
-            advance_entry_confirmation(Some(initial), 1_400, 1.1, 1_100, 1_105);
+            advance_entry_confirmation(Some(middle), 1_400, 1.1, 1_100, 1_105);
         assert!(!ready);
-        assert_eq!(before_boundary, initial);
+        assert_eq!(before_boundary.first_seen_ms, initial.first_seen_ms);
+        assert_eq!(before_boundary.initial_spread, initial.initial_spread);
 
         let (reset, ready) =
             advance_entry_confirmation(Some(before_boundary), 1_500, 1.1, 1_200, 1_205);
@@ -1205,9 +1232,10 @@ mod l2_gate_tests {
         assert_eq!(reset.first_seen_ms, 1_500);
         assert_eq!(reset.initial_spread, 1.1);
 
-        let (_, ready) = advance_entry_confirmation(Some(reset), 1_999, 1.0, 1_300, 1_305);
+        let (middle, _) = advance_entry_confirmation(Some(reset), 1_750, 1.0, 1_300, 1_305);
+        let (_, ready) = advance_entry_confirmation(Some(middle), 1_999, 1.0, 1_700, 1_705);
         assert!(!ready);
-        let (_, ready) = advance_entry_confirmation(Some(reset), 2_000, 1.0, 1_300, 1_305);
+        let (_, ready) = advance_entry_confirmation(Some(middle), 2_000, 1.0, 1_700, 1_705);
         assert!(ready);
     }
 

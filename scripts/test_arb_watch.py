@@ -54,6 +54,19 @@ class MonitorTests(unittest.TestCase):
         self.assertIsNone(a.forward.closed[0]["net_usdt"])
         self.assertEqual(a.forward.totals["no_persistence"]["wins"], 0)
 
+    def test_outcome_followup_is_usable_for_exits_only(self):
+        a = watch.Analysis()
+        for row in self.samples[:6]:
+            a.sample(row, self.profile)
+        row = self.samples[-1]
+        row["capture_reason"] = "outcome_followup"
+        row["spread"] = {k: row["spread"][k] for k in ("pair", "exchangeA", "exchangeB")}
+        row["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+        a.sample(row, self.profile)
+        self.assertEqual(a.forward.closed[0]["outcome"], "TP")
+        self.assertEqual(a.counters["outcome_followup"], 1)
+        self.assertFalse(a.forward.pending)
+
     def test_rejection_profile_change_or_build_change_restarts_clock(self):
         for kind in ("profile", "build", "stale", "spread", "volume"):
             a = watch.Analysis()
@@ -100,6 +113,21 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(a.counters["profile/fee_freshness"], 1)
         best, = a.snapshot()["nearest"]
         self.assertAlmostEqual(best["delta_pct"], 0.2)
+        self.assertEqual(a.counters["l2/priced"], 1)
+        self.assertEqual(a.snapshot()["execution"][0]["quantity"], 1)
+        self.assertFalse(a.forward.open)
+
+    def test_headline_spread_can_disappear_at_full_size(self):
+        a = watch.Analysis()
+        row = self.samples[0]
+        row.update(capture_reason="discovery")
+        row["spread"].update(has_structural_spread=True)
+        row["book_a"]["bids"] = [[101.1, 0.1], [100.5, 2]]
+        a.sample(row, self.profile)
+        result, = a.snapshot()["execution"]
+        self.assertEqual(a.counters["l2/entry_budget"], 1)
+        self.assertLess(result["delta_pct"], 0)
+        self.assertAlmostEqual(result["gross_pct"], 0.56)
         self.assertFalse(a.forward.open)
 
     def test_source_database_cannot_be_modified(self):

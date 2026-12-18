@@ -217,6 +217,7 @@ class Analysis:
         self.counters = Counter()
         self.pairs = Counter()
         self.nearest = {}
+        self.execution = {}
         self.last_build = None
         self.last_profile = None
 
@@ -239,6 +240,28 @@ class Analysis:
         if pair not in self.nearest or self.nearest[pair]["delta_pct"] < delta:
             self.nearest[pair] = dict(pair=pair, recorded_ms=row["recorded_ms"],
                                       gross_pct=sp["spread"], hurdle_pct=hurdle, delta_pct=delta)
+        if delta < 0:
+            return
+        # Diagnose depth even if a fee refresh or schedule would block preflight.
+        event, reason = replay.diagnose_nomination_sample(row, config)
+        if reason != "priced":
+            self.counters["l2/" + reason] += 1
+            return
+        if not event["budget_pass"]:
+            reason = "entry_budget"
+        elif not event["hard_stop_pass"]:
+            reason = "hard_stop_compatibility"
+        else:
+            reason = event["ioc_rejection"] or "priced"
+        self.counters["l2/" + reason] += 1
+        margin = event["gross_pct"] - event["required_pct"]
+        if pair not in self.execution or self.execution[pair]["delta_pct"] < margin:
+            self.execution[pair] = dict(
+                pair=pair, recorded_ms=row["recorded_ms"], reason=reason,
+                l1_pct=sp["spread"], gross_pct=event["gross_pct"], delta_pct=margin,
+                required_pct=event["required_pct"], quantity=event["quantity"],
+                stop_net_pct=event["initial_stop_net_pct"],
+            )
 
     def sample(self, row, config):
         now = row["recorded_ms"]
@@ -250,6 +273,9 @@ class Analysis:
             self.last_build = row.get("build_sha")
         if self.forward.open:
             self.forward.mark(row)
+        if row.get("capture_reason") == "outcome_followup":
+            self.counters["outcome_followup"] += 1
+            return
         if not config["enabled"] or any(
             sp.get("exchange" + name) in config["disabled_exchanges"] for name in "AB"
         ):
@@ -283,6 +309,7 @@ class Analysis:
     def snapshot(self):
         return dict(build=self.last_build, counts=dict(self.counters),
                     nearest=sorted(self.nearest.values(), key=lambda p: -p["delta_pct"])[:6],
+                    execution=sorted(self.execution.values(), key=lambda p: -p["delta_pct"])[:6],
                     reasons=[dict(pair=pair, reason=why, count=n)
                              for (pair, why), n in self.pairs.most_common(16)],
                     paper_open=len(self.forward.open), paper_closed=self.forward.closed,

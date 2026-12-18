@@ -299,11 +299,41 @@ fn normalized_finite_ema(rows: &[(f64, f64, f64)], tau_secs: f64) -> Option<(f64
         .then_some((weighted_12 / weight_sum, weighted_21 / weight_sum))
 }
 
+type VenueSnapshot = HashMap<String, (shared::TickerData, Option<i64>)>;
+
+/// Both collectors publish the quote and its exact clock under the venue
+/// write lock. Read them under the same venue guard, once per symbol, before
+/// comparing exchanges. The seconds in TickerData cannot distinguish two
+/// updates in the same second.
+fn snapshot_prices(price_map: &PriceMap) -> Vec<(String, VenueSnapshot)> {
+    fn snapshot_venue(
+        tickers: &HashMap<String, shared::TickerData>,
+        source: impl Fn(&str) -> Option<i64>,
+    ) -> VenueSnapshot {
+        let mut quotes = HashMap::with_capacity_and_hasher(tickers.len(), tickers.hasher().clone());
+        for (symbol, ticker) in tickers {
+            quotes.insert(symbol.clone(), (ticker.clone(), source(symbol)));
+        }
+        quotes
+    }
+
+    price_map
+        .iter()
+        .map(|venue| {
+            let name = venue.key();
+            let tickers = venue.value();
+            let quotes = match name.as_str() {
+                "binance" => snapshot_venue(tickers, crate::collector::binance::ticker_source_ms),
+                "kucoin" => snapshot_venue(tickers, crate::collector::kucoin::ticker_source_ms),
+                _ => snapshot_venue(tickers, |_| None),
+            };
+            (name.clone(), quotes)
+        })
+        .collect()
+}
+
 /// Compute spread opportunities from PriceMap.
 /// Called directly by the engine loop — zero serialization/HTTP overhead.
-///
-/// Snapshots the entire DashMap into plain HashMaps first to minimize
-/// lock hold time and avoid blocking WS collector writes.
 pub fn compute_spreads(
     price_map: &PriceMap,
     min_vol_m: f64,
@@ -312,6 +342,9 @@ pub fn compute_spreads(
     use std::sync::atomic::{AtomicI64, Ordering};
     static LAST_DIAG: AtomicI64 = AtomicI64::new(0);
 
+    // Measure freshness after reading the last venue so concurrent updates
+    // included in this snapshot do not appear to come from the future.
+    let snapshot = snapshot_prices(price_map);
     let now_f64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -335,13 +368,6 @@ pub fn compute_spreads(
     let mut cnt_volume: u32 = 0;
     let mut cnt_spread_range: u32 = 0;
     let mut cnt_passed: u32 = 0;
-
-    // Snapshot: take a quick read of each exchange shard into owned HashMaps.
-    // This releases the DashMap refs immediately so collectors are never blocked.
-    let snapshot: Vec<(String, HashMap<String, shared::TickerData>)> = price_map
-        .iter()
-        .map(|entry| (entry.key().clone(), entry.value().clone()))
-        .collect();
 
     let min_v = min_vol_m * 1_000_000.0;
     let ema_map = STRUCTURAL_EMA.get_or_init(|| DashMap::new());
@@ -367,8 +393,8 @@ pub fn compute_spreads(
             let (name_a, map_a) = &snapshot[i];
             let (name_b, map_b) = &snapshot[j];
 
-            for (sym, data_a) in map_a.iter() {
-                let data_b = match map_b.get(sym.as_str()) {
+            for (sym, (data_a, exact_source_ms_a)) in map_a.iter() {
+                let (data_b, exact_source_ms_b) = match map_b.get(sym.as_str()) {
                     Some(d) => d,
                     None => continue,
                 };
@@ -409,18 +435,8 @@ pub fn compute_spreads(
                     continue;
                 }
 
-                let exact_source_ms_a = match name_a.as_str() {
-                    "binance" => crate::collector::binance::ticker_source_ms(sym),
-                    "kucoin" => crate::collector::kucoin::ticker_source_ms(sym),
-                    _ => None,
-                };
-                let exact_source_ms_b = match name_b.as_str() {
-                    "binance" => crate::collector::binance::ticker_source_ms(sym),
-                    "kucoin" => crate::collector::kucoin::ticker_source_ms(sym),
-                    _ => None,
-                };
                 if let (Some(source_ms_a), Some(source_ms_b)) =
-                    (exact_source_ms_a, exact_source_ms_b)
+                    (*exact_source_ms_a, *exact_source_ms_b)
                 {
                     let max_age_ms = (max_stale as i64).saturating_mul(1_000);
                     if !exact_discovery_sources_are_fresh(
@@ -633,7 +649,7 @@ pub fn compute_spreads(
             let total = map.len();
             let fresh = map
                 .values()
-                .filter(|d| {
+                .filter(|(d, _)| {
                     d.bid > 0.0
                         && d.ask > 0.0
                         && (d.last_updated == 0
@@ -828,6 +844,42 @@ mod quality_tests {
             prices.insert(venue.into(), HashMap::from([(pair.into(), quote)]));
         }
         prices
+    }
+
+    #[test]
+    fn snapshot_keeps_each_price_and_its_clock_across_same_second_updates() {
+        let pair = "TESTDISCOVERYCLOCKUSDT";
+        let prices = test_prices(pair, 0.0, 0.0);
+        let publish = |ms, bid: f64| {
+            crate::collector::binance::publish_depth_ticker(
+                &mut prices.get_mut("binance").unwrap(),
+                pair,
+                (bid, 1.0),
+                (bid + 0.01, 1.0),
+                ms,
+            );
+            assert!(crate::collector::kucoin::apply_depth_ticker(
+                &mut prices.get_mut("kucoin").unwrap(),
+                pair,
+                &[(bid + 1.0, 1.0)],
+                &[(bid + 1.01, 1.0)],
+                ms + 10,
+            ));
+        };
+        publish(1_000_100, 100.0);
+        let before = snapshot_prices(&prices);
+        publish(1_000_900, 102.0);
+        let after = snapshot_prices(&prices);
+        for (snapshot, ms, bid) in [(&before, 1_000_100, 100.0), (&after, 1_000_900, 102.0)] {
+            assert_eq!(snapshot.len(), 2);
+            for (name, quotes) in snapshot {
+                let (ticker, source) = &quotes[pair];
+                assert_eq!(ticker.last_updated, 1_000);
+                let kucoin = name == "kucoin";
+                assert_eq!(ticker.bid, if kucoin { bid + 1.0 } else { bid });
+                assert_eq!(*source, Some(if kucoin { ms + 10 } else { ms }));
+            }
+        }
     }
 
     fn positive_history(
