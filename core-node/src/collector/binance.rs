@@ -1201,6 +1201,14 @@ async fn run_dynamic_l2_depth_stream(
     last_planned_rotation: std::sync::Arc<tokio::sync::Mutex<std::time::Instant>>,
 ) {
     let mut backoff = Duration::from_secs(1);
+    // The 30 s reporting window spans planned 25 s rotations and reconnects.
+    // Backlog detection still starts fresh for each socket.
+    let mut report_at = std::time::Instant::now();
+    let mut received = 0u64;
+    let mut accepted = 0u64;
+    let mut stale = 0u64;
+    let mut invalid = 0u64;
+    let mut last_lag_ms = 0i64;
 
     loop {
         let connection = tokio::time::timeout(
@@ -1232,31 +1240,26 @@ async fn run_dynamic_l2_depth_stream(
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut active = HashMap::new();
         let mut request_id = 1u64;
-        let mut received = 1u64;
-        let mut accepted = 0u64;
-        let mut stale = 0u64;
-        let mut invalid = 0u64;
-        let mut last_lag_ms = 0i64;
         let mut stale_since = None;
         let mut backlog_detected = false;
         let mut planned_rotation = false;
-        let mut report_at = std::time::Instant::now();
+        received += 1;
         if let Ok(data) = serde_json::from_str::<Value>(&first_text) {
             match apply_depth_update(&data, &l2_books, &price_map, &signal) {
                 DepthUpdate::Accepted(lag_ms) => {
-                    accepted = 1;
+                    accepted += 1;
                     last_lag_ms = lag_ms;
                 }
                 DepthUpdate::Stale(lag_ms) => {
-                    stale = 1;
+                    stale += 1;
                     stale_since = Some(std::time::Instant::now());
                     last_lag_ms = lag_ms;
                 }
-                DepthUpdate::Invalid => invalid = 1,
+                DepthUpdate::Invalid => invalid += 1,
                 DepthUpdate::Ignored => {}
             }
         } else {
-            invalid = 1;
+            invalid += 1;
         }
 
         loop {

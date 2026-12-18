@@ -933,7 +933,7 @@ async fn main() -> Result<()> {
                     // Writes to profiles_db since vps-api reads from it
                     // Replay must resolve the scanner's non-blocking 500 ms confirmation rule.
                     // Keep the public API snapshot at one hertz, but retain candidate
-                    // books at 100 ms while they exist. `try_send` and the one-slot
+                    // books at 100 ms while they exist. `try_send` and the bounded
                     // writer queue keep this passive recorder out of the trading path.
                     static LAST_SHADOW: std::sync::atomic::AtomicU64 =
                         std::sync::atomic::AtomicU64::new(0);
@@ -979,9 +979,7 @@ async fn main() -> Result<()> {
                             now_ms as i64,
                             ts.default_fee_rate,
                         ));
-                        if !shadow_rows.is_empty() {
-                            let _ = t_shadow_tx.try_send(shadow_rows);
-                        }
+                        engine::shadow::enqueue(&t_shadow_tx, shadow_rows);
                     }
                     if now_ms.saturating_sub(LAST_SNAP.load(std::sync::atomic::Ordering::Relaxed))
                         > 1000
@@ -1747,6 +1745,7 @@ async fn handle_health(
         .scanner_status
         .iter()
         .map(|entry| (entry.key().clone(), *entry.value()))
+        .chain(engine::shadow::metrics().into_iter().map(|(k, v)| (k.to_string(), v)))
         .collect();
     (
         if healthy {

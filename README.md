@@ -96,9 +96,11 @@ python3 -IsB scripts/arb_results.py --after-id "$BASELINE" \
 
 The desktop process polls once a minute, marks stale results and notifies the logged-in user on the first winning hedge and on completion. When both events are first seen together, it sends one completion notification. The output directory holds the last report and delivery markers. Treat these reports as private trading history.
 
+The shadow writer trims expired rows in each transaction. It accepts up to 12 queued batches without blocking execution. In `/health`, `scanner_status` includes `shadow_written_batches_total`, `shadow_dropped_batches_total` (queue), `shadow_failed_batches_total` (persistence) and `shadow_peak_queued_batches`. The observer counts gaps between recorded batches separately from missing or stale data for individual pairs.
+
 The shadow sampler reserves up to four of the existing 20 recording slots for tracking subsequent quotes. An `outcome_followup` record contains the venue and pair identifiers and the current books. It can value an existing simulated position and cannot start another one. Neither a retained pair nor a recorded quote requests market data or initiates a trade. A gap longer than 750 ms leaves the nomination outcome unresolved.
 
-The `ema_next` and `tight_next` paper variants use a 0.50% minimum spread, 0.10 percentage point EMA deviation and per-leg limit movement capped at 0.05% and 0.025% respectively. Both require two reachable IOC limits on the next recorded quote within 250 ms. A one-sided opportunity is recorded as incomplete because its unwind cost is unknown. These models never update live settings. Changing the engine build or profile resets the research counters while preserving live results.
+The `ema_next` and `tight_next` paper variants use a 0.50% minimum spread, 0.10 percentage point EMA deviation and per-leg limit movement capped at 0.05% and 0.025% respectively. Each venue must supply a new receipt and exchange update within 250 ms. The model tests each limit against that venue’s first new recorded quote. A one-sided opportunity is recorded as incomplete because its unwind cost is unknown. These models never update live settings. Changing the engine build or profile resets the research counters while preserving live results.
 
 ### Clearing history
 

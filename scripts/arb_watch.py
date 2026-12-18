@@ -99,24 +99,42 @@ def trial_event(sample, config):
     return event, "eligible"
 
 
-def check_next_quote(entry, sample, config):
-    """Test reachability at the first subsequent observation, without assuming fills."""
+def check_next_quote(entry, sample, config, first=None):
+    """Keep the first new depth quote on each venue within the same 250 ms window."""
     books = replay.books_for_route(sample, entry["route"])
     now = sample["recorded_ms"]
-    if not books or replay.book_rejection(*books, now, config["max_book_skew_ms"]):
+    elapsed = now - entry["recorded_ms"]
+    if not books or not 0 < elapsed <= 250:
         return "NO_ENTRY_QUOTE"
-    if not 0 < now - entry["recorded_ms"] <= 250:
-        return "NO_ENTRY_QUOTE"
-    hits = 0
-    for book, side, cap in zip(books, (not entry["is_a_higher"], entry["is_a_higher"]),
-                               (entry["entry_a"], entry["entry_b"])):
-        if not book.get("received_ms"):
+    if first is None:
+        first = {}
+    for leg, book, side in zip("ab", books, (not entry["is_a_higher"], entry["is_a_higher"])):
+        if not isinstance(book, dict):
             return "NO_ENTRY_QUOTE"
+        received, updated = book.get("received_ms"), book.get("updated_ms")
+        if not isinstance(received, int) or not isinstance(updated, int):
+            return "NO_ENTRY_QUOTE"
+        if leg in first:
+            # A rolled-back quote cannot price an exit on the confirming row.
+            if received < first[leg][0] or updated < first[leg][1]:
+                return "NO_ENTRY_QUOTE"
+            continue
+        if (received <= entry["recorded_ms"]
+                or received <= entry.get("book_" + leg + "_received_ms", 0)
+                or updated <= entry["book_" + leg + "_updated_ms"]):
+            continue
+        if received > entry["recorded_ms"] + 250 or not replay.valid_book(book, now):
+            return "NO_ENTRY_QUOTE"
+        cap = entry["entry_" + leg]
         quote = replay.quote(book["asks" if side else "bids"], entry["quantity"], side)
-        if quote and (quote["worst"] <= cap * (1 + 1e-12) if side
-                      else quote["worst"] >= cap * (1 - 1e-12)):
-            hits += 1
-    return ("NO_FILL", "ONE_SIDED", "REACHABLE")[hits]
+        hit = quote is not None and (quote["worst"] <= cap * (1 + 1e-12) if side
+                                     else quote["worst"] >= cap * (1 - 1e-12))
+        first[leg] = (received, updated, hit)
+    if len(first) < 2:
+        return "WAIT" if elapsed < 250 else "NO_ENTRY_QUOTE"
+    if abs(first["a"][0] - first["b"][0]) > config["max_book_skew_ms"]:
+        return "NO_ENTRY_QUOTE"
+    return ("NO_FILL", "ONE_SIDED", "REACHABLE")[sum(hit for _, _, hit in first.values())]
 
 
 class Forward:
@@ -158,6 +176,11 @@ class Forward:
     def advance(self, now):
         if now <= self.last:
             return
+        # A scanner pass emits both directions with one timestamp. Only after
+        # that pass finishes can we tell which individual routes disappeared.
+        if self.pending:
+            self.pending = {route: seq for route, seq in self.pending.items()
+                            if seq[-1]["recorded_ms"] == self.last and now - self.last <= 250}
         self.last = now
         for key, pos in list(self.open.items()):
             if pos.get("pending_fill") and now - pos["last"] > 250:
@@ -167,8 +190,6 @@ class Forward:
         if now // 1000 != getattr(self, "pruned", None):
             self.pruned = now // 1000
             self.cooldown = {key: t for key, t in self.cooldown.items() if t > now}
-            self.pending = {key: seq for key, seq in self.pending.items()
-                            if now - seq[-1]["recorded_ms"] <= 250}
 
     def mark(self, sample):
         now = sample["recorded_ms"]
@@ -179,7 +200,9 @@ class Forward:
                 continue
             entry, config = pos["entry"], pos["config"]
             if pos.get("pending_fill"):
-                check = check_next_quote(entry, sample, config)
+                check = check_next_quote(entry, sample, config, pos["first_quotes"])
+                if check == "WAIT":
+                    continue
                 if check != "REACHABLE":
                     self.close(key, now, check)
                     continue
@@ -215,9 +238,7 @@ class Forward:
         key = lane, sp["pair"]
         route = key + (sp["direction"], sample.get("nomination_ms"))
         now = sample["recorded_ms"]
-        for previous in list(self.pending):
-            if previous[:2] == key and previous != route:
-                del self.pending[previous]
+        self.advance(now)
         if event is None or key in self.open or now < self.cooldown.get(key, 0):
             self.pending.pop(route, None)
             return
@@ -234,11 +255,14 @@ class Forward:
         # not a mid-price or a hindsight-picked best entry.
         self.pending.pop(route, None)
         entry = dict(confirmed, entry_a=confirmed["ioc_limit_a"], entry_b=confirmed["ioc_limit_b"])
+        if next_quote:
+            for leg in "ab":
+                entry["book_" + leg + "_received_ms"] = sample["book_" + leg]["received_ms"]
         deadline = now + (config["max_holding_time_ms"] or 3_600_000)
         if entry.get("funding_deadline_ms"):
             deadline = min(deadline, entry["funding_deadline_ms"])
         self.open[key] = dict(entry=entry, config=config, last=now, peak=0.0, deadline=deadline,
-                              pending_fill=next_quote)
+                              pending_fill=next_quote, first_quotes={})
 
 
 class Analysis:
@@ -339,8 +363,19 @@ class Analysis:
             self.started_ms = now
             self.last_profile = config
             self.last_build = row.get("build_sha")
+            self.last_capture_ms = None
+        if not self.last_capture_ms or now > self.last_capture_ms:
+            self.counters["batches"] += 1
+            if self.last_capture_ms:
+                gap = now - self.last_capture_ms
+                self.counters["max_batch_gap_ms"] = max(self.counters["max_batch_gap_ms"], gap)
+                if gap > 250:
+                    self.counters["batch_gaps_gt_250ms"] += 1
+                if gap > 750:
+                    self.counters["batch_gaps_gt_750ms"] += 1
+            self.last_capture_ms = now
         self.counters["sampled"] += 1
-        if self.forward.open:
+        if self.forward.open or self.forward.pending:
             self.forward.mark(row)
         if row.get("capture_reason") == "outcome_followup":
             self.counters["outcome_followup"] += 1

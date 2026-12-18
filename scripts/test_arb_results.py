@@ -37,6 +37,20 @@ class ResultsTests(unittest.TestCase):
             self.assertEqual(alert.call_count, 2)
             self.assertTrue((self.out / "complete").exists())
 
+    def test_missing_books_have_no_net_and_paper_profit_stays_separate(self):
+        now = self.state["as_of_ms"]
+        row = dict(lane="ema_next", pair="ALLOUSDT", entry_ms=now-993, end_ms=now,
+                   outcome="MISSING_BOOKS", entry_gross_pct=0.70567, net_usdt=None)
+        self.state["analysis"]["paper_closed"] = [row, dict(row, lane="tight_next", outcome="TP",
+                                                            net_usdt=0.011)]
+        report = results.render(self.state, now)
+        live, paper = report.split("## Виртуальные сделки")
+        self.assertIn("прибыльных пар 0", live)
+        self.assertNotIn("ALLOUSDT", live)
+        self.assertIn("Ожидается первый снимок", live)
+        self.assertIn("0.7057 | 0.993 | нет оценки выхода более 750 мс | —", paper)
+        self.assertIn("цель | +0.01100000", paper)
+
     def test_failed_notification_retries_and_blocks_completion(self):
         self.state["ledger"].update(wins=2, verified_count=2, first_win_id=14, net_usdt=0.01)
         self.state["goal_met"] = True

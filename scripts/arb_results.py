@@ -63,6 +63,30 @@ CHECKS = {
 }
 
 
+MODEL = {
+    "profile": "Профиль",
+    "no_persistence": "Без фильтра устойчивости",
+    "ema_next": "Обновление обеих бирж, допуск 0,05%",
+    "tight_next": "Обновление обеих бирж, допуск 0,025%",
+}
+
+
+OUTCOME = {
+    "TP": "цель",
+    "HARD_STOP": "стоп",
+    "TRAILING_STOP": "трейлинг-стоп",
+    "TIME_STOP": "лимит времени",
+    "NO_ENTRY_QUOTE": "нет двух обновлений за 250 мс",
+    "ONE_SIDED": "доступна одна сторона",
+    "NO_FILL": "ни одна сторона не доступна",
+    "MISSING_BOOKS": "нет оценки выхода более 750 мс",
+    "NO_DEADLINE_QUOTE": "нет цены на момент выхода",
+    "MISSING_CONFIG": "нет настроек профиля",
+    "INVALID_DATA": "ошибка данных",
+    "OVERLOAD": "пропуск записей",
+}
+
+
 def render(s, now, offline=False):
     live = s["ledger"]
     analysis = s["analysis"]
@@ -86,7 +110,8 @@ def render(s, now, offline=False):
             lines.append(f"| {t['id']} | {t['pair']} | {t['close_reason'] or t['status']} "
                          f"| {t.get('issue', 'проверено')} | {net} |")
     lines += ["", "## Проверка входов на записанных стаканах", "",
-              "Версия движка `" + (analysis.get("build") or "ожидаются данные")[:12] + "`.",
+              ("Версия движка `" + analysis["build"][:12] + "`." if analysis.get("build")
+               else "Ожидается первый снимок движка."),
               f"С {stamp(s['started_ms'])} обработано {counts.get('sampled', 0)} снимков, "
               f"пропущено при перегрузке {counts.get('skipped_overload', 0)}, ошибок {s['data_errors']}.",
               "Счётчики относятся к снимкам. Один сигнал может повторяться много раз. "
@@ -95,6 +120,12 @@ def render(s, now, offline=False):
         lines += ["> Профиль отключён или недоступен.", ""]
     if not done and now - (s["shadow_last_ms"] or s["started_ms"]) > 300_000:
         lines += ["> Свежих снимков нет более пяти минут.", ""]
+    if counts.get("batches", 0) > 1:
+        lines += [f"По всем парам получено {counts['batches']} пакетов. "
+                  f"Пауз между пакетами свыше 250 мс — {counts.get('batch_gaps_gt_250ms', 0)}, "
+                  f"из них свыше 750 мс — {counts.get('batch_gaps_gt_750ms', 0)}. "
+                  f"Самая длинная пауза — {counts['max_batch_gap_ms']} мс. "
+                  "Это интервалы в записи всех пар. Отдельная пара может обновляться реже.", ""]
     reached = counts.get("l1/reached", 0)
     if "l1/below" in counts or reached:
         lines += [f"Из {counts.get('l1/below', 0) + reached} обычных снимков с устойчивой EMA "
@@ -137,19 +168,33 @@ def render(s, now, offline=False):
                   f"Предварительно подходят {counts.get('funding/eligible', 0)}. "
                   "Прибыль от фандинга засчитывается только при сверке реальной сделки."]
     lines += ["", "## Виртуальные сделки", "",
-              "Эти результаты не входят в реальные. Модель без фильтра устойчивости может использовать "
+              "Эти результаты не входят в реальные. Экспериментальные модели могут использовать "
               "оценочные комиссии и неполное расписание фандинга. Разрывы свыше 750 мс исключают оценку выхода.",
               "Две дополнительные модели используют порог спреда 0,50% и отклонение от EMA 0,10 п. п. "
-              "После подтверждения они проверяют обе лимитные цены на следующем снимке не позднее 250 мс. "
+              "После подтверждения они проверяют лимиты по первому обновлению каждой биржи за 250 мс. "
               "Одна доступная сторона означает риск неполного исполнения. Потери при таком исходе неизвестны.",
               "", f"Открыто в модели {analysis['paper_open']}.", ""]
     for lane, results in analysis["paper_totals"].items():
-        name = {"profile": "Профиль", "no_persistence": "Без фильтра устойчивости",
-                "ema_next": "Следующий снимок, проскальзывание до 0,05%",
-                "tight_next": "Следующий снимок, проскальзывание до 0,025%"}.get(lane, lane)
+        name = MODEL.get(lane, lane)
         lines += [f"- {name} — прибыльных {results['wins']}, убыточных {results['losses']}, "
                   f"без оценки {results['incomplete']} (из них одна доступная сторона "
                   f"{results.get('ONE_SIDED', 0)}), итог оценённых {results['net_usdt']:+.8f} USDT."]
+    closed = analysis.get("paper_closed", [])
+    if closed:
+        lines += ["", "### Последние проверки в моделях", "",
+                  "Время сигнала указано по Киеву. Длительность отсчитывается от сигнала до конца проверки. "
+                  "Спред рассчитан по средним ценам на весь объём. Итог оценивается по предельным "
+                  "ценам входа и худшим уровням выхода с комиссиями. Прочерк означает, что итог неизвестен.",
+                  "", "| Сигнал | Пара | Модель | Спред, % | Длительность, с | Исход | Чистыми, USDT |",
+                  "|---|---|---|---:|---:|---|---:|"]
+        for row in reversed(closed[-24:]):
+            net = row["net_usdt"]
+            result = "—" if net is None else f"{net:+.8f}"
+            duration = (row["end_ms"] - row["entry_ms"]) / 1000
+            name = MODEL.get(row["lane"], row["lane"])
+            reason = OUTCOME.get(row["outcome"], row["outcome"])
+            lines.append(f"| {stamp(row['entry_ms'])} | {row['pair']} | {name} | "
+                         f"{row['entry_gross_pct']:.4f} | {duration:.3f} | {reason} | {result} |")
     return "\n".join(lines) + "\n"
 
 

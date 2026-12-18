@@ -1,10 +1,76 @@
 //! Passive, bounded book recording. This module has no order transport or exchange keys.
 use crate::state::{DiagnosticL2Nomination, EngineContext, L2Snapshot};
 use shared::SpreadRow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tokio_rusqlite::{params, Connection};
 
 const MAX_SHADOW_WAL_BYTES: u64 = 512 * 1024 * 1024;
+
+// At 100 ms per batch this absorbs a short disk stall without making
+// discovery wait for SQLite. A sustained overload still sheds observations.
+const QUEUE_BATCHES: usize = 12;
+const RETAIN_ID_SPAN: i64 = 250_000;
+static QUEUE_DROPS: AtomicU64 = AtomicU64::new(0);
+static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
+static BATCHES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static MAX_QUEUED: AtomicU64 = AtomicU64::new(0);
+
+pub fn metrics() -> [(&'static str, u64); 4] {
+    [
+        (
+            "shadow_written_batches_total",
+            BATCHES_WRITTEN.load(Ordering::Relaxed),
+        ),
+        (
+            "shadow_dropped_batches_total",
+            QUEUE_DROPS.load(Ordering::Relaxed),
+        ),
+        (
+            "shadow_failed_batches_total",
+            WRITE_FAILURES.load(Ordering::Relaxed),
+        ),
+        (
+            "shadow_peak_queued_batches",
+            MAX_QUEUED.load(Ordering::Relaxed),
+        ),
+    ]
+}
+
+pub fn enqueue(tx: &mpsc::Sender<Vec<String>>, rows: Vec<String>) {
+    if rows.is_empty() {
+        return;
+    }
+    if tx.try_send(rows).is_err() {
+        QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        MAX_QUEUED.fetch_max(
+            (tx.max_capacity() - tx.capacity()) as u64,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+fn write_batch(
+    db: &mut rusqlite::Connection,
+    rows: Vec<String>,
+    retain_span: i64,
+) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    {
+        let mut insert = tx.prepare_cached("INSERT INTO book_samples(snapshot) VALUES(?)")?;
+        for row in rows {
+            insert.execute(params![row])?;
+        }
+    }
+    // Trim one batch at a time. Deleting thirty batches at once stalled
+    // the writer long enough to lose entire 750 ms observation windows.
+    tx.execute(
+        "DELETE FROM book_samples WHERE id < (SELECT MAX(id) - ? FROM book_samples)",
+        [retain_span],
+    )?;
+    tx.commit()
+}
 
 fn shadow_wal_requires_checkpoint(wal_bytes: u64) -> bool {
     wal_bytes > MAX_SHADOW_WAL_BYTES
@@ -24,9 +90,8 @@ pub async fn start(path: std::path::PathBuf) -> anyhow::Result<mpsc::Sender<Vec<
         Ok(())
     })
     .await?;
-    let (tx, mut rx) = mpsc::channel::<Vec<String>>(1);
+    let (tx, mut rx) = mpsc::channel::<Vec<String>>(QUEUE_BATCHES);
     tokio::spawn(async move {
-        let mut batches = 0u64;
         let mut last_wal_warning: Option<std::time::Instant> = None;
         while let Some(rows) = rx.recv().await {
             let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
@@ -62,21 +127,23 @@ pub async fn start(path: std::path::PathBuf) -> anyhow::Result<mpsc::Sender<Vec<
                             );
                             last_wal_warning = Some(std::time::Instant::now());
                         }
+                        WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                 }
             }
-            batches += 1;
-            let prune = batches % 30 == 0;
-            if let Err(e) = db.call(move |c| {
-                let tx=c.transaction()?;
-                for row in rows {tx.execute("INSERT INTO book_samples(snapshot) VALUES(?)",params![row])?;}
-                // Up to 22 rows / 100 ms: keep more than the 10-minute canary
-                // outcome even with every recording slot occupied. Still a
-                // bounded, lossy recorder, never an unbounded trading-path queue.
-                if prune {tx.execute("DELETE FROM book_samples WHERE id < (SELECT MAX(id)-250000 FROM book_samples)",[])?;}
-                tx.commit()?; Ok(())
-            }).await {tracing::warn!("Shadow recording failed: {e}");}
+            match db
+                .call(move |c| Ok(write_batch(c, rows, RETAIN_ID_SPAN)?))
+                .await
+            {
+                Ok(()) => {
+                    BATCHES_WRITTEN.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!("Shadow recording failed: {e}");
+                }
+            }
         }
     });
     Ok(tx)
@@ -374,6 +441,38 @@ fn capture_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trims_small_batches_atomically_and_preserves_cursor_order() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE book_samples(id INTEGER PRIMARY KEY, snapshot TEXT NOT NULL UNIQUE);",
+        )
+        .unwrap();
+        write_batch(&mut db, vec!["a".into(), "b".into()], 2).unwrap();
+        write_batch(&mut db, vec!["c".into(), "d".into()], 2).unwrap();
+        assert!(write_batch(&mut db, vec!["e".into(), "d".into()], 2).is_err());
+        let snapshot = db.query_row(
+            "SELECT group_concat(id || snapshot, ',') FROM (SELECT * FROM book_samples ORDER BY id)",
+            [],
+            |row| row.get::<_, String>(0),
+        ).unwrap();
+        assert_eq!(snapshot, "2b,3c,4d");
+    }
+
+    #[test]
+    fn bounded_recorder_does_not_wait_for_busy_writer_or_drop_earlier_batches() {
+        let (tx, mut rx) = mpsc::channel(QUEUE_BATCHES);
+        enqueue(&tx, vec![]);
+        for i in 0..=QUEUE_BATCHES {
+            enqueue(&tx, vec![i.to_string()]);
+        }
+        assert_eq!(tx.capacity(), 0);
+        for i in 0..QUEUE_BATCHES {
+            assert_eq!(rx.try_recv().unwrap(), vec![i.to_string()]);
+        }
+        assert!(rx.try_recv().is_err());
+    }
 
     fn row() -> SpreadRow {
         SpreadRow {

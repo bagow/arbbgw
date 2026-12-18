@@ -67,6 +67,19 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(a.counters["outcome_followup"], 1)
         self.assertFalse(a.forward.pending)
 
+    def test_global_gap_counts_use_distinct_batches_and_reset_with_build(self):
+        analysis = watch.Analysis()
+        base = self.samples[0]
+        for offset in (0, 0, 250, 501, 501, 1252):
+            analysis.sample(dict(base, recorded_ms=base["recorded_ms"] + offset), self.profile)
+        self.assertEqual(analysis.counters["batches"], 4)
+        self.assertEqual(analysis.counters["batch_gaps_gt_250ms"], 2)
+        self.assertEqual(analysis.counters["batch_gaps_gt_750ms"], 1)
+        self.assertEqual(analysis.counters["max_batch_gap_ms"], 751)
+        analysis.sample(dict(base, build_sha="next"), self.profile)
+        self.assertEqual(analysis.counters["batches"], 1)
+        self.assertEqual(analysis.counters["max_batch_gap_ms"], 0)
+
     def test_build_change_removes_preceding_research_outcomes(self):
         a = watch.Analysis()
         for row in self.samples[:6]:
@@ -102,6 +115,93 @@ class MonitorTests(unittest.TestCase):
                 if kind != "both":
                     self.assertEqual(totals["ONE_SIDED" if kind == "one" else "NO_ENTRY_QUOTE"], 1)
                     self.assertEqual(totals["net_usdt"], 0)
+
+    def test_opposite_funding_row_does_not_cancel_ema_confirmation(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                a = watch.Analysis()
+                for n, row in enumerate(copy.deepcopy(self.samples[:6])):
+                    row.update(capture_reason="discovery", nomination_ms=None)
+                    row["spread"].update(has_structural_spread=True)
+                    reverse = dict(row, spread=dict(row["spread"], direction="kucoin>binance",
+                                                    spread=-1.1))
+                    # Two rows of one pass can arrive in either order. If only
+                    # the other direction was seen in a pass, restart the run.
+                    batch = [reverse] if missing and n == 3 else [row, reverse]
+                    if n % 2:
+                        batch.reverse()
+                    for observation in batch:
+                        a.sample(observation, self.profile)
+                for lane in ("profile", "no_persistence", "ema_next", "tight_next"):
+                    self.assertEqual((lane, "TESTUSDT") in a.forward.open, not missing)
+
+    def next_quote_analysis(self):
+        a = watch.Analysis()
+        for row in self.samples:
+            row["capture_reason"] = "discovery"
+        for row in self.samples[:6]:
+            a.sample(row, self.profile)
+        return a
+
+    def test_unchanged_book_clocks_cannot_produce_a_fill_or_a_win(self):
+        for clock in ("updated_ms", "received_ms"):
+            with self.subTest(clock=clock):
+                a = self.next_quote_analysis()
+                for tick in (6, 7):
+                    row = copy.deepcopy(self.samples[tick])
+                    row["book_a"][clock] = self.samples[5]["book_a"][clock]
+                    if tick == 7:
+                        row["recorded_ms"] = self.samples[5]["recorded_ms"] + 250
+                        row["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+                    a.sample(row, self.profile)
+                    if tick == 6:
+                        self.assertTrue(a.forward.open["ema_next", "TESTUSDT"]["pending_fill"])
+                for lane in ("ema_next", "tight_next"):
+                    totals = a.forward.totals[lane]
+                    self.assertEqual(totals["NO_ENTRY_QUOTE"], 1)
+                    self.assertNotIn("ONE_SIDED", totals)
+                    self.assertEqual(totals["wins"], 0)
+
+    def test_first_update_per_venue_is_binding_even_if_price_improves(self):
+        a = self.next_quote_analysis()
+        first = copy.deepcopy(self.samples[6])
+        first["book_b"] = self.samples[5]["book_b"]
+        first["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+        a.sample(first, self.profile)
+        self.assertTrue(a.forward.open["ema_next", "TESTUSDT"]["pending_fill"])
+        # A has recovered by the time B first updates. A's initial miss stands.
+        a.sample(self.samples[7], self.profile)
+        for lane in ("ema_next", "tight_next"):
+            totals = a.forward.totals[lane]
+            self.assertEqual(totals["ONE_SIDED"], 1)
+            self.assertEqual(totals["wins"], 0)
+
+    def test_separate_venue_updates_can_complete_at_250_ms(self):
+        a = self.next_quote_analysis()
+        first = copy.deepcopy(self.samples[6])
+        first["book_b"] = self.samples[5]["book_b"]
+        a.sample(first, self.profile)
+        second = copy.deepcopy(self.samples[7])
+        second["book_a"] = first["book_a"]
+        second["recorded_ms"] = self.samples[5]["recorded_ms"] + 250
+        second["book_b"]["received_ms"] = second["recorded_ms"]
+        a.sample(second, self.profile)
+        for lane in ("ema_next", "tight_next"):
+            self.assertFalse(a.forward.open[lane, "TESTUSDT"]["pending_fill"])
+
+    def test_book_regression_during_confirmation_cannot_price_a_profit(self):
+        a = self.next_quote_analysis()
+        first = copy.deepcopy(self.samples[6])
+        first["book_b"] = self.samples[5]["book_b"]
+        a.sample(first, self.profile)
+        second = copy.deepcopy(self.samples[7])
+        second["book_a"]["updated_ms"] = self.samples[5]["book_a"]["updated_ms"]
+        second["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+        a.sample(second, self.profile)
+        for lane in ("ema_next", "tight_next"):
+            totals = a.forward.totals[lane]
+            self.assertEqual(totals["NO_ENTRY_QUOTE"], 1)
+            self.assertEqual(totals["wins"], 0)
 
     def test_rejection_profile_change_or_build_change_restarts_clock(self):
         for kind in ("profile", "build", "stale", "spread", "volume"):
