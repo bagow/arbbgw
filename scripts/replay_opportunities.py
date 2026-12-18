@@ -10,6 +10,7 @@ import json
 import math
 from pathlib import Path
 import sqlite3
+import sys
 
 
 SCALE = 100_000_000
@@ -130,14 +131,29 @@ def lot_size(notional, price, step_a, step_b, tolerance_pct, price_b=None):
 
 
 def bounded_ioc_price(worst, buy, movement_pct, tick):
-    """Mirror entry_ioc_limit and orders::bounded_price before dispatch."""
-    if not finite_positive(tick):
+    """Mirror the reachable rounded limit and the adapter's second rounding."""
+    if not finite_positive(worst) or not finite_positive(tick):
+        return None
+    if not math.isfinite(movement_pct) or movement_pct < 0:
         return None
     raw = worst * (1 + (movement_pct if buy else -movement_pct) / 100)
-    if not finite_positive(raw):
+    if not finite_positive(raw) or not math.isfinite(raw / tick):
         return None
-    steps = math.floor(raw / tick + 1e-10) if buy else math.ceil(raw / tick - 1e-10)
-    return steps * tick if steps > 0 else None
+
+    def bounded(price):
+        steps = math.floor(price / tick + 1e-10) if buy else math.ceil(price / tick - 1e-10)
+        return steps * tick
+
+    limit = bounded(raw)
+    low, high = (worst, raw) if buy else (raw, worst)
+    epsilon = min(4 * sys.float_info.epsilon * worst, tick * 1e-6)
+    scale = 1 if tick >= 1 else 100_000_000
+    if (not finite_positive(limit) or not low - epsilon <= limit <= high + epsilon
+            or not math.isfinite(limit / tick) or bounded(limit) != limit
+            or not math.isfinite(limit * scale)
+            or abs(round(limit * scale) / scale - limit) > epsilon):
+        return None
+    return limit
 
 
 def break_even_pct(fee_a, fee_b):
@@ -496,12 +512,10 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
 
     # Apply the managed entry checks to the same snapshot. Actual fills may
     # differ from the displayed VWAP, but must respect both rounded limits.
-    limit_a = limit_b = limit_gross = limit_stop_net = None
-    limit_rejection = None
-    if budget_pass:
-        half = min(budget / 2, profile["slippage_percent"])
-        limit_a = bounded_ioc_price(entry_a["worst"], not short_a, half, spec_a.get("price_tick"))
-        limit_b = bounded_ioc_price(entry_b["worst"], short_a, half, spec_b.get("price_tick"))
+    def check_limits(movement):
+        limit_a = bounded_ioc_price(entry_a["worst"], not short_a, movement, spec_a.get("price_tick"))
+        limit_b = bounded_ioc_price(entry_b["worst"], short_a, movement, spec_b.get("price_tick"))
+        limit_gross = limit_stop_net = limit_rejection = None
         if limit_a is None or limit_b is None:
             limit_rejection = "ioc_price"
         elif not valid_volumes(limit_a, limit_b):
@@ -524,6 +538,22 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
                 limit_rejection = "ioc_entry_budget"
             if stop > 0 and not hard_stop_entry_is_compatible(limit_stop_net, stop, 0.0):
                 limit_rejection = "ioc_hard_stop"
+        return limit_rejection, limit_a, limit_b, limit_gross, limit_stop_net, movement
+
+    limit_a = limit_b = limit_gross = limit_stop_net = limit_movement = None
+    limit_rejection = None
+    if budget_pass:
+        # Match managed::fit_entry_limits. Preserve the original prices and
+        # reason for diagnostics when even the tightest pair of caps fails.
+        half = min(budget / 2, profile["slippage_percent"])
+        selected = check_limits(half)
+        if selected[0] and half > 0:
+            for scale in (0.5, 0.25, 0.0):
+                tighter = check_limits(half * scale)
+                if tighter[0] is None:
+                    selected = tighter
+                    break
+        limit_rejection, limit_a, limit_b, limit_gross, limit_stop_net, limit_movement = selected
     if not diagnostic and limit_rejection:
         return None, limit_rejection
 
@@ -540,6 +570,9 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
         "crossing_cost_pct": crossing,
         "initial_liquidation_net_pct": initial_net,
         "initial_stop_net_pct": initial_stop_net,
+        "ioc_limit_a": limit_a,
+        "ioc_limit_b": limit_b,
+        "ioc_movement_pct": limit_movement,
         "ioc_limit_spread_pct": limit_gross,
         "ioc_stop_net_pct": limit_stop_net,
     }

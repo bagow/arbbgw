@@ -53,50 +53,108 @@ pub fn cached_info(ctx: &EngineContext, exchange: &str, pair: &str) -> Option<Fu
         .and_then(|info| valid_cached_timestamp(info.value(), now).map(|_| info.value().clone()))
 }
 
-/// Decide whether a public funding observation should consume scarce L2 and
-/// private-preflight capacity. A distant settlement only needs a cheap
-/// schedule refresh every five minutes. Continuous warming starts one refresh
-/// interval before the actual entry window so phase alignment cannot miss it.
-pub fn capture_watch_due(
+/// A clock probe needs public HTTP only. Keep leverage, open-order and depth
+/// requests out of this lane until the two settlements are actually close.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureWatch {
+    Idle,
+    Probe,
+    Near,
+}
+
+pub fn capture_watch(
     ctx: &EngineContext,
     exchange_a: &str,
     exchange_b: &str,
     pair: &str,
     max_holding_ms: i64,
-) -> bool {
-    let now = now_ms();
-    let read = |exchange: &str| {
-        ctx.funding_rates
-            .get(&cache_key(exchange, pair))
-            .map(|info| info.value().clone())
-    };
-    let Some((info_a, info_b)) = read(exchange_a).zip(read(exchange_b)) else {
-        return true;
-    };
-    if [info_a.fetched_at, info_b.fetched_at]
-        .iter()
-        .any(|stamp| now < *stamp || now - *stamp >= CAPTURE_SCHEDULE_REFRESH_MS)
-    {
-        return true;
-    }
-    if info_a.next_ts <= now
-        || info_b.next_ts <= now
-        || info_a.next_ts.abs_diff(info_b.next_ts)
-            > CAPTURE_MAX_SETTLEMENT_SKEW_MS as u64
-    {
-        return false;
-    }
-    // Keep the watch and capture gates consistent for unlimited holding time.
+    now: i64,
+) -> CaptureWatch {
     let entry_lead = if max_holding_ms == 0 {
         CAPTURE_MAX_LEAD_MS
     } else {
         CAPTURE_MAX_LEAD_MS.min(max_holding_ms.saturating_sub(CAPTURE_EXIT_DELAY_MS))
     };
     if entry_lead <= CAPTURE_MIN_LEAD_MS {
-        return false;
+        return CaptureWatch::Idle;
     }
-    let settlement = info_a.next_ts.max(info_b.next_ts);
-    settlement <= now + entry_lead + CAPTURE_SCHEDULE_REFRESH_MS
+    let read = |exchange: &str| {
+        ctx.funding_rates
+            .get(&cache_key(exchange, pair))
+            .map(|info| info.value().clone())
+    };
+    let Some((a, b)) = read(exchange_a).zip(read(exchange_b)) else {
+        return CaptureWatch::Probe;
+    };
+    if [a.fetched_at, b.fetched_at].into_iter()
+        .any(|t| t > now || now.saturating_sub(t) >= CAPTURE_SCHEDULE_REFRESH_MS)
+        || a.next_ts.min(b.next_ts) <= now
+    {
+        return CaptureWatch::Probe;
+    }
+    if a.next_ts.abs_diff(b.next_ts) > CAPTURE_MAX_SETTLEMENT_SKEW_MS as u64
+        || a.next_ts.min(b.next_ts) <= now + CAPTURE_MIN_LEAD_MS
+        || a.next_ts.max(b.next_ts) > now + entry_lead + CACHE_TTL_MS
+    {
+        return CaptureWatch::Idle;
+    }
+    if valid_cached_timestamp(&a, now).is_none() || valid_cached_timestamp(&b, now).is_none() {
+        return CaptureWatch::Probe;
+    }
+    CaptureWatch::Near
+}
+
+/// At most one public pair request per second and two concurrent pairs.
+/// Per-route retry suppression lets the next venue pair use the following slot.
+#[derive(Default)]
+pub struct ScheduleProbes {
+    last_ms: Option<i64>,
+    attempts: std::collections::HashMap<String, i64>,
+    slots: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+}
+
+impl ScheduleProbes {
+    fn reserve(&mut self, key: String, now: i64) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if self.last_ms.is_some_and(|t| now.saturating_sub(t) < 1_000)
+            || self.attempts.get(&key).is_some_and(|t| now.saturating_sub(*t) < 5_000)
+        {
+            return None;
+        }
+        let permit = self.slots.get_or_insert_with(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(2))
+        }).clone().try_acquire_owned().ok()?;
+        self.last_ms = Some(now);
+        self.attempts.retain(|_, t| now.saturating_sub(*t) < 5_000);
+        self.attempts.insert(key, now);
+        Some(permit)
+    }
+
+    pub fn schedule(
+        &mut self,
+        row: &shared::SpreadRow,
+        http: &Client,
+        ctx: &std::sync::Arc<EngineContext>,
+        now: i64,
+    ) -> bool {
+        let key = format!("{}:{}:{}", row.pair, row.exchange_a, row.exchange_b);
+        let Some(permit) = self.reserve(key, now) else { return false; };
+        let (http, ctx) = (http.clone(), ctx.clone());
+        let (pair, a, b) = (row.pair.clone(), row.exchange_a.clone(), row.exchange_b.clone());
+        tokio::spawn(async move {
+            let _slot = permit;
+            let (left, right) = tokio::join!(
+                next(&http, &a, &pair, &ctx),
+                next(&http, &b, &pair, &ctx),
+            );
+            let metric = if left.is_ok() && right.is_ok() {
+                "funding_probes_ready_total"
+            } else {
+                "funding_probes_failed_total"
+            };
+            *ctx.scanner_status.entry(metric.to_string()).or_insert(0) += 1;
+        });
+        true
+    }
 }
 
 pub fn deadline(next_a: i64, next_b: i64, now: i64, min_runway_ms: i64) -> Option<i64> {
@@ -144,7 +202,7 @@ fn rate(value: &Value, key: &str) -> Option<f64> {
         .filter(|rate: &f64| rate.is_finite() && rate.abs() <= 0.1)
 }
 
-fn kucoin_current_cycle_rate(data: &Value) -> Option<f64> {
+pub(crate) fn kucoin_current_cycle_rate(data: &Value) -> Option<f64> {
     // Verified against the live API (2026-12-15): for period=1
     // `fundingFeeRate` is the rate charged at the upcoming settlement
     // (`lastTimeFundingRate` is the previous settled one), and
@@ -185,14 +243,20 @@ async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> anyhow::Result
         }
         _ => anyhow::bail!("Unsupported funding schedule"),
     };
-    let v: Value = http
+    if exchange == "binance" {
+        super::exchanges::binance::check_before_binance_rest().map_err(anyhow::Error::msg)?;
+    }
+    let response = http
         .get(url)
         .timeout(std::time::Duration::from_secs(3))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    if exchange == "binance" {
+        super::exchanges::binance::record_binance_response(
+            response.status().as_u16(), response.headers(),
+        );
+    }
+    let v: Value = response.error_for_status()?.json().await?;
     let (timestamp, funding_rate) = match exchange {
         "binance" => {
             anyhow::ensure!(
@@ -369,10 +433,14 @@ mod tests {
                 },
             );
         }
-        assert!(capture_watch_due(&ctx, "binance", "kucoin", "TESTUSDT", 0));
-        assert!(!capture_watch_due(
-            &ctx, "binance", "kucoin", "TESTUSDT", 90_000
-        ));
+        let watch = |hold, at| capture_watch(&ctx, "binance", "kucoin", "TESTUSDT", hold, at);
+        assert_eq!(watch(0, now), CaptureWatch::Near);
+        assert_eq!(watch(90_000, now), CaptureWatch::Idle);
+        assert_eq!(watch(0, now + 31_000), CaptureWatch::Probe);
+        assert_eq!(watch(0, now + 180_000), CaptureWatch::Idle);
+        assert_eq!(watch(0, now + 240_000), CaptureWatch::Probe);
+        ctx.funding_rates.get_mut("kucoin:TESTUSDT").unwrap().next_ts += 60_001;
+        assert_eq!(watch(0, now), CaptureWatch::Idle);
     }
 
     #[test]
@@ -389,22 +457,24 @@ mod tests {
                 },
             );
         }
-        assert!(!capture_watch_due(
-            &ctx,
-            "binance",
-            "kucoin",
-            "TESTUSDT",
-            600_000,
-        ));
+        let watch = || capture_watch(&ctx, "binance", "kucoin", "TESTUSDT", 600_000, now);
+        assert_eq!(watch(), CaptureWatch::Idle);
         for mut info in ctx.funding_rates.iter_mut() {
             info.fetched_at = now - CAPTURE_SCHEDULE_REFRESH_MS;
         }
-        assert!(capture_watch_due(
-            &ctx,
-            "binance",
-            "kucoin",
-            "TESTUSDT",
-            600_000,
-        ));
+        assert_eq!(watch(), CaptureWatch::Probe);
+    }
+
+    #[test]
+    fn public_probes_bound_concurrency_and_skip_recent_failures() {
+        let mut probes = ScheduleProbes::default();
+        let a = probes.reserve("a".into(), 0).unwrap();
+        assert!(probes.reserve("b".into(), 999).is_none());
+        assert!(probes.reserve("a".into(), 1000).is_none());
+        let _b = probes.reserve("b".into(), 1000).unwrap();
+        assert!(probes.reserve("c".into(), 2000).is_none());
+        drop(a);
+        assert!(probes.reserve("c".into(), 2000).is_some());
+        assert!(probes.reserve("a".into(), 5000).is_some());
     }
 }

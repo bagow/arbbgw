@@ -5,9 +5,10 @@ use futures_util::{stream::FuturesUnordered, SinkExt, StreamExt};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_tungstenite::{client_async_tls, tungstenite::Message};
 use tracing::{error, info, warn};
 
@@ -41,6 +42,7 @@ const MIN_DYNAMIC_ROTATION_STAGGER_SECS: u64 = 10;
 // the deduplicated symbol set actually changes.
 const DYNAMIC_DEPTH_REFRESH_MS: u64 = 2;
 const DYNAMIC_DEPTH_RETENTION_SECS: u64 = 30;
+const DYNAMIC_DEPTH_HANDOFF_GRACE: Duration = Duration::from_secs(1);
 const MAX_BASELINE_DEPTH_BACKLOG_MS: i64 = 5_000;
 const MAX_BASELINE_CONSECUTIVE_STALE_DEPTH: u32 = 10;
 // A stale frame is always dropped by apply_depth_update's 750 ms execution
@@ -125,6 +127,27 @@ pub(crate) fn publish_depth_ticker(
         ticker.last_updated = (source_ms / 1_000) as u64;
         record_ticker_source_ms(pair, source_ms);
     }
+}
+
+/// All full-book writers, including REST prewarm, share the same ordering
+/// check. The ticker has a separate source clock because L1 may be newer.
+pub(crate) fn publish_depth_book(
+    books: &L2OrderbookMap,
+    prices: &PriceMap,
+    pair: &str,
+    book: L2Snapshot,
+) -> bool {
+    let (Some(&bid), Some(&ask)) = (book.bids.first(), book.asks.first()) else {
+        return false;
+    };
+    let source_ms = book.updated_ms;
+    if !crate::state::store_newer_book(books, format!("binance:{pair}"), book) {
+        return false;
+    }
+    if let Some(mut venue) = prices.get_mut("binance") {
+        publish_depth_ticker(&mut venue, pair, bid, ask, source_ms);
+    }
+    true
 }
 
 pub fn health_rest_fallback_metrics() -> (u64, u64) {
@@ -681,29 +704,9 @@ async fn run_l2_health_fallback(
                 {
                     HEALTH_REST_FALLBACK_SUCCESS.fetch_add(1, Ordering::Relaxed);
                 }
-                if l2_books
-                    .get(key)
-                    .map(|existing| existing.updated_ms >= book.updated_ms)
-                    .unwrap_or(false)
-                {
-                    continue;
+                if publish_depth_book(&l2_books, &price_map, "BTCUSDT", book) {
+                    signal.notify_one();
                 }
-                if let (Some(bid), Some(ask), Some(mut venue)) = (
-                    book.bids.first(),
-                    book.asks.first(),
-                    price_map.get_mut("binance"),
-                ) {
-                    if let Some(ticker) = venue.get_mut("BTCUSDT") {
-                        ticker.bid = bid.0;
-                        ticker.ask = ask.0;
-                        ticker.price = (bid.0 + ask.0) / 2.0;
-                        ticker.bid_size = bid.0 * bid.1;
-                        ticker.ask_size = ask.0 * ask.1;
-                        ticker.last_updated = (book.updated_ms / 1000) as u64;
-                    }
-                }
-                l2_books.insert(key.to_string(), book);
-                signal.notify_one();
             }
             Err(error) => {
                 HEALTH_REST_FALLBACK_FAILURE.fetch_add(1, Ordering::Relaxed);
@@ -1135,6 +1138,57 @@ async fn run_l2_depth_stream(
     }
 }
 
+/// Protect wanted subscriptions before assigning free capacity. The normal
+/// warm retention outlasts a dynamic socket, so under pressure we must retire
+/// the oldest idle books first or a new candidate can wait a full rotation.
+fn dynamic_subscription_changes(
+    active: &mut HashMap<String, Instant>,
+    wanted: Vec<String>,
+    now: Instant,
+) -> (Vec<String>, Vec<String>) {
+    let mut missing = Vec::new();
+    for symbol in wanted {
+        // The socket itself subscribes to this stream at connection time.
+        if symbol == "BTCUSDT" {
+            continue;
+        }
+        if let Some(last_seen) = active.get_mut(&symbol) {
+            *last_seen = now;
+        } else {
+            missing.push(symbol);
+        }
+    }
+
+    let need = (active.len() + missing.len()).saturating_sub(MAX_DYNAMIC_DEPTH_SYMBOLS);
+    let mut idle: Vec<_> = active
+        .iter()
+        .filter_map(|(symbol, last_seen)| {
+            let age = now.saturating_duration_since(*last_seen);
+            (age > Duration::from_secs(DYNAMIC_DEPTH_RETENTION_SECS)
+                || (need > 0 && age >= DYNAMIC_DEPTH_HANDOFF_GRACE))
+                .then_some((*last_seen, symbol))
+        })
+        .collect();
+    idle.sort_unstable();
+    let retired: Vec<_> = idle
+        .into_iter()
+        .enumerate()
+        .take_while(|(idx, (last_seen, _))| {
+            *idx < need || now.saturating_duration_since(*last_seen)
+                > Duration::from_secs(DYNAMIC_DEPTH_RETENTION_SECS)
+        })
+        .map(|(_, (_, symbol))| symbol.clone())
+        .collect();
+    for symbol in &retired {
+        active.remove(symbol);
+    }
+    missing.truncate(MAX_DYNAMIC_DEPTH_SYMBOLS.saturating_sub(active.len()));
+    for symbol in &missing {
+        active.insert(symbol.clone(), now);
+    }
+    (missing, retired)
+}
+
 /// A dedicated low-volume connection follows short-lived discovery candidates.
 /// Rebuilding the baseline combined streams is intentionally avoided: doing that
 /// creates multi-second gaps and used to miss opportunities that vanished before
@@ -1176,8 +1230,7 @@ async fn run_dynamic_l2_depth_stream(
         let session_start = std::time::Instant::now();
         let mut refresh = tokio::time::interval(Duration::from_millis(DYNAMIC_DEPTH_REFRESH_MS));
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut active: std::collections::HashMap<String, std::time::Instant> =
-            std::collections::HashMap::new();
+        let mut active = HashMap::new();
         let mut request_id = 1u64;
         let mut received = 1u64;
         let mut accepted = 0u64;
@@ -1226,35 +1279,28 @@ async fn run_dynamic_l2_depth_stream(
                         .collect();
                     wanted.sort_unstable();
                     wanted.dedup();
-                    // Refresh every still-wanted active symbol before admitting
-                    // new ones. Truncating first would let an alphabetical cutoff
-                    // silently expire an owned-position or candidate book that is
-                    // still wanted.
-                    for symbol in &wanted {
-                        if let Some(last_seen) = active.get_mut(symbol) {
-                            *last_seen = now;
-                        }
-                    }
+                    let (added, expired) = dynamic_subscription_changes(&mut active, wanted, now);
 
-                    let mut added = Vec::new();
-                    for symbol in wanted {
-                        if active.len() >= MAX_DYNAMIC_DEPTH_SYMBOLS {
+                    if !expired.is_empty() {
+                        let params: Vec<String> = expired
+                            .iter()
+                            .map(|symbol| format!("{}@depth5@{}ms", symbol.to_lowercase(), DYNAMIC_DEPTH_UPDATE_INTERVAL_MS))
+                            .collect();
+                        let request = serde_json::json!({"method":"UNSUBSCRIBE","params":params,"id":request_id});
+                        request_id += 1;
+                        if let Err(error) = ws.send(Message::Text(request.to_string())).await {
+                            warn!("[binance_l2_dynamic] Unsubscribe failed: {}", error);
                             break;
                         }
-                        if !active.contains_key(&symbol) {
-                            active.insert(symbol.clone(), now);
-                            added.push(symbol);
-                        }
+                        // A second lane or REST may own a newer snapshot.
+                        // Leave it in the shared cache to expire by timestamp.
+                        info!(
+                            "[binance_l2_dynamic] Unsubscribed {} expired candidates [{}] (active={})",
+                            expired.len(),
+                            expired.join(","),
+                            active.len(),
+                        );
                     }
-
-                    let expired: Vec<String> = active
-                        .iter()
-                        .filter(|(_, last_seen)| {
-                            now.duration_since(**last_seen)
-                                > Duration::from_secs(DYNAMIC_DEPTH_RETENTION_SECS)
-                        })
-                        .map(|(symbol, _)| symbol.clone())
-                        .collect();
 
                     if !added.is_empty() {
                         let params: Vec<String> = added
@@ -1271,29 +1317,6 @@ async fn run_dynamic_l2_depth_stream(
                             "[binance_l2_dynamic] Subscribed {} candidates [{}] (active={})",
                             added.len(),
                             added.join(","),
-                            active.len(),
-                        );
-                    }
-
-                    if !expired.is_empty() {
-                        let params: Vec<String> = expired
-                            .iter()
-                            .map(|symbol| format!("{}@depth5@{}ms", symbol.to_lowercase(), DYNAMIC_DEPTH_UPDATE_INTERVAL_MS))
-                            .collect();
-                        let request = serde_json::json!({"method":"UNSUBSCRIBE","params":params,"id":request_id});
-                        request_id += 1;
-                        if let Err(error) = ws.send(Message::Text(request.to_string())).await {
-                            warn!("[binance_l2_dynamic] Unsubscribe failed: {}", error);
-                            break;
-                        }
-                        for symbol in &expired {
-                            active.remove(symbol);
-                            l2_books.remove(&format!("binance:{}", symbol));
-                        }
-                        info!(
-                            "[binance_l2_dynamic] Unsubscribed {} expired candidates [{}] (active={})",
-                            expired.len(),
-                            expired.join(","),
                             active.len(),
                         );
                     }
@@ -1432,36 +1455,34 @@ fn apply_depth_update(
     if asks.is_empty() {
         asks = parse_levels(depth_data, "a");
     }
-    if bids.is_empty() || asks.is_empty() || bids[0].0 >= asks[0].0 {
+    if bids.is_empty()
+        || asks.is_empty()
+        || bids[0].0 >= asks[0].0
+        || bids.windows(2).any(|p| p[0].0 <= p[1].0)
+        || asks.windows(2).any(|p| p[0].0 >= p[1].0)
+    {
         return DepthUpdate::Invalid;
     }
 
     let received_ms = crate::engine::utils::now_ms();
     let exchange_ms = depth_data["E"].as_i64().unwrap_or(0);
-    let lag_ms = received_ms - exchange_ms;
+    let lag_ms = received_ms.saturating_sub(exchange_ms);
     if !(0..=750).contains(&lag_ms) || depth_data["st"].as_i64() == Some(2) {
         return DepthUpdate::Stale(lag_ms);
     }
-    if l2_books
-        .get(&format!("binance:{}", symbol))
-        .map(|book| book.updated_ms >= exchange_ms)
-        .unwrap_or(false)
-    {
-        return DepthUpdate::Ignored;
-    }
-
-    if let Some(mut venue) = prices.get_mut("binance") {
-        publish_depth_ticker(&mut venue, &symbol, bids[0], asks[0], exchange_ms);
-    }
-    l2_books.insert(
-        format!("binance:{}", symbol),
+    if !publish_depth_book(
+        l2_books,
+        prices,
+        &symbol,
         L2Snapshot {
             bids,
             asks,
             updated_ms: exchange_ms,
             received_ms,
         },
-    );
+    ) {
+        return DepthUpdate::Ignored;
+    }
     signal.notify_one();
     DepthUpdate::Accepted(lag_ms)
 }
@@ -1538,6 +1559,35 @@ mod tests {
     fn baseline_depth_fits_one_connection() {
         assert!(!FALLBACK_DEPTH_SYMBOLS.is_empty());
         assert!(FALLBACK_DEPTH_SYMBOLS.len() <= DEPTH_STREAMS_PER_CONNECTION);
+    }
+
+    #[test]
+    fn full_dynamic_lane_recycles_only_the_oldest_idle_subscription() {
+        let now = Instant::now();
+        let mut active: HashMap<_, _> = (0..MAX_DYNAMIC_DEPTH_SYMBOLS)
+            .map(|idx| (format!("SYM{idx}USDT"), now - Duration::from_secs(2)))
+            .collect();
+        active.insert("SYM0USDT".into(), now - Duration::from_secs(9));
+        active.insert("SYM1USDT".into(), now - Duration::from_secs(8));
+        let (added, removed) = dynamic_subscription_changes(
+            &mut active,
+            vec!["BTCUSDT".into(), "NEWUSDT".into(), "SYM0USDT".into()],
+            now,
+        );
+        assert_eq!(removed, vec!["SYM1USDT"]);
+        assert_eq!(added, vec!["NEWUSDT"]);
+        assert!(active.contains_key("SYM0USDT"));
+        assert_eq!(active.len(), MAX_DYNAMIC_DEPTH_SYMBOLS);
+
+        // A brief gap during the wanted-set handoff must not cause churn.
+        active.values_mut().for_each(|stamp| *stamp = now);
+        let (added, removed) = dynamic_subscription_changes(
+            &mut active,
+            vec!["NEXTUSDT".into()],
+            now + Duration::from_millis(20),
+        );
+        assert!(added.is_empty() && removed.is_empty());
+        assert_eq!(active.len(), MAX_DYNAMIC_DEPTH_SYMBOLS);
     }
 
     #[test]
@@ -1722,6 +1772,39 @@ mod tests {
         assert_eq!(ticker.vol, 9_000_000.0);
         assert_eq!(ticker.bid_size, 20.0);
         assert_eq!(ticker.ask_size, 30.06);
+    }
+
+    #[test]
+    fn a_redundant_stream_cannot_rewind_or_inflate_a_depth_snapshot() {
+        let pair = "OBSERVEDUSDT";
+        let now = crate::engine::utils::now_ms();
+        let prices = PriceMap::default();
+        prices.insert("binance".into(), HashMap::from([(pair.into(), TickerData::default())]));
+        let books = L2OrderbookMap::default();
+        let signal = UpdateSignal::default();
+        assert!(publish_depth_book(&books, &prices, pair, L2Snapshot {
+            bids: vec![(100.0, 1.0)], asks: vec![(101.0, 1.0)],
+            updated_ms: now - 100, received_ms: now,
+        }));
+        let late = serde_json::json!({"s":pair,"E":now-200,
+            "b":[["95","2"]],"a":[["96","1"]]});
+        assert!(matches!(
+            apply_depth_update(&late, &books, &prices, &signal),
+            DepthUpdate::Ignored
+        ));
+        for bad_bids in [
+            serde_json::json!([["99","1"],["99","2"]]),
+            serde_json::json!([["99","1"],["100","2"]]),
+        ] {
+            let bad = serde_json::json!({"s":pair,"E":now,"b":bad_bids,"a":[["101","1"]]});
+            assert!(matches!(
+                apply_depth_update(&bad, &books, &prices, &signal),
+                DepthUpdate::Invalid
+            ));
+        }
+        assert_eq!(books.get("binance:OBSERVEDUSDT").unwrap().updated_ms, now - 100);
+        assert_eq!(prices.get("binance").unwrap()[pair].bid, 100.0);
+        assert_eq!(ticker_source_ms(pair), Some(now - 100));
     }
 
     #[test]

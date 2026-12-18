@@ -694,9 +694,69 @@ class ReplayParityTests(unittest.TestCase):
 
     def test_specification_is_rechecked_after_rounding(self):
         self.sample["spec_a"]["min_notional"] = 101.08
-        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "ioc_specification_a")
         self.assertAlmostEqual(replay.bounded_ioc_price(101.10, False, 0.05, 0.01), 101.05)
         self.assertAlmostEqual(replay.bounded_ioc_price(100.00, True, 0.05, 0.01), 100.05)
+        event, reason = replay.evaluate(self.sample, self.profile)
+        self.assertEqual(reason, "eligible")
+        self.assertAlmostEqual(event["ioc_limit_a"], 101.08)
+        self.assertAlmostEqual(event["ioc_limit_b"], 100.02)
+        self.assertEqual(event["ioc_movement_pct"], 0.025)
+        # A VWAP above the minimum cannot rescue a last level below it.
+        self.sample["book_a"]["bids"] = [[101.10, 0.99], [101.07, 0.01]]
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "ioc_specification_a")
+
+    def test_tighter_caps_preserve_the_spread_in_both_directions(self):
+        self.profile["min_entry_spread"] = 1.0
+        self.sample["spread"].update(spread=1.05, bidA=101.05, askA=101.06)
+        self.sample["book_a"].update(bids=[[101.05, 2]], asks=[[101.06, 2]])
+        self.sample["spec_a"]["price_tick"] = self.sample["spec_b"]["price_tick"] = 0.0001
+        for short_a in (True, False):
+            if not short_a:
+                self.sample["book_a"], self.sample["book_b"] = self.sample["book_b"], self.sample["book_a"]
+                self.sample["spread"].update(
+                    direction="kucoin>binance", bidA=99.99, askA=100, bidB=101.05, askB=101.06,
+                )
+            event, reason = replay.evaluate(self.sample, self.profile)
+            self.assertEqual(reason, "eligible")
+            self.assertAlmostEqual(event["ioc_movement_pct"], 0.0125)
+            self.assertAlmostEqual(event["ioc_limit_spread_pct"], 1.0247719035)
+            self.assertGreater(event["ioc_limit_spread_pct"], event["required_pct"])
+            sell = event["ioc_limit_a"] if short_a else event["ioc_limit_b"]
+            buy = event["ioc_limit_b"] if short_a else event["ioc_limit_a"]
+            self.assertLessEqual(sell, 101.05)
+            self.assertGreaterEqual(buy, 100)
+
+    def test_rounding_keeps_the_last_consumed_level_reachable(self):
+        for buy in (True, False):
+            self.assertIsNone(replay.bounded_ioc_price(100.005, buy, 0, 0.01))
+            self.assertIsNotNone(replay.bounded_ioc_price(100.005, buy, 0.01, 0.01))
+            self.assertIsNone(replay.bounded_ioc_price(0.123456789, buy, 0, 1e-9))
+            self.assertAlmostEqual(replay.bounded_ioc_price(0.04006, buy, 0, 0.00001), 0.04006)
+            self.assertIsNone(replay.bounded_ioc_price(100, buy, 0, 0))
+
+    def test_tighter_two_level_buy_preserves_the_full_initial_stop_buffer(self):
+        self.profile.update(notional_usdt=6, min_depth_percent=500, min_entry_spread=1,
+                            min_structural_deviation=0.35, hard_stop_percent=0.4)
+        self.sample.update(fee_a=0.0006, fee_b=0.0005)
+        self.sample["spread"].update(
+            exchangeA="kucoin", exchangeB="binance", direction="kucoin>binance",
+            bidA=0.04051, askA=0.04052, bidB=0.04004, askB=0.04006,
+            spread=1.1233, structural_spread=0.1012,
+        )
+        self.sample["spec_a"].update(quantity_step=10, price_tick=0.00001, max_quantity=1000)
+        self.sample["spec_b"].update(quantity_step=1, price_tick=0.00001, max_quantity=1000)
+        self.sample["book_a"].update(bids=[[0.04051, 1000]], asks=[[0.04052, 1000]])
+        self.sample["book_b"].update(bids=[[0.04004, 1000]], asks=[[0.04006, 138], [0.04007, 1000]])
+        event, reason = replay.evaluate(self.sample, self.profile)
+        self.assertEqual(reason, "eligible")
+        self.assertEqual(event["quantity"], 150)
+        self.assertAlmostEqual(event["initial_stop_net_pct"], -0.2949108862)
+        self.assertAlmostEqual(event["ioc_stop_net_pct"], -0.367091358)
+        self.assertEqual(event["ioc_movement_pct"], 0.025)
+        self.assertAlmostEqual(event["ioc_limit_a"], 0.04050)
+        self.assertAlmostEqual(event["ioc_limit_b"], 0.04008)
+        self.profile["hard_stop_percent"] = 0.39
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "hard_stop_compatibility")
 
     def test_optional_sigma_and_depth_gates(self):
         self.sample["spread"]["spread_sigma_pct"] = 0.4
@@ -782,6 +842,13 @@ class ReplayParityTests(unittest.TestCase):
             bidA=2.523, askA=2.524, bidB=2.526, askB=2.527, spread=-0.15829
         )
         self.sample["spec_b"]["price_tick"] = 0.0001
+        event, reason = replay.evaluate_funding(self.sample, self.profile)
+        self.assertEqual(reason, "eligible")
+        self.assertAlmostEqual(event["ioc_limit_b"], 2.527)
+        self.assertAlmostEqual(event["ioc_movement_pct"], event["headroom_pct"] / 8)
+        # A deeper buy book can still breach the upper bound at zero movement.
+        self.sample["book_b"]["asks"] = [[2.527, 2.3], [2.5271, 20]]
+        self.profile["volume_tolerance_pct"] = 1.0805
         self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "ioc_volume")
         self.profile["volume_tolerance_pct"] = 15
         self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "eligible")

@@ -90,20 +90,18 @@ fn advance_entry_confirmation(
     )
 }
 
-fn confirmation_route(signal: &TradeSignal) -> (String, String, String) {
-    let (sell_exchange, buy_exchange) = if signal.is_a_higher {
-        (&signal.exchange_a, &signal.exchange_b)
+fn confirmation_route(signal: &TradeSignal) -> String {
+    format!("{}:{}:{}:{}", signal.profile_id, signal.pair, signal.direction, signal.funding_capture)
+}
+
+/// The funding credit has to pay for the actual unwind, including both
+/// intra-book spreads. Rank by the net value left after paying those costs.
+fn net_edge(funding: bool, budget: f64, gross: f64, reserve: f64, break_even: f64) -> f64 {
+    if funding {
+        budget + super::scanner_common::FUNDING_CAPTURE_MIN_PROFIT_PCT
     } else {
-        (&signal.exchange_b, &signal.exchange_a)
-    };
-    (
-        format!(
-            "{}:{}:{}>{}:{}",
-            signal.profile_id, signal.pair, sell_exchange, buy_exchange, signal.funding_capture
-        ),
-        format!("{}:{}", sell_exchange, signal.pair),
-        format!("{}:{}", buy_exchange, signal.pair),
-    )
+        gross - reserve - break_even
+    }
 }
 
 /// A pair of individually fresh books can still describe different market
@@ -200,6 +198,19 @@ pub(crate) fn entry_books(
     quantity: f64,
     now: i64,
 ) -> Option<EntryBooks> {
+    priced_books(ctx, key_a, key_b, is_a_higher, quantity, now).map(|(books, _, _)| books)
+}
+
+// Confirmation must use the exact updates whose prices passed the budget.
+// A second map lookup could credit a newer, unpriced book to the old quote.
+fn priced_books(
+    ctx: &EngineContext,
+    key_a: &str,
+    key_b: &str,
+    is_a_higher: bool,
+    quantity: f64,
+    now: i64,
+) -> Option<(EntryBooks, i64, i64)> {
     // Drop each DashMap guard before acquiring the next one.
     let leg = |key: &str, buy: bool| {
         let book = ctx.l2_books.get(key)?;
@@ -207,13 +218,15 @@ pub(crate) fn entry_books(
             return None;
         }
         let quote = |side| super::book::quote(&book.bids, &book.asks, side, quantity);
-        Some((quote(buy)?, quote(!buy), book.received_ms))
+        Some((quote(buy)?, quote(!buy), book.received_ms, book.updated_ms))
     };
-    let (entry_a, exit_a, time_a) = leg(key_a, !is_a_higher)?;
-    let (entry_b, exit_b, time_b) = leg(key_b, is_a_higher)?;
-    (time_a.abs_diff(time_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some(EntryBooks {
-        entry_a, entry_b, exit_a, exit_b, is_a_higher, quantity,
-    })
+    let (entry_a, exit_a, time_a, update_a) = leg(key_a, !is_a_higher)?;
+    let (entry_b, exit_b, time_b, update_b) = leg(key_b, is_a_higher)?;
+    let (sell, buy) = if is_a_higher { (update_a, update_b) } else { (update_b, update_a) };
+    (time_a.abs_diff(time_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some((
+        EntryBooks { entry_a, entry_b, exit_a, exit_b, is_a_higher, quantity },
+        sell, buy,
+    ))
 }
 
 fn funding_capture_context(
@@ -261,14 +274,17 @@ pub fn generate_signals(
     e_ctx: &EngineContext,
     ts: &TechnicalSettings,
 ) -> Vec<TradeSignal> {
-    let mut signals = Vec::new();
-    let mut emitted_pairs: HashSet<String> = HashSet::new();
+    let mut ranked = Vec::new();
+    let mut emitted_pairs = HashSet::new();
     let mut l2_pending_rows = 0u64;
     let mut profile_l2_pending_rows = 0u64;
     let mut structural_rejections = 0u64;
     let mut lot_grid_rejections = 0u64;
     let mut depth_rejections = 0u64;
     let mut l2_budget_rejections = 0u64;
+    let mut funding_basis_rejections = 0u64;
+    let mut funding_unwind_rejections = 0u64;
+    let mut ema_budget_rejections = 0u64;
     let mut hard_stop_compatibility_rejections = 0u64;
     let mut volume_rejections = 0u64;
     let now = now_ms();
@@ -698,7 +714,9 @@ pub fn generate_signals(
                 }
             }
 
-            let Some(books) = entry_books(e_ctx, &key_a, &key_b, is_a_higher, phys_qty, now) else {
+            let Some((books, sell_ms, buy_ms)) =
+                priced_books(e_ctx, &key_a, &key_b, is_a_higher, phys_qty, now)
+            else {
                 depth_rejections += 1;
                 if let Some(p) = &diag_prefix {
                     tracing::info!("{} -> no full-quantity executable L2 quote", p);
@@ -711,10 +729,9 @@ pub fn generate_signals(
             let initial_net_pct = liquidation.map(|value| value.average);
             let minimum_capture_profit =
                 crate::engine::scanner_common::FUNDING_CAPTURE_MIN_PROFIT_PCT;
-            let funding_budget = capture_context.filter(|_| {
-                executable_spread.is_finite() && executable_spread.abs()
-                    <= profile.max_entry_spread.min(super::scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT)
-            }).and_then(|(edge, _, _)| {
+            let basis_ok = executable_spread.is_finite() && executable_spread.abs()
+                <= profile.max_entry_spread.min(super::scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT);
+            let funding_budget = capture_context.filter(|_| basis_ok).and_then(|(edge, _, _)| {
                 initial_net_pct.and_then(|initial| {
                     crate::engine::scanner_common::funding_capture_budget(
                         initial,
@@ -735,13 +752,20 @@ pub fn generate_signals(
                 )
                 .map(|budget| (reserve, budget))
             });
-            let (funding_capture, expected_funding_pct, structural_reserve, _execution_budget) =
+            let (funding_capture, expected_funding_pct, structural_reserve, execution_budget) =
                 if let Some((edge, budget)) = funding_budget {
                     (true, edge, 0.0, budget)
                 } else if let Some((reserve, budget)) = ema_budget {
                     (false, 0.0, reserve, budget)
                 } else {
                 l2_budget_rejections += 1;
+                if capture_context.is_none() {
+                    ema_budget_rejections += 1;
+                } else if !basis_ok {
+                    funding_basis_rejections += 1;
+                } else {
+                    funding_unwind_rejections += 1;
+                }
                 if let Some(p) = &diag_prefix {
                     tracing::info!(
                         "{} -> neither L2 EMA budget nor funding-covered immediate liquidation passed (L2 {:.4}%, initial_net={:?}%, funding={:?}%)",
@@ -832,7 +856,10 @@ pub fn generate_signals(
 
 
 
-            signals.push(TradeSignal {
+            let edge = net_edge(
+                funding_capture, execution_budget, executable_spread, structural_reserve, break_even_pct,
+            );
+            ranked.push((edge, sell_ms, buy_ms, TradeSignal {
                 profile_id: profile.id.clone(),
                 pair: row.pair.clone(),
                 exchange_a: row.exchange_a.clone(),
@@ -863,40 +890,22 @@ pub fn generate_signals(
                 tick_b,
                 mult_a,
                 mult_b,
-            });
+            }));
         }
     }
-    // Rank by executable net edge before retaining one route per profile/pair.
-    let signals_before_pair_dedupe = signals.len() as u64;
-    signals.sort_by(|a, b| {
-        let edge_a = if a.funding_capture {
-            a.expected_funding_pct - a.break_even_pct
-        } else {
-            a.spread - a.structural_spread - a.break_even_pct
-        };
-        let edge_b = if b.funding_capture {
-            b.expected_funding_pct - b.break_even_pct
-        } else {
-            b.spread - b.structural_spread - b.break_even_pct
-        };
-        edge_b.total_cmp(&edge_a)
-    });
-    signals.retain(|signal| emitted_pairs.insert(format!("{}:{}", signal.profile_id, signal.pair)));
+    let signals_before_pair_dedupe = ranked.len() as u64;
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
     let confirmations = ENTRY_CONFIRMATIONS.get_or_init(DashMap::new);
     let mut observed_confirmation_keys = HashSet::new();
     let mut signals_awaiting_confirmation = 0u64;
-    signals.retain(|signal| {
-        let (route_key, sell_book_key, buy_book_key) = confirmation_route(signal);
-        observed_confirmation_keys.insert(route_key.clone());
-        let Some((sell_book_ms, buy_book_ms)) = e_ctx
-            .l2_books
-            .get(&sell_book_key)
-            .map(|book| book.updated_ms)
-            .zip(e_ctx.l2_books.get(&buy_book_key).map(|book| book.updated_ms))
-        else {
-            confirmations.remove(&route_key);
-            return false;
-        };
+    // Confirm each admissible direction independently. Alternating ranks
+    // must not continually reset both clocks on a multi-venue pair.
+    let mut signals = Vec::new();
+    for (_, sell_book_ms, buy_book_ms, signal) in ranked {
+        let route_key = confirmation_route(&signal);
+        if !observed_confirmation_keys.insert(route_key.clone()) {
+            continue;
+        }
         let previous = confirmations.get(&route_key).map(|state| *state);
         let confirmation_value = if signal.funding_capture {
             // Cross-venue basis is deliberately absent from funding-capture
@@ -915,6 +924,9 @@ pub fn generate_signals(
         );
         if ready {
             confirmations.remove(&route_key);
+            if !emitted_pairs.insert((signal.profile_id.clone(), signal.pair.clone())) {
+                continue;
+            }
             let throttle = signal_throttle();
             let last = throttle.get(&route_key).map(|value| *value).unwrap_or(0);
             if now - last > 5_000 {
@@ -929,12 +941,12 @@ pub fn generate_signals(
                     ENTRY_CONFIRMATION_MS,
                 );
             }
+            signals.push(signal);
         } else {
             confirmations.insert(route_key, next);
             signals_awaiting_confirmation += 1;
         }
-        ready
-    });
+    }
     confirmations.retain(|key, _| observed_confirmation_keys.contains(key));
     let funding_capture_signals = signals
         .iter()
@@ -972,6 +984,9 @@ pub fn generate_signals(
         ("lot_grid_rejections", lot_grid_rejections),
         ("depth_rejections", depth_rejections),
         ("l2_budget_rejections", l2_budget_rejections),
+        ("ema_budget_rejections", ema_budget_rejections),
+        ("funding_basis_rejections", funding_basis_rejections),
+        ("funding_unwind_rejections", funding_unwind_rejections),
         (
             "hard_stop_compatibility_rejections",
             hard_stop_compatibility_rejections,
@@ -991,6 +1006,9 @@ pub fn generate_signals(
         ("lot_grid_rejections", lot_grid_rejections),
         ("depth_rejections", depth_rejections),
         ("l2_budget_rejections", l2_budget_rejections),
+        ("ema_budget_rejections", ema_budget_rejections),
+        ("funding_basis_rejections", funding_basis_rejections),
+        ("funding_unwind_rejections", funding_unwind_rejections),
         (
             "hard_stop_compatibility_rejections",
             hard_stop_compatibility_rejections,
@@ -1037,6 +1055,18 @@ mod l2_gate_tests {
             updated_ms,
             received_ms: updated_ms,
         }
+    }
+
+    #[test]
+    fn ranking_uses_actual_capture_unwind_and_preserves_ema_costs() {
+        let budget = |credit, liquidation| {
+            super::super::scanner_common::funding_capture_budget(liquidation, credit, 0.05).unwrap()
+        };
+        let wide = net_edge(true, budget(0.40, -0.29), 0.1, 0.0, 0.30);
+        let tight = net_edge(true, budget(0.38, -0.23), -0.1, 0.0, 0.30);
+        assert!(tight > wide);
+        assert!((tight - 0.15).abs() < 1e-10);
+        assert!((net_edge(false, 0.01, 1.21, 0.55, 0.30) - 0.36).abs() < 1e-10);
     }
 
     #[test]

@@ -408,23 +408,7 @@ pub fn prewarm_binance_execution_book(
                 {
                     BINANCE_DEPTH_REST_FALLBACK_SUCCESS.fetch_add(1, Ordering::Relaxed);
                 }
-                let key = format!("binance:{pair}");
-                let newer = ctx
-                    .l2_books
-                    .get(&key)
-                    .map(|existing| book.updated_ms > existing.updated_ms)
-                    .unwrap_or(true);
-                if newer {
-                    if let (Some(bid), Some(ask), Some(mut venue)) = (
-                        book.bids.first(),
-                        book.asks.first(),
-                        prices.get_mut("binance"),
-                    ) {
-                        crate::collector::binance::publish_depth_ticker(
-                            &mut venue, &pair, *bid, *ask, book.updated_ms,
-                        );
-                    }
-                    ctx.l2_books.insert(key, book);
+                if crate::collector::binance::publish_depth_book(&ctx.l2_books, &prices, &pair, book) {
                     signal.notify_one();
                 }
             }
@@ -509,19 +493,7 @@ pub fn prewarm_kucoin_execution_book(
                     "kucoin_depth_prewarm_last_book_age_ms".to_string(),
                     now_ms().saturating_sub(book.updated_ms).max(0) as u64,
                 );
-                let key = format!("kucoin:{pair}");
-                let newer = ctx
-                    .l2_books
-                    .get(&key)
-                    .map(|existing| book.updated_ms > existing.updated_ms)
-                    .unwrap_or(true);
-                if newer {
-                    if let Some(mut venue) = prices.get_mut("kucoin") {
-                        crate::collector::kucoin::apply_depth_ticker(
-                            &mut venue, &pair, &book.bids, &book.asks, book.updated_ms,
-                        );
-                    }
-                    ctx.l2_books.insert(key, book);
+                if crate::collector::kucoin::publish_depth_book(&ctx.l2_books, &prices, &pair, book) {
                     signal.notify_one();
                 }
             }
@@ -1160,30 +1132,32 @@ async fn enter(
             record_entry_decision(ctx, "rejected_widening_l2");
             continue;
         }
+        // The VWAP check above retains the full configured hard-stop buffer.
+        // Only the extra price movement beyond the last level may be reduced.
         let half = (budget / 2.0).min(p.slippage_percent);
-        if half < 0.0 {
-            record_entry_decision(ctx, "rejected_slippage_budget");
-            continue;
-        }
-        // A thin tail can put the last level far outside the VWAP budget.
-        // Price exactly what the adapters submit, with no second slippage buffer.
-        let limit_a = super::orders::bounded_price(
-            entry_ioc_limit(quote_a, !s.is_a_higher, half), s.tick_a, !s.is_a_higher,
+        let limits = fit_entry_limits(
+            &books, s.tick_a, s.tick_b, half,
+            |a, b| {
+                if !specs_ok(a, b) {
+                    return Err("rejected_ioc_specification");
+                }
+                check_budget(a, b, 0.0).map(|_| ())
+            },
         );
-        let limit_b = super::orders::bounded_price(
-            entry_ioc_limit(quote_b, s.is_a_higher, half), s.tick_b, s.is_a_higher,
-        );
-        if !specs_ok(limit_a, limit_b) {
-            record_entry_decision(ctx, "rejected_ioc_specification");
-            continue;
-        }
-        if let Err(reason) = check_budget(limit_a, limit_b, 0.0) {
-            tracing::info!(
-                "[managed] Rounded entry limits rejected {}: {} A={} B={}",
-                s.pair, reason, limit_a, limit_b,
-            );
-            record_entry_decision(ctx, "rejected_ioc_limits");
-            continue;
+        let (limit_a, limit_b, movement) = match limits {
+            Ok(limits) => limits,
+            Err(reason) => {
+                tracing::info!("[managed] No valid rounded entry limits for {}: {}", s.pair, reason);
+                let decision = match reason {
+                    "rejected_ioc_specification" | "rejected_ioc_price" | "rejected_slippage_budget" => reason,
+                    _ => "rejected_ioc_limits",
+                };
+                record_entry_decision(ctx, decision);
+                continue;
+            }
+        };
+        if movement < half {
+            record_entry_decision(ctx, "tightened_ioc_limits");
         }
         // A book may have moved since discovery. Use the higher notional of
         // the refreshed quote and its limit for the final margin reservation.
@@ -1348,6 +1322,68 @@ async fn enter(
         return Ok(());
     }
     Ok(())
+}
+
+/// The rounded order must still reach the last consumed level on its side.
+/// The adapters apply bounded_price again and serialize at most eight decimals.
+fn reachable_entry_price(
+    quote: super::book::DepthQuote,
+    tick: f64,
+    buy: bool,
+    movement: f64,
+) -> Option<f64> {
+    let worst = quote.worst_price;
+    if !worst.is_finite() || worst <= 0.0 || !tick.is_finite() || tick <= 0.0 {
+        return None;
+    }
+    let cap = entry_ioc_limit(quote, buy, movement);
+    let limit = super::orders::bounded_price(cap, tick, buy);
+    let (low, high) = if buy { (worst, cap) } else { (cap, worst) };
+    // Allow only floating point noise, always much less than one tick.
+    let epsilon = (4.0 * f64::EPSILON * worst).min(tick * 1e-6);
+    let scale = if tick >= 1.0 { 1.0 } else { 100_000_000.0 };
+    (cap.is_finite()
+        && cap > 0.0
+        && limit.is_finite()
+        && limit > 0.0
+        && limit >= low - epsilon
+        && limit <= high + epsilon
+        && super::orders::bounded_price(limit, tick, buy) == limit
+        && ((limit * scale).round() / scale - limit).abs() <= epsilon)
+        .then_some(limit)
+}
+
+/// Spending half the VWAP edge on each leg can breach the spread floor
+/// because the buy leg also changes the denominator. Try tighter caps on the
+/// same snapshot before reserving either order. Never retry a submission.
+fn fit_entry_limits(
+    books: &super::scanner::EntryBooks,
+    tick_a: f64,
+    tick_b: f64,
+    per_leg: f64,
+    check: impl Fn(f64, f64) -> Result<(), &'static str>,
+) -> Result<(f64, f64, f64), &'static str> {
+    if !per_leg.is_finite() || per_leg < 0.0 {
+        return Err("rejected_slippage_budget");
+    }
+    let mut first_error = None;
+    for scale in [1.0, 0.5, 0.25, 0.0] {
+        let movement = per_leg * scale;
+        let a = reachable_entry_price(books.entry_a, tick_a, !books.is_a_higher, movement);
+        let b = reachable_entry_price(books.entry_b, tick_b, books.is_a_higher, movement);
+        let reason = match a.zip(b) {
+            Some((a, b)) => match check(a, b) {
+                Ok(()) => return Ok((a, b, movement)),
+                Err(reason) => reason,
+            },
+            None => "rejected_ioc_price",
+        };
+        first_error.get_or_insert(reason);
+        if movement == 0.0 {
+            break;
+        }
+    }
+    Err(first_error.unwrap_or("rejected_ioc_limits"))
 }
 
 pub fn supervise(
@@ -1786,6 +1822,75 @@ mod transport_tests {
     }
 
     #[test]
+    fn tighter_ioc_pair_keeps_both_directions_above_the_required_spread() {
+        let profile = TradingSettings {
+            min_entry_spread: 1.0, max_entry_spread: 5.0,
+            min_structural_deviation: 0.35, hard_stop_percent: 0.0,
+            ..Default::default()
+        };
+        let sell = super::super::book::DepthQuote { vwap: 101.05, worst_price: 101.05 };
+        let buy = super::super::book::DepthQuote { vwap: 100.0, worst_price: 100.0 };
+        for short_a in [true, false] {
+            let books = super::super::scanner::EntryBooks {
+                entry_a: if short_a { sell } else { buy },
+                entry_b: if short_a { buy } else { sell },
+                exit_a: None, exit_b: None, is_a_higher: short_a, quantity: 1.0,
+            };
+            let check = |a, b| entry_budget(
+                &profile, books.spread_at(a, b), 0.0, 0.30, None, None, 0.0,
+            );
+            let half = check(books.entry_a.vwap, books.entry_b.vwap).unwrap() / 2.0;
+            let (a, b, movement) = fit_entry_limits(
+                &books, 0.0001, 0.0001, half, |a, b| check(a, b).map(|_| ()),
+            ).unwrap();
+            assert!((movement - 0.0125).abs() < 1e-10);
+            assert!((books.spread_at(a, b) - 1.0247719035).abs() < 1e-8);
+            let (sell_limit, buy_limit) = if short_a { (a, b) } else { (b, a) };
+            assert!(sell_limit <= sell.worst_price && buy_limit >= buy.worst_price);
+        }
+    }
+
+    #[test]
+    fn two_level_buy_tightens_caps_only_after_the_full_vwap_stop_check() {
+        let profile = TradingSettings {
+            min_entry_spread: 1.0, max_entry_spread: 5.0,
+            min_structural_deviation: 0.35, hard_stop_percent: 0.4,
+            ..Default::default()
+        };
+        let quote = |vwap, worst_price| super::super::book::DepthQuote { vwap, worst_price };
+        let books = super::super::scanner::EntryBooks {
+            entry_a: quote(0.04051, 0.04051),
+            entry_b: quote(0.0400608, 0.04007),
+            exit_a: Some(quote(0.04052, 0.04052)),
+            exit_b: Some(quote(0.04004, 0.04004)),
+            is_a_higher: true, quantity: 150.0,
+        };
+        let check = |a, b, movement| entry_budget(
+            &profile, books.spread_at(a, b), 0.1012, 0.30, None,
+            books.liquidation_at(a, b, 0.0006, 0.0005), movement,
+        );
+        assert!(check(books.entry_a.vwap, books.entry_b.vwap, 0.05).is_ok());
+        assert_eq!(check(0.04049, 0.04009, 0.0), Err("rejected_hard_stop_l2"));
+        let (a, b, movement) = fit_entry_limits(
+            &books, 0.00001, 0.00001, 0.05, |a, b| check(a, b, 0.0).map(|_| ()),
+        ).unwrap();
+        assert_eq!(movement, 0.025);
+        assert!((a - 0.04050).abs() < 1e-12 && (b - 0.04008).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rounded_prices_cannot_miss_depth_or_change_during_serialization() {
+        let quote = |price| super::super::book::DepthQuote { vwap: price, worst_price: price };
+        for buy in [true, false] {
+            assert!(reachable_entry_price(quote(100.005), 0.01, buy, 0.0).is_none());
+            assert!(reachable_entry_price(quote(100.005), 0.01, buy, 0.01).is_some());
+            assert!(reachable_entry_price(quote(0.123456789), 1e-9, buy, 0.0).is_none());
+            assert!(reachable_entry_price(quote(0.04006), 0.00001, buy, 0.0).is_some());
+            assert!(reachable_entry_price(quote(100.0), 0.0, buy, 0.0).is_none());
+        }
+    }
+
+    #[test]
     fn rounded_ioc_limits_can_consume_more_than_the_vwap_edge() {
         let profile = TradingSettings {
             min_entry_spread: 1.0, max_entry_spread: 5.0,
@@ -1802,6 +1907,15 @@ mod transport_tests {
         let b = super::super::orders::bounded_price(entry_ioc_limit(buy, true, 0.05), 0.01, true);
         assert!((a - 100.45).abs() < 1e-8 && (b - 100.75).abs() < 1e-8);
         assert_eq!(budget(a, b), Err("rejected_entry_budget"));
+        let books = super::super::scanner::EntryBooks {
+            entry_a: sell, entry_b: buy, exit_a: None, exit_b: None,
+            is_a_higher: true, quantity: 1.0,
+        };
+        // Even zero extra movement cannot skip the last consumed levels.
+        assert_eq!(
+            fit_entry_limits(&books, 0.01, 0.01, 0.05, |a, b| budget(a, b).map(|_| ())),
+            Err("rejected_entry_budget"),
+        );
     }
 
     #[test]

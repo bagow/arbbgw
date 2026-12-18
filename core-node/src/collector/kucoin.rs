@@ -36,10 +36,8 @@ const CLASSIC_DEPTH_BASELINE_SYMBOL: &str = "XBTUSDTM";
 // bound on the small VPS.
 const PRO_DEPTH_WARM_RETENTION: Duration = Duration::from_secs(300);
 const MAX_PRO_DEPTH_RETAINED_SYMBOLS: usize = 16;
-// `l2_wanted` is rebuilt in place by the scanner. A collector refresh can
-// briefly observe the set between clear and repopulation, which is not a real
-// inactive interval. Only count a reuse after the symbol was continuously
-// unwanted long enough to rule out that hand-off window.
+// The scanner may briefly remove an active route during a handoff. Neither
+// evict it nor count a reuse until it has actually been idle for a second.
 const PRO_DEPTH_WARM_REUSE_MIN_IDLE: Duration = Duration::from_secs(1);
 // The active-contract response also carries the current funding fee rate.
 // Refresh it once per minute for passive funding/basis research. Contract
@@ -186,33 +184,24 @@ fn parse_contract_universe(
         if !symbol.ends_with("USDTM") {
             continue;
         }
-        symbols.push(symbol.to_string());
         let normalized = symbol
             .replace("XBTUSDTM", "BTCUSDT")
             .replace("USDTM", "USDT");
-        let multiplier = contract["multiplier"].as_f64().unwrap_or(1.0);
+        // Never turn a missing or string-valued contract size into one base
+        // unit. That can overstate available depth by orders of magnitude.
+        let Some(multiplier) = number(&contract["multiplier"]).filter(|m| *m > 0.0) else {
+            continue;
+        };
+        symbols.push(symbol.to_string());
         symbol_map.insert(symbol.to_string(), (normalized.clone(), multiplier));
 
-        let volume_usd = contract["turnoverOf24h"].as_f64().unwrap_or(0.0);
-        let funding_rate = match contract["period"].as_i64() {
-            // A cross-period record is visible but is explicitly not charged
-            // at the next settlement.
-            Some(0) => Some(0.0),
-            Some(1) => contract["fundingFeeRate"]
-                .as_f64()
-                .filter(|rate| rate.is_finite() && rate.abs() <= 0.1),
-            _ => None,
-        };
-        if volume_usd > 0.0 || funding_rate.is_some() {
-            let mut entry = price_map.entry("kucoin".to_string()).or_default();
-            let ticker = entry.entry(normalized).or_default();
-            if volume_usd > 0.0 {
-                ticker.vol = volume_usd;
-            }
-            // Missing/invalid current-cycle metadata must clear the previous
-            // observation rather than leave a stale funding direction alive.
-            ticker.funding_rate = funding_rate.unwrap_or(0.0);
-        }
+        let mut entry = price_map.entry("kucoin".to_string()).or_default();
+        let ticker = entry.entry(normalized).or_default();
+        // Refresh both fields even when both are missing. Discovery and the
+        // private preflight must use the same current-cycle rate and sign.
+        ticker.vol = number(&contract["turnoverOf24h"]).filter(|v| *v > 0.0).unwrap_or(0.0);
+        ticker.funding_rate = crate::engine::funding_guard::kucoin_current_cycle_rate(contract)
+            .unwrap_or(0.0);
     }
     symbols.sort_unstable();
     Ok(ContractUniverse {
@@ -426,6 +415,9 @@ fn apply_pro_book_message(book: &mut ProBook, message: &Value) -> Result<bool> {
             if start != end {
                 anyhow::bail!("KuCoin Pro snapshot spans multiple sequences");
             }
+            if end < book.sequence {
+                return Ok(false);
+            }
             book.bids.clear();
             book.asks.clear();
         }
@@ -512,7 +504,10 @@ fn refresh_pro_depth_retention(
     }
     let mut inactive: Vec<_> = retained
         .iter()
-        .filter(|(raw, _)| !currently_wanted.contains(*raw))
+        .filter(|(raw, seen)| {
+            !currently_wanted.contains(*raw)
+                && now.saturating_duration_since(**seen) >= PRO_DEPTH_WARM_REUSE_MIN_IDLE
+        })
         .map(|(raw, seen)| (raw.clone(), *seen))
         .collect();
     inactive.sort_by_key(|(_, seen)| *seen);
@@ -547,7 +542,7 @@ fn pro_nanosecond_timestamp_ms(value: &Value) -> Option<i64> {
     let nanos = value
         .as_i64()
         .or_else(|| value.as_str().and_then(|raw| raw.parse().ok()))?;
-    (nanos > 0).then_some(nanos / 1_000_000)
+    (nanos >= 1_000_000).then_some(nanos / 1_000_000)
 }
 
 /// A Pro order-book snapshot is the complete book at one sequence point. `P`
@@ -574,6 +569,30 @@ fn pro_book_update_ms(message: &Value, received_ms: i64) -> Option<(i64, bool)> 
         }
         _ => None,
     }
+}
+
+/// Sequence continuity and executability are separate checks. A late initial
+/// snapshot is still the base for all subsequent absolute deltas. Skipping a
+/// late delta would also cause a false sequence gap and reconnect every symbol
+/// on this socket. Keep delayed frames private until a fresh, contiguous
+/// update arrives. Invalid timestamps and actual sequence gaps fail closed.
+fn advance_pro_book(
+    book: &mut ProBook,
+    message: &Value,
+    received_ms: i64,
+) -> Result<Option<(i64, bool)>> {
+    let publication = pro_book_update_ms(message, received_ms);
+    if publication.is_none()
+        && [&message["P"], &message["d"]["M"]].iter().any(|stamp| {
+            !pro_nanosecond_timestamp_ms(stamp).is_some_and(|ms| ms <= received_ms)
+        })
+    {
+        return Ok(None);
+    }
+    if !apply_pro_book_message(book, message)? {
+        return Ok(None);
+    }
+    Ok(publication)
 }
 
 async fn connect_kucoin_pro_public() -> Result<
@@ -726,26 +745,22 @@ async fn run_pro_depth(
                         .map(|(normalized, multiplier)| (normalized.as_str(), *multiplier))
                         .ok_or_else(|| anyhow!("unknown KuCoin Pro L2 symbol {raw}"))?;
                     let now_ms = crate::engine::utils::now_ms();
+                    let book = books.entry(raw.to_string()).or_default();
                     let Some((source_ms, snapshot_had_old_matching_time)) =
-                        pro_book_update_ms(&value, now_ms)
+                        advance_pro_book(book, &value, now_ms)?
                     else {
                         continue;
                     };
                     let is_snapshot = value["t"].as_str() == Some("snapshot");
-                    let book = books.entry(raw.to_string()).or_default();
-                    if !apply_pro_book_message(book, &value)? {
-                        continue;
-                    }
                     let Some((bids, asks)) = pro_book_snapshot(book, multiplier) else {
                         anyhow::bail!("KuCoin Pro L2 produced an invalid/crossed book for {raw}");
                     };
-                    if let Some(mut venue) = price_map.get_mut("kucoin") {
-                        let _ = apply_depth_ticker(&mut venue, normalized, &bids, &asks, source_ms);
-                    }
-                    l2_books.insert(
-                        format!("kucoin:{normalized}"),
+                    if !publish_depth_book(
+                        l2_books, price_map, normalized,
                         L2Snapshot { bids, asks, updated_ms: source_ms, received_ms: now_ms },
-                    );
+                    ) {
+                        continue;
+                    }
                     pro_depth_updates().insert(normalized.to_string(), source_ms);
                     if is_snapshot {
                         PRO_DEPTH_SNAPSHOTS_ACCEPTED.fetch_add(1, AtomicOrdering::Relaxed);
@@ -913,6 +928,27 @@ pub(crate) fn apply_depth_ticker(
     )
 }
 
+/// Keep Classic, Pro, and REST publications monotonic across reconnects.
+/// Only the Pro stream is allowed to update the separate Pro freshness clock.
+pub(crate) fn publish_depth_book(
+    books: &L2OrderbookMap,
+    prices: &PriceMap,
+    pair: &str,
+    book: L2Snapshot,
+) -> bool {
+    let (Some(&bid), Some(&ask)) = (book.bids.first(), book.asks.first()) else {
+        return false;
+    };
+    let source_ms = book.updated_ms;
+    if !crate::state::store_newer_book(books, format!("kucoin:{pair}"), book) {
+        return false;
+    }
+    if let Some(mut venue) = prices.get_mut("kucoin") {
+        apply_depth_ticker(&mut venue, pair, &[bid], &[ask], source_ms);
+    }
+    true
+}
+
 async fn run_ws(
     shard_idx: usize,
     symbols: &[String],
@@ -1068,29 +1104,17 @@ async fn run_ws(
                                             d.asks.as_deref(),
                                             *mult,
                                         ) else { continue; };
-                                        let book_key = format!("kucoin:{}", sym);
-                                        if l2_books
-                                            .get(&book_key)
-                                            .map(|book| book.updated_ms >= source_ms)
-                                            .unwrap_or(false)
-                                        {
-                                            continue;
-                                        }
-                                        if let Some(mut venue) = price_map.get_mut("kucoin") {
-                                            apply_depth_ticker(
-                                                &mut venue, sym, &bids, &asks, source_ms,
-                                            );
-                                        }
-                                        l2_books.insert(
-                                            book_key,
+                                        if publish_depth_book(
+                                            l2_books, price_map, sym,
                                             L2Snapshot {
                                                 bids,
                                                 asks,
                                                 updated_ms: source_ms,
                                                 received_ms: now_ms,
                                             },
-                                        );
-                                        signal.notify_one();
+                                        ) {
+                                            signal.notify_one();
+                                        }
                                         continue;
                                     }
                                     if l2_books
@@ -1164,6 +1188,33 @@ mod tests {
         assert!(is_classic_depth_baseline("XBTUSDTM"));
         assert!(!is_classic_depth_baseline("ETHUSDTM"));
         assert_eq!(681usize.div_ceil(CLASSIC_SYMBOLS_PER_SHARD), 5);
+    }
+
+    #[test]
+    fn discovery_uses_the_preflight_rate_and_clears_stale_contract_metadata() {
+        let prices = PriceMap::default();
+        let payload = json!({"data":[
+            {"symbol":"AUSDTM","multiplier":"0.001","turnoverOf24h":"600000",
+             "period":1,"predictedFundingFeeRate":"-0.003","fundingFeeRate":0.001},
+            {"symbol":"BUSDTM","multiplier":1,"period":1,"fundingFeeRate":"0.002"},
+            {"symbol":"CUSDTM","multiplier":1,"period":0,"predictedFundingFeeRate":"-0.02"},
+            {"symbol":"DUSDTM","turnoverOf24h":600000}
+        ]});
+        let universe = parse_contract_universe(&payload, &prices).unwrap();
+        assert_eq!(universe.symbol_map["AUSDTM"].1, 0.001);
+        assert!(!universe.symbol_map.contains_key("DUSDTM"));
+        {
+            let venue = prices.get("kucoin").unwrap();
+            assert_eq!(venue["AUSDT"].vol, 600_000.0);
+            assert_eq!(venue["AUSDT"].funding_rate, -0.003);
+            assert_eq!(venue["BUSDT"].funding_rate, 0.002);
+            assert_eq!(venue["CUSDT"].funding_rate, 0.0);
+        }
+        let missing = json!({"data":[{"symbol":"AUSDTM","multiplier":0.001}]});
+        parse_contract_universe(&missing, &prices).unwrap();
+        let venue = prices.get("kucoin").unwrap();
+        assert_eq!(venue["AUSDT"].vol, 0.0);
+        assert_eq!(venue["AUSDT"].funding_rate, 0.0);
     }
 
     #[test]
@@ -1379,6 +1430,25 @@ mod tests {
     }
 
     #[test]
+    fn late_kucoin_publications_cannot_rewind_the_book_or_claim_pro_freshness() {
+        let pair = "PUBLISHUSDT";
+        let prices = PriceMap::default();
+        prices.insert("kucoin".into(), HashMap::new());
+        let books = L2OrderbookMap::default();
+        let publish = |source_ms, bid| publish_depth_book(&books, &prices, pair, L2Snapshot {
+            bids: vec![(bid, 2.0)], asks: vec![(bid + 1.0, 3.0)],
+            updated_ms: source_ms, received_ms: 10_000,
+        });
+        assert!(publish(9_900, 100.0));
+        assert!(!publish(9_800, 95.0));
+        assert!(!publish(9_900, 96.0));
+        assert_eq!(books.get("kucoin:PUBLISHUSDT").unwrap().updated_ms, 9_900);
+        assert_eq!(prices.get("kucoin").unwrap()[pair].bid, 100.0);
+        assert_eq!(ticker_source_ms(pair), Some(9_900));
+        assert!(!pro_depth_is_fresh(pair, 10_000));
+    }
+
+    #[test]
     fn pro_incremental_book_applies_absolute_updates_and_removals() {
         let mut book = ProBook::default();
         let snapshot = json!({
@@ -1409,6 +1479,33 @@ mod tests {
         assert!((bids[1].1 - 0.3).abs() < 1e-12);
         assert!((asks[0].1 - 0.6).abs() < 1e-12);
         assert!((asks[1].1 - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn late_pro_frames_build_contiguous_state_without_publishing_stale_depth() {
+        let mut book = ProBook::default();
+        let event = |kind: &str, seq: i64, push: i64, matched: i64, bids: Value, asks: Value| {
+            json!({"t":kind, "P":push * 1_000_000, "d":{
+                "O":seq,"C":seq, "M":matched * 1_000_000, "b":bids,"a":asks
+            }})
+        };
+        let delayed_snapshot = event("snapshot", 10, 8000, 8000,
+            json!([["100","1"],["99","2"]]), json!([["101","4"]]));
+        assert_eq!(advance_pro_book(&mut book, &delayed_snapshot, 10000).unwrap(), None);
+        assert_eq!(book.sequence, 10);
+        let delayed_delta = event("delta", 11, 9990, 9010, json!([["100","0"]]), json!([]));
+        assert_eq!(advance_pro_book(&mut book, &delayed_delta, 10000).unwrap(), None);
+        assert_eq!(book.sequence, 11);
+        let fresh = event("delta", 12, 10001, 10000, json!([]), json!([["101","7"]]));
+        assert_eq!(advance_pro_book(&mut book, &fresh, 10010).unwrap(), Some((10001, false)));
+        assert_eq!(pro_book_snapshot(&book, 1.0).unwrap(), (vec![(99.0, 2.0)], vec![(101.0, 7.0)]));
+        assert_eq!(advance_pro_book(&mut book, &delayed_snapshot, 10010).unwrap(), None);
+        assert_eq!(book.sequence, 12);
+        let invalid = event("delta", 13, 0, 10010, json!([["99","0"]]), json!([]));
+        assert_eq!(advance_pro_book(&mut book, &invalid, 10010).unwrap(), None);
+        assert_eq!(book.sequence, 12);
+        let gap = event("delta", 14, 10012, 10011, json!([]), json!([]));
+        assert!(advance_pro_book(&mut book, &gap, 10015).is_err());
     }
 
     #[test]
@@ -1480,6 +1577,20 @@ mod tests {
         assert_eq!(retained.len(), MAX_PRO_DEPTH_RETAINED_SYMBOLS);
         assert!(retained.contains_key("WARM0"));
         assert!(!retained.contains_key("WARM19"));
+    }
+
+    #[test]
+    fn pro_handoff_keeps_all_active_books_above_the_warm_tail_limit() {
+        let now = Instant::now();
+        let active: HashSet<_> = (0..=MAX_PRO_DEPTH_RETAINED_SYMBOLS)
+            .map(|idx| format!("PAIR{idx}"))
+            .collect();
+        let mut retained = HashMap::new();
+        refresh_pro_depth_retention(&mut retained, &active, now);
+        refresh_pro_depth_retention(&mut retained, &HashSet::new(), now + Duration::from_millis(20));
+        assert_eq!(retained.len(), active.len());
+        refresh_pro_depth_retention(&mut retained, &HashSet::new(), now + Duration::from_secs(2));
+        assert_eq!(retained.len(), MAX_PRO_DEPTH_RETAINED_SYMBOLS);
     }
 
     #[test]

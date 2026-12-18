@@ -34,6 +34,32 @@ pub struct L2Snapshot {
     pub received_ms: i64,
 }
 
+/// Redundant streams and the REST fallback can finish in either order. The
+/// timestamp comparison and replacement must hold the same shard lock. Release
+/// it before taking a venue price lock (discovery can take them in reverse).
+pub(crate) fn store_newer_book(
+    books: &L2OrderbookMap,
+    key: String,
+    book: L2Snapshot,
+) -> bool {
+    use dashmap::mapref::entry::Entry;
+    if book.updated_ms <= 0 || book.received_ms <= 0 {
+        return false;
+    }
+    match books.entry(key) {
+        Entry::Occupied(mut current) => {
+            if current.get().updated_ms >= book.updated_ms {
+                return false;
+            }
+            current.insert(book);
+        }
+        Entry::Vacant(slot) => {
+            slot.insert(book);
+        }
+    }
+    true
+}
+
 /// Fired after every WS tick update. Engine wakes up and recomputes spreads.
 pub type UpdateSignal = Arc<Notify>;
 
@@ -159,5 +185,31 @@ impl Default for EngineContext {
             entry_decisions: Arc::new(DashMap::new()),
             profiles_db: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_or_duplicate_book_cannot_change_receipt_time_or_prices() {
+        let books = L2OrderbookMap::default();
+        let key = "test:PAIR";
+        let write = |updated_ms, received_ms, price| {
+            store_newer_book(&books, key.to_string(), L2Snapshot {
+                bids: vec![(price, 1.0)],
+                asks: vec![(price + 1.0, 1.0)],
+                updated_ms,
+                received_ms,
+            })
+        };
+        assert!(write(900, 920, 5.0));
+        assert!(write(950, 970, 6.0));
+        assert!(!write(930, 980, 4.0));
+        assert!(!write(950, 990, 3.0));
+        let current = books.get(key).unwrap();
+        assert_eq!((current.updated_ms, current.received_ms), (950, 970));
+        assert_eq!(current.bids[0].0, 6.0);
     }
 }
