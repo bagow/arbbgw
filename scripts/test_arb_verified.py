@@ -1,0 +1,223 @@
+import inspect
+import json
+import sqlite3
+import unittest
+
+from arb_verified import summary
+
+
+class VerifiedTest(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            CREATE TABLE trades (
+                id INTEGER PRIMARY KEY, profile_id, pair, exchange_a, exchange_b, status,
+                accounting_status, entry_time, exit_time, close_reason, entry_price_a, entry_price_b,
+                exit_price_a, exit_price_b, opened_qty_a, opened_qty_b, closed_qty_a, closed_qty_b,
+                pnl_a, pnl_b, fee_a, fee_b, net_pnl_a, net_pnl_b,
+                gross_pnl, commission_cost, funding_cost, pnl, accounting_error);
+            CREATE TABLE execution_orders (
+                trade_id, leg, exchange, client_id TEXT PRIMARY KEY, created_ms, request, observation);
+            CREATE TABLE execution_observations (client_id, observed_ms, observation);
+            CREATE TABLE execution_plans (trade_id INTEGER PRIMARY KEY, plan);
+            CREATE TABLE funding_events (trade_id, exchange, time_ms, cost);
+        """)
+
+    def add_trade(self, ident=2050, qty_a=2, qty_b=2, price=102, capture=False, profile="real-default"):
+        # A buys at 100. B sells at 101. A closes in two attempts.
+        fee_a, fee_b = (.03 if qty_a else 0), (.02 if qty_b else 0)
+        a = qty_a * (price - 100)
+        b = qty_b * (101 - 102)
+        funding_a, funding_b = (-.2, .03) if capture else (0, 0)
+        net = a + b - fee_a - fee_b - funding_a - funding_b
+        self.db.execute("""
+            INSERT INTO trades VALUES (?,?, 'FOOUSDT','gate','binance',?,'VERIFIED',
+                1000,3000,'TP',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PRIVATE_ERROR')
+        """, (ident, profile, "CLOSED" if qty_a or qty_b else "CANCELLED",
+              100 if qty_a else 0, 101 if qty_b else 0,
+              price if qty_a else None, 102 if qty_b else None, qty_a, qty_b, qty_a, qty_b,
+              a, b, fee_a, fee_b, a - fee_a - funding_a, b - fee_b - funding_b,
+              a + b, fee_a + fee_b, funding_a + funding_b, net))
+        plan = {"signal": {"funding_capture": capture}, "funding_settlement_ms": 2000,
+                "funding_settlements_ms": [1900, 2000], "settings": {"key": "PRIVATE_KEY"}}
+        self.db.execute("INSERT INTO execution_plans VALUES (?,?)", (ident, json.dumps(plan)))
+        if capture:
+            self.db.executemany("INSERT INTO funding_events VALUES (?,?,?,?)", [
+                (ident, "gate", 1900, funding_a), (ident, "binance", 2000, funding_b)])
+
+        def order(leg, seq, qty, px, partial=False):
+            client = f"PRIVATE_CLIENT_{ident}{leg}{seq}"
+            req = dict(client_id=client, pair="FOOUSDT", quantity=2 if partial or not qty else qty,
+                       is_buy=(leg == "A") != bool(seq), reduce_only=bool(seq))
+            obs = dict(state="Cancelled" if partial or not qty else "Filled", filled_quantity=qty,
+                       order_id=f"PRIVATE_RECEIPT_{ident}_{seq}" if qty else None,
+                       average_price=px if qty else None, fee=.01 if qty else None)
+            self.db.execute("INSERT INTO execution_orders VALUES (?,?,?,?,?,?,?)", (
+                ident, leg, "gate" if leg == "A" else "binance", client,
+                1100 if not seq else 2100 + seq, json.dumps(req), json.dumps(obs)))
+
+        order("A", 0, qty_a, 100)
+        order("B", 0, qty_b, 101)
+        if qty_a:
+            order("A", 1, qty_a / 2, price - .5, partial=True)
+            order("A", 2, qty_a / 2, price + .5)
+        if qty_b:
+            order("B", 1, qty_b, 102)
+
+    def report(self):
+        self.db.commit()
+        self.db.execute("PRAGMA query_only=ON")
+        try:
+            result = summary(self.db, 2049, "real-default")
+            self.assertFalse(self.db.in_transaction)
+            self.assertNotIn("PRIVATE", json.dumps(result, allow_nan=False))
+            return result
+        finally:
+            self.db.execute("PRAGMA query_only=OFF")
+
+    def test_scope_and_totals(self):
+        self.add_trade(2049)
+        self.add_trade(2050, profile="other")
+        self.add_trade(2051, qty_b=0)  # positive unhedged unwind
+        self.add_trade(2052, qty_a=0)  # negative unhedged unwind
+        self.add_trade(2053, qty_b=1)  # unequal exposures
+        self.add_trade(2054, capture=True)
+        self.add_trade(2055, price=101)  # flat before fees
+        self.add_trade(2056, qty_a=0, qty_b=0)
+        report = self.report()
+        self.assertTrue(report["clean"])
+        self.assertEqual(report["verified_count"], 5)
+        self.assertEqual((report["wins"], report["losses"], report["first_win_id"]), (1, 2, 2054))
+        self.assertAlmostEqual(report["net_usdt"], 3.97 - 2.02 + 2.95 + 2.12 - .05)
+        self.assertFalse(report["trades"][2]["balanced"])
+        self.assertEqual(report["trades"][1]["exit_price_a"], 102)
+
+    def test_unresolved_and_empty(self):
+        self.add_trade(qty_a=0, qty_b=0)
+        self.assertTrue(self.report()["clean"])
+        self.add_trade(2051)
+        self.add_trade(2052)
+        self.add_trade(2053)
+        self.db.execute("UPDATE trades SET status='OPEN' WHERE id=2051")
+        self.db.execute("UPDATE trades SET accounting_status='FUNDING_PENDING' WHERE id=2052")
+        self.db.execute("UPDATE trades SET status='CANCELLED' WHERE id=2053")
+        report = self.report()
+        self.assertFalse(report["clean"])
+        self.assertEqual(report["unresolved_count"], 3)
+        self.assertEqual(report["verified_count"], 0)
+        self.assertIsNone(report["first_win_id"])
+
+    def test_corrupted_evidence_cannot_win(self):
+        self.add_trade(capture=True)
+        for update in (
+            "UPDATE trades SET pnl=5",
+            "UPDATE trades SET closed_qty_b=1",
+            "UPDATE trades SET fee_a=1",
+            "UPDATE trades SET gross_pnl=5",
+            "UPDATE trades SET funding_cost=0",
+            "UPDATE trades SET exit_price_a=1e999",
+            "DELETE FROM execution_orders WHERE leg='A'",
+            "UPDATE execution_orders SET observation='PRIVATE_FAILURE'",
+            "UPDATE execution_orders SET observation=json_set(observation,'$.fee',NULL)",
+            "UPDATE execution_orders SET observation=json_set(observation,'$.state','Unknown')",
+            "UPDATE execution_orders SET observation=json_set(observation,'$.order_id','same')",
+            "UPDATE execution_orders SET request=json_set(request,'$.pair','OTHERUSDT')",
+            "UPDATE execution_orders SET request=json_set(request,'$.is_buy',json('true'))",
+            "DELETE FROM funding_events WHERE exchange='gate'",
+            "UPDATE funding_events SET exchange='gate'",
+        ):
+            with self.subTest(update=update):
+                self.db.execute("SAVEPOINT change")
+                try:
+                    self.db.execute(update)
+                    result = summary(self.db, 2049, "real-default")
+                    self.assertTrue(self.db.in_transaction)
+                    self.assertEqual(result["unresolved_count"], 1)
+                    self.assertEqual(result["wins"], 0)
+                    self.assertNotIn("PRIVATE", json.dumps(result, allow_nan=False))
+                finally:
+                    self.db.execute("ROLLBACK TO change")
+                    self.db.execute("RELEASE change")
+
+    def test_zero_funding_requires_receipts_for_capture(self):
+        self.add_trade()
+        self.db.execute("UPDATE execution_plans SET plan=json_set(plan,'$.signal.funding_capture',1)")
+        self.assertFalse(self.report()["clean"])
+        self.db.executemany("INSERT INTO funding_events VALUES (2050,?,2000,0)", [
+            ("gate",), ("binance",)])
+        self.assertTrue(self.report()["clean"])
+
+    def test_capture_closed_one_leg_before_settlement(self):
+        self.add_trade(capture=True)
+        # A was flat at 1800. Only B was exposed at settlement. A subsequent
+        # fee correction is not a new fill, even if observed after exit_time.
+        self.db.execute("UPDATE execution_orders SET created_ms=1700 WHERE leg='A' AND created_ms>2000")
+        self.db.execute("""
+            INSERT INTO execution_observations
+            SELECT client_id,created_ms+100,observation FROM execution_orders
+        """)
+        self.db.execute("""
+            INSERT INTO execution_observations
+            SELECT client_id,5000,observation FROM execution_orders
+        """)
+        self.db.execute("DELETE FROM funding_events WHERE exchange='gate'")
+        self.db.execute("UPDATE trades SET funding_cost=.03,pnl=pnl-.2,net_pnl_a=net_pnl_a-.2")
+        report = self.report()
+        self.assertTrue(report["clean"])
+        self.assertEqual(report["wins"], 1)
+        self.assertAlmostEqual(report["net_usdt"], 1.92)
+        # Leave one partial close unconfirmed until after the boundary. The
+        # later matching quantity must control whether a receipt is needed.
+        self.db.execute("""
+            UPDATE execution_observations SET observed_ms=2000
+            WHERE client_id='PRIVATE_CLIENT_2050A2' AND observed_ms=1800
+        """)
+        self.assertEqual(self.report()["trades"][0]["issue"], "missing_settlement_a")
+
+    def test_cross_trade_receipts_and_symbol_scope(self):
+        self.add_trade(2050)
+        self.add_trade(2051)
+        self.db.execute("""
+            UPDATE execution_orders SET observation=replace(observation,'2051_','2050_')
+            WHERE trade_id=2051
+        """)
+        report = self.report()
+        self.assertEqual(report["wins"], 0)
+        self.assertEqual(report["unresolved_count"], 2)
+        self.assertTrue(all(row["issue"] == "duplicate_receipt" for row in report["trades"]))
+        # Monitoring begins after the first trade, but its receipts remain owned.
+        report = summary(self.db, 2050, "real-default")
+        self.assertEqual(report["unresolved_count"], 1)
+        self.assertIsNone(report["first_win_id"])
+        self.db.execute("UPDATE trades SET pair='OTHERUSDT' WHERE id=2051")
+        self.db.execute("UPDATE execution_orders SET request=replace(request,'FOOUSDT','OTHERUSDT') "
+                        "WHERE trade_id=2051")
+        self.assertEqual(self.report()["wins"], 2)
+
+    def test_ema_delayed_close_and_redaction(self):
+        self.add_trade()
+        self.db.execute("UPDATE trades SET exit_time=64000,close_reason='PRIVATE_CLIENT_2050A0'")
+        self.db.execute("UPDATE execution_plans SET plan=json_set(plan,'$.funding_deadline_ms',3000)")
+        report = self.report()
+        self.assertFalse(report["clean"])
+        self.assertEqual(report["trades"][0]["issue"], "missing_boundary_funding")
+        self.assertIsNone(report["trades"][0]["close_reason"])
+        self.db.execute("INSERT INTO funding_events VALUES (2050,'gate',63000,0)")
+        self.assertTrue(self.report()["clean"])
+
+    def test_standalone_payload_and_history_limit(self):
+        for ident in range(2050, 2070):
+            self.add_trade(ident)
+        namespace = {}
+        exec(inspect.getsource(summary), namespace)
+        result = namespace["summary"](self.db, 2049, "real-default")
+        self.assertEqual(result["wins"], 20)
+        self.assertEqual(result["first_win_id"], 2050)
+        self.assertEqual([t["id"] for t in result["trades"]], list(range(2069, 2057, -1)))
+        self.assertEqual(result, self.report())
+
+
+if __name__ == "__main__":
+    unittest.main()

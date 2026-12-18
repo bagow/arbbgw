@@ -1,0 +1,271 @@
+"""Reconcile the live bot's SQLite journal without connecting to any exchange."""
+
+
+def summary(db, after_id, profile_id):
+    """Audit one snapshot. Designed for inspect.getsource on a read-only host.
+
+    All verified outcomes contribute to net_usdt. Only a balanced pair of
+    opposing entries can win. Unresolved trades never contribute a provisional
+    PnL. The journal cannot establish that an exchange has posted all charges.
+    """
+    import json
+    import math
+    import re
+    from collections import deque
+
+    class Incomplete(Exception):
+        pass
+
+    def require(ok, code):
+        if not ok:
+            raise Incomplete(code)
+
+    def number(x):
+        require(type(x) in (float, int) and math.isfinite(x), "missing_or_invalid_number")
+        return x
+
+    def matches(actual, expected, code):
+        require(math.isclose(number(actual), number(expected), rel_tol=1e-10, abs_tol=1e-9), code)
+
+    def duplicate_receipts():
+        # An exchange order may belong to only one client order. Include earlier
+        # and other-profile trades on the same symbols so copying a receipt into
+        # the monitored range cannot turn a historical win into a new one.
+        seen, duplicates = set(), set()
+        rows = db.execute("""
+            SELECT t.pair,o.exchange,o.observation FROM trades t
+            JOIN execution_orders o ON o.trade_id=t.id
+            WHERE t.pair IN (SELECT pair FROM trades WHERE id>? AND profile_id=?
+                             AND status='CLOSED' AND accounting_status='VERIFIED')
+        """, (after_id, profile_id))
+        for row in rows:
+            try:
+                obs = json.loads(row["observation"])
+                order_id = obs.get("order_id")
+                if not isinstance(order_id, str) or not obs.get("filled_quantity", 0) > 0:
+                    continue
+            except (TypeError, ValueError, AttributeError, RecursionError):
+                # The per-trade audit rejects malformed evidence in scope.
+                continue
+            key = row["exchange"], row["pair"], order_id.strip()
+            if key in seen:
+                duplicates.add(key)
+            seen.add(key)
+        return duplicates
+
+    def capture_evidence(t, leg, fills, events, earliest, settlement):
+        # Match Journal::funding_bounds and settlement::capture_window. A
+        # fee-only update can arrive after the position was already flat.
+        first_send, last_close, proven_open = math.inf, -math.inf, 0.0
+        for client, submitted, qty, reduce in fills:
+            history = db.execute("""
+                SELECT observed_ms,observation FROM execution_observations
+                WHERE client_id=? ORDER BY observed_ms
+            """, (client,))
+            confirmed = next((h["observed_ms"] for h in history
+                              if json.loads(h["observation"])["filled_quantity"] == qty),
+                             t["exit_time"])
+            require(t["entry_time"] <= submitted <= confirmed <= t["exit_time"], "fill_time")
+            if reduce:
+                last_close = max(last_close, confirmed)
+                if submitted <= settlement:
+                    proven_open -= qty
+            else:
+                first_send = min(first_send, submitted)
+                if confirmed < earliest:
+                    proven_open += qty
+        require(first_send <= last_close, "missing_fill_times")
+        overlaps = first_send <= settlement and last_close >= earliest
+        end = last_close
+        if overlaps and proven_open > 1e-9:
+            end = max(end, settlement + 90_000)
+        require(all(first_send <= when <= end for when, _ in events), "funding_time")
+        if overlaps:
+            require(any(abs(when - settlement) <= 90_000 for when, _ in events),
+                    "missing_settlement_" + leg)
+
+    def funding(t, opened, fills):
+        events = {"a": [], "b": []}
+        for event in db.execute(
+                "SELECT exchange,time_ms,cost FROM funding_events WHERE trade_id=?", (t["id"],)):
+            leg = "a" if event["exchange"] == t["exchange_a"] else "b"
+            require(event["exchange"] == t["exchange_" + leg] and opened[leg] > 0,
+                    "funding_attribution")
+            when = number(event["time_ms"])
+            require(t["entry_time"] <= when <= t["exit_time"] + 90_000, "funding_time")
+            events[leg].append((when, number(event["cost"])))
+
+        # A capture needs an actual ledger entry on each exposed venue.
+        # Zero is valid only when explicitly reported for that settlement.
+        row = db.execute("SELECT plan FROM execution_plans WHERE trade_id=?", (t["id"],)).fetchone()
+        require(row is not None, "missing_plan")
+        plan = json.loads(row["plan"])
+        if plan["signal"].get("funding_capture"):
+            latest = number(plan["funding_settlement_ms"])
+            times = plan.get("funding_settlements_ms")
+            legacy = times is None
+            if legacy:
+                times = [latest, latest]
+            require(len(times) == 2 and max(times) == latest and min(times) > 0
+                    and latest - min(times) <= 60_000, "funding_schedule")
+            for leg, settlement in zip("ab", times):
+                if opened[leg]:
+                    earliest = number(settlement) - (60_000 if legacy else 0)
+                    require(earliest > 0, "funding_schedule")
+                    capture_evidence(t, leg, fills[leg], events[leg], earliest, settlement)
+        elif plan.get("funding_deadline_ms") is not None and all(opened.values()):
+            # EMA plans persist the earlier boundary minus EXIT_BUFFER_MS,
+            # without identifying the venue. Detect at least an empty ledger
+            # when a stalled two-sided close crosses that boundary.
+            earliest = number(plan["funding_deadline_ms"]) + 60_000
+            if t["entry_time"] <= earliest <= t["exit_time"]:
+                require(any(abs(when - earliest) <= 90_000
+                            for values in events.values() for when, _ in values),
+                        "missing_boundary_funding")
+        return {leg: math.fsum(cost for _, cost in values) for leg, values in events.items()}
+
+    def audit(t):
+        cancelled = t["status"] == "CANCELLED"
+        require(cancelled or (t["status"] == "CLOSED" and t["accounting_status"] == "VERIFIED"),
+                "pending")
+        a, b = t["exchange_a"], t["exchange_b"]
+        require(a and b and a != b, "venues")
+        opened, closed = dict.fromkeys("ab", 0.0), dict.fromkeys("ab", 0.0)
+        entry, exit_, fees = (dict.fromkeys("ab", 0.0) for _ in range(3))
+        buys = {}
+        fills = {"a": [], "b": []}
+        for row in db.execute(
+                "SELECT leg,exchange,client_id,created_ms,request,observation FROM execution_orders "
+                "WHERE trade_id=?", (t["id"],)):
+            req, obs = json.loads(row["request"]), json.loads(row["observation"])
+            require(row["leg"] in ("A", "B"), "leg")
+            leg = row["leg"].lower()
+            require(row["exchange"] == t["exchange_" + leg] and req["pair"] == t["pair"]
+                    and req["client_id"] == row["client_id"], "order_attribution")
+            state = obs["state"]
+            require(state in ("Filled", "Cancelled", "Rejected"), "nonterminal")
+            qty, requested = number(obs["filled_quantity"]), number(req["quantity"])
+            require(requested > 0 and 0 <= qty <= requested * (1 + 1e-8), "fill_quantity")
+            if not qty:
+                require(state != "Filled" and obs.get("fee") in (None, 0), "invalid_no_fill")
+                continue
+            require(not cancelled and state != "Rejected", "unexpected_fill")
+            require(state != "Filled" or math.isclose(qty, requested, rel_tol=1e-8),
+                    "incomplete_fill")
+            order_id = obs.get("order_id")
+            require(isinstance(order_id, str) and order_id.strip(), "missing_receipt")
+            key = row["exchange"], t["pair"], order_id.strip()
+            require(key not in duplicates, "duplicate_receipt")
+            price = number(obs["average_price"])
+            require(price > 0, "fill_price")
+            fees[leg] += number(obs.get("fee"))
+            reduce, buy = req["reduce_only"], req["is_buy"]
+            require(type(reduce) is bool and type(buy) is bool, "side")
+            fills[leg].append((row["client_id"], row["created_ms"], qty, reduce))
+            entry_buy = buy != reduce
+            require(buys.setdefault(leg, entry_buy) == entry_buy, "inconsistent_side")
+            if reduce:
+                closed[leg] += qty
+                exit_[leg] += price * qty
+            else:
+                opened[leg] += qty
+                entry[leg] += price * qty
+
+        if cancelled:
+            fields = ("pnl", "gross_pnl", "commission_cost", "funding_cost",
+                      "opened_qty_a", "opened_qty_b", "closed_qty_a", "closed_qty_b")
+            require(all(t[k] in (None, 0) for k in fields) and not db.execute(
+                "SELECT 1 FROM funding_events WHERE trade_id=?", (t["id"],)).fetchone(),
+                "cancelled_with_exposure")
+            return None
+
+        require(buys and len(set(buys.values())) == len(buys), "missing_or_same_side_entries")
+        require(0 < number(t["entry_time"]) <= number(t["exit_time"]), "trade_time")
+        costs = funding(t, opened, fills)
+        gross = {}
+        for leg in "ab":
+            require(abs(opened[leg] - closed[leg]) <= 1e-9, "residual")
+            require((opened[leg] > 0) == (closed[leg] > 0), "unpaired_fills")
+            matches(t["opened_qty_" + leg], opened[leg], "opened_qty")
+            matches(t["closed_qty_" + leg], closed[leg], "closed_qty")
+            if opened[leg]:
+                matches(t["entry_price_" + leg], entry[leg] / opened[leg], "entry_price")
+                matches(t["exit_price_" + leg], exit_[leg] / closed[leg], "exit_price")
+            gross[leg] = (exit_[leg] - entry[leg]) * (1 if buys.get(leg) else -1)
+            matches(t["pnl_" + leg], gross[leg], "leg_gross")
+            matches(t["fee_" + leg], fees[leg], "leg_fee")
+            matches(t["net_pnl_" + leg], gross[leg] - fees[leg] - costs[leg], "leg_net")
+        matches(t["gross_pnl"], sum(gross.values()), "gross")
+        matches(t["commission_cost"], sum(fees.values()), "fees")
+        matches(t["funding_cost"], sum(costs.values()), "funding")
+        net = sum(gross.values()) - sum(fees.values()) - sum(costs.values())
+        matches(t["pnl"], net, "net")
+        balanced = len(buys) == 2 and math.isclose(opened["a"], opened["b"], rel_tol=1e-8)
+        return net, balanced
+
+    def public_row(t):
+        # Never pass free-form accounting errors, request JSON or IDs through.
+        out = {"id": t["id"]}
+        allowed = {
+            "status": ("OPEN", "ENTRY", "CLOSING", "CLOSED", "RECONCILING", "CANCELLED"),
+            "accounting_status": ("PENDING", "FUNDING_PENDING", "FEES_PENDING", "VERIFIED",
+                                  "LEGACY_UNVERIFIED"),
+            "close_reason": ("TP", "MANUAL_CLOSE", "HARD_STOP", "TRAILING_STOP", "TIME_STOP",
+                             "FUNDING_CAPTURE_COMPLETE", "FUNDING_BOUNDARY", "PARTIAL_HEDGE",
+                             "ENTRY_UNFILLED", "HEDGE_UNAVAILABLE", "DUAL_ENTRY_UNKNOWN",
+                             "ORDER_OUTCOME_UNKNOWN", "INTERRUPTED_ENTRY"),
+        }
+        for name, codes in allowed.items():
+            out[name] = t[name] if t[name] in codes else None
+        for name in ("pair", "exchange_a", "exchange_b"):
+            val = t[name]
+            pattern = r"[a-zA-Z0-9_.-]{1,44}USDT" if name == "pair" else r"[a-z0-9]{1,16}"
+            out[name] = val if isinstance(val, str) and re.fullmatch(pattern, val) else None
+        for name in ("entry_time", "exit_time", "entry_price_a", "entry_price_b",
+                     "exit_price_a", "exit_price_b", "opened_qty_a", "opened_qty_b",
+                     "closed_qty_a", "closed_qty_b", "gross_pnl", "commission_cost",
+                     "funding_cost", "pnl"):
+            val = t[name]
+            out[name] = val if type(val) in (float, int) and math.isfinite(val) else None
+        return out
+
+    wins = losses = unresolved = 0
+    first_win = None
+    results = []
+    recent = deque(maxlen=12)
+    own_transaction = not db.in_transaction
+    if own_transaction:
+        db.execute("BEGIN")
+    try:
+        duplicates = duplicate_receipts()
+        for t in db.execute("SELECT * FROM trades WHERE id>? AND profile_id=? ORDER BY id",
+                            (after_id, profile_id)):
+            item = public_row(t)
+            try:
+                result = audit(t)
+            except Incomplete as exc:
+                item["issue"] = str(exc)
+            except (TypeError, ValueError, KeyError, AttributeError, OverflowError, RecursionError):
+                item["issue"] = "invalid_evidence"
+            else:
+                if result is None:  # an empty cancellation
+                    continue
+                net, balanced = result
+                results.append(net)
+                item.update(balanced=balanced, net_usdt=net)
+                if balanced and net > 1e-9 and t["pnl"] > 1e-9:
+                    wins += 1
+                    if first_win is None:
+                        first_win = t["id"]
+                if net < 0:
+                    losses += 1
+            item["verified"] = "issue" not in item
+            unresolved += int(not item["verified"])
+            recent.appendleft(item)
+    finally:
+        if own_transaction:
+            db.rollback()
+
+    return dict(verified_count=len(results), wins=wins, losses=losses,
+                net_usdt=math.fsum(results), unresolved_count=unresolved,
+                trades=list(recent), first_win_id=first_win, clean=unresolved == 0)

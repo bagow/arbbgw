@@ -1,0 +1,63 @@
+import copy
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import arb_results as results
+
+
+class ResultsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+        self.state = dict(after_id=12, as_of_ms=1700000000000, started_ms=1699999990000,
+                          shadow_last_ms=1699999999000, data_errors=0, profile_id="real-default",
+                          profile={"enabled": True}, goal_met=False,
+                          ledger=dict(wins=0, verified_count=0, losses=0, unresolved_count=0,
+                                      net_usdt=0.0, first_win_id=None, trades=[], clean=True),
+                          analysis=dict(counts={"profile/book_freshness": 5}, paper_open=1,
+                                        paper_totals={"profile": dict(wins=2, losses=0, incomplete=0,
+                                                                      net_usdt=4.2)}))
+
+    def test_paper_only_then_first_and_final_real_alert_once(self):
+        with patch.object(results, "fetch", return_value=self.state), patch.object(results, "notify") as alert:
+            self.assertFalse(results.sync(self.out, 12))
+            alert.assert_not_called()
+            self.state["ledger"].update(wins=1, verified_count=2, first_win_id=14, net_usdt=-0.04)
+            self.assertFalse(results.sync(self.out, 12))
+            self.assertFalse(results.sync(self.out, 12))
+            alert.assert_called_once()
+            self.assertIn("№14", alert.call_args.args[0])
+            self.state["ledger"].update(wins=2, verified_count=3, net_usdt=0.01)
+            self.state["goal_met"] = True
+            self.assertTrue(results.sync(self.out, 12))
+            self.assertTrue(results.sync(self.out, 12))
+            self.assertEqual(alert.call_count, 2)
+            self.assertTrue((self.out / "complete").exists())
+
+    def test_failed_notification_retries_and_blocks_completion(self):
+        self.state["ledger"].update(wins=2, verified_count=2, first_win_id=14, net_usdt=0.01)
+        self.state["goal_met"] = True
+        with patch.object(results, "fetch", return_value=self.state), patch.object(
+                results, "notify", side_effect=[OSError(), None]):
+            self.assertFalse(results.sync(self.out, 12))
+            self.assertFalse((self.out / "complete").exists())
+            self.assertTrue(results.sync(self.out, 12))
+
+    def test_refuse_wrong_session_or_inconsistent_result(self):
+        for change in (dict(after_id=0), dict(profile_id="wrong"), dict(goal_met=True)):
+            with self.assertRaises(ValueError):
+                results.validate({**copy.deepcopy(self.state), **change}, 12)
+
+    def test_stale_snapshot_and_failed_fetch(self):
+        now = self.state["as_of_ms"]
+        self.assertNotIn("задерживается", results.render(self.state, now))
+        self.assertIn("задерживается", results.render(self.state, now + 310000))
+        with patch.object(results, "fetch", side_effect=[self.state, OSError()]):
+            results.sync(self.out, 12)
+            self.assertFalse(results.sync(self.out, 12))
+        report = (self.out / "report.md").read_text()
+        self.assertIn("задерживается", report)
+        self.assertIn("устарел стакан", report)

@@ -71,6 +71,31 @@ New samples include local receipt times and the cached funding schedule for each
 
 To model a rejected nomination, add `--diagnose-nominations-since-ms <unix_ms>` to the replay command. Each nomination has at most one `paper_trade`, starting at the first qualifying confirmation. The simulation assumes full VWAP fills, the original EMA baseline and the sampled fees. It bypasses the rejected stability or volume check, fee age and private readiness. It cannot verify funding blackouts or reconstruct price moves between observations. Check `max_gap_ms` before interpreting a result. An unresolved exit has null PnL. The simulation reads the shadow database and never sends orders.
 
+### Continuous read-only evaluation
+
+Use the last trade ID before observation as a fixed baseline. Run the observer under a separate process with read-only access to the three SQLite databases, no network access and a private writable output directory. Use a fresh directory per baseline and profile.
+
+```bash
+python3 -EsB scripts/arb_watch.py --db-dir /home/opc/core-node \
+  --profile real-default --after-id "$BASELINE" \
+  --output "$HOME/cex-arb-observe-$BASELINE/reports"
+```
+
+The observer checks the journal every 30 seconds. Add `--once` for one journal check. `status.json` and `report.md` contain the latest results. A ring of 168 hourly files stores recent snapshots. The observer stops after writing `verified-profit.json` when two or more balanced hedges have closed profitably, the total verified net for the profile is positive and all post-baseline trades are reconciled. This ends observation only. The trading engine runs independently.
+
+- `arb_verified.py` cross-checks local receipts, quantities, costs and accounting totals. Losses and one-sided outcomes contribute to the total. Empty cancellations are excluded. The observer cannot independently retrieve missing exchange charges or reconstruct per-venue funding schedules that were never recorded.
+- Replay starts at the end of the shadow log on each observer start. Restarting resets research counters and paper trades. The live audit always starts from the fixed baseline. The L1 hurdle uses the fee estimates available at capture. An observation can pass this hurdle and still fail the checks for executable depth, fee freshness or private readiness.
+- The diagnostic variant relaxes the stability and metadata checks. Both paper models assume full fills at rounded IOC caps and invalidate exits after gaps longer than 750 ms. Missing data can hide losses or profits. Paper outcomes and projected funding payments never count toward the live result.
+
+For the `real-default` profile, `arb_results.py` can mirror the report to a Linux desktop. It expects an SSH host with an existing trusted host key, an `opc` login, the above remote directory layout and `notify-send`. Set `ARB_OBSERVER_HOST` to the server IPv4 address in the local environment and run the following in the user session.
+
+```bash
+python3 -IsB scripts/arb_results.py --after-id "$BASELINE" \
+  --output "$HOME/.local/state/cex-arb/after-$BASELINE"
+```
+
+The desktop process polls once a minute, marks stale results and notifies the logged-in user on the first winning hedge and on completion. When both events are first seen together, it sends one completion notification. The output directory holds the last report and delivery markers. Treat these reports as private trading history.
+
 ## Development and deployment
 
 Run Rust checks, tests, release builds, and Clippy in GitHub Actions only; do not build Rust locally or on the VPS. `.github/workflows/deploy.yml` checks every `fix/**` push and `main` PR, builds release artifacts once, and deploys only tested artifacts. Confirm the exact deployed SHA through `/health`.

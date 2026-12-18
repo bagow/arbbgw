@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Read-only ongoing trade verification and forward replay. No exchange client."""
+import argparse
+from collections import Counter
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import sqlite3
+import time
+
+import arb_verified
+import replay_opportunities as replay
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def stamp(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def atomic(path, value):
+    tmp = path.with_suffix(".tmp-" + path.suffix[1:])
+    tmp.write_text(value, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def readonly(path):
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA query_only=ON")
+    db.execute("PRAGMA cache_size=-1024")
+    db.execute("PRAGMA busy_timeout=1000")
+    return db
+
+
+def profile(db, profile_id):
+    row = db.execute("""
+        SELECT trade_volume AS notional_usdt, min_entry_spread, max_entry_spread,
+            min_structural_deviation, min_depth_percent, take_profit_percent,
+            hard_stop_percent, slippage_percent, max_holding_time_ms, min_volume_millions,
+            trailing_activation_percent, trailing_stop_percent, is_active, disabled_exchanges
+        FROM trading_profiles WHERE id=? AND mode='real' AND strategy_type='ema'
+    """, (profile_id,)).fetchone()
+    if not row:
+        raise ValueError("Missing real profile")
+    tech = dict(db.execute("""SELECT key, value FROM technical_settings WHERE key IN
+        ('intra_spread_max_pct','vol_tolerance_pct','k_sigma','binance_min_notional')"""))
+    config = replay.profile_from_run_config(dict(row), tech)
+    config["enabled"] = bool(row["is_active"])
+    config["disabled_exchanges"] = json.loads(row["disabled_exchanges"] or "[]")
+    return config
+
+
+def target_met(ledger):
+    # A couple of winners and a positive series are a monitoring milestone,
+    # never an estimator of sustainable returns.
+    return (ledger["clean"] and ledger["unresolved_count"] == 0
+            and ledger["verified_count"] >= ledger["wins"] >= 2
+            and math.isfinite(ledger["net_usdt"]) and ledger["net_usdt"] > 1e-8)
+
+
+def trial_event(sample, config):
+    """Test a fixed alternative on actual prices, without any real preflight."""
+    sp = sample["spread"]
+    if not sp.get("structural_verified"):
+        return None, "no_history"
+    if sample.get("capture_reason") == "low_volume_l1_nomination":
+        return None, "volume"
+    now = sample["recorded_ms"]
+    # A schedule recorded as null cannot prove a safe funding window.
+    # Only use a hypothetical trade between hourly boundaries, flag the gap.
+    times = [(sample.get("funding_" + leg) or {}).get("next_ts") for leg in "ab"]
+    runway = max(300_000, config["max_holding_time_ms"])
+    if any(t is not None and not now + runway < t <= now + 86_400_000 for t in times):
+        return None, "funding_blackout"
+    if None in times and 3_600_000 - now % 3_600_000 <= runway:
+        return None, "unknown_near_funding"
+    event, reason = replay.diagnose_nomination_sample(sample, config)
+    if reason != "priced":
+        return None, reason
+    if not event["budget_pass"]:
+        return None, "entry_budget"
+    if not event["hard_stop_pass"]:
+        return None, "hard_stop"
+    if event["ioc_rejection"]:
+        return None, event["ioc_rejection"]
+    if not all(leg in sample and sample[leg].get("received_ms") for leg in ("book_a", "book_b")):
+        return None, "missing_clock"
+    event["estimated_metadata"] = None in times or any(
+        not isinstance(sample.get("fee_" + leg + "_updated_ms"), int)
+        or not 0 <= now - sample["fee_" + leg + "_updated_ms"] <= replay.FEE_TTL_MS
+        for leg in "ab"
+    )
+    return event, "eligible"
+
+
+class Forward:
+    """One position per virtual strategy and pair. Never writes to trading DBs."""
+
+    def __init__(self):
+        self.open = {}
+        self.pending = {}
+        self.cooldown = {}
+        self.closed = []
+        self.totals = {}
+        self.last = 0
+
+    def interrupt(self, now, reason):
+        self.pending.clear()
+        for key in list(self.open):
+            self.close(key, now, reason)
+
+    def close(self, key, when, reason, value=None):
+        pos = self.open.pop(key)
+        lane, pair = key
+        entry = pos["entry"]
+        trade = dict(lane=lane, pair=pair, direction=entry["route"][3],
+                     entry_ms=entry["recorded_ms"], end_ms=when, outcome=reason,
+                     quantity=entry["quantity"], entry_gross_pct=entry["gross_pct"],
+                     estimated_metadata=entry.get("estimated_metadata", False),
+                     net_usdt=value)
+        self.closed = (self.closed + [trade])[-24:]
+        tally = self.totals.setdefault(lane, dict(wins=0, losses=0, net_usdt=0.0, incomplete=0))
+        if value is None:
+            tally["incomplete"] += 1
+        else:
+            tally["wins"] += int(value > 1e-8)
+            tally["losses"] += int(value < -1e-8)
+            tally["net_usdt"] += value
+        self.cooldown[key] = when + (60_000 if reason == "TP" else 1_800_000)
+
+    def advance(self, now):
+        if now <= self.last:
+            return
+        self.last = now
+        for key, pos in list(self.open.items()):
+            if now - pos["last"] > 750:
+                self.close(key, now, "MISSING_BOOKS")
+        if now // 1000 != getattr(self, "pruned", None):
+            self.pruned = now // 1000
+            self.cooldown = {key: t for key, t in self.cooldown.items() if t > now}
+            self.pending = {key: seq for key, seq in self.pending.items()
+                            if now - seq[-1]["recorded_ms"] <= 250}
+
+    def mark(self, sample):
+        now = sample["recorded_ms"]
+        self.advance(now)
+        pair = sample["spread"]["pair"]
+        for key, pos in list(self.open.items()):
+            if key[1] != pair or now <= pos["last"]:
+                continue
+            entry, config = pos["entry"], pos["config"]
+            valuation = replay.exit_valuation(entry, sample, config["max_book_skew_ms"])
+            if valuation is None:
+                continue
+            avg = valuation["average"]["net_pct"]
+            worst = valuation["worst"]["net_pct"]
+            if not all(map(math.isfinite, (avg, worst))):
+                continue
+            pos["last"] = now
+            pos["peak"] = max(pos["peak"], avg)
+            distance = config["trailing_distance_percent"]
+            if now > pos["deadline"] + 250:
+                self.close(key, now, "NO_DEADLINE_QUOTE")
+                continue
+            if config["hard_stop_percent"] > 0 and worst <= -config["hard_stop_percent"]:
+                outcome = "HARD_STOP"
+            elif (distance > 0 and pos["peak"] >= config["trailing_activation_percent"]
+                  and avg <= max(0, pos["peak"] - distance)):
+                outcome = "TRAILING_STOP"
+            elif worst >= max(0.05, config["take_profit_percent"]):
+                outcome = "TP"
+            elif now >= pos["deadline"]:
+                outcome = "TIME_STOP"
+            else:
+                continue
+            self.close(key, now, outcome, valuation["worst"]["net_usdt"])
+
+    def consider(self, lane, sample, event, config):
+        sp = sample["spread"]
+        key = lane, sp["pair"]
+        route = key + (sp["direction"], sample.get("nomination_ms"))
+        now = sample["recorded_ms"]
+        for previous in list(self.pending):
+            if previous[:2] == key and previous != route:
+                del self.pending[previous]
+        if event is None or key in self.open or now < self.cooldown.get(key, 0):
+            self.pending.pop(route, None)
+            return
+        seq = self.pending.setdefault(route, [])
+        if seq and not 0 < now - seq[-1]["recorded_ms"] <= 250:
+            seq.clear()
+        seq.append(event)
+        if len(seq) > 24:
+            del seq[:-24]
+        confirmed = replay.confirmed_entry(seq, 500)
+        if confirmed is None:
+            return
+        # Both opposing legs must fit the limits. Use the actual rounded caps,
+        # not a mid-price or a hindsight-picked best entry.
+        self.pending.pop(route, None)
+        entry = dict(confirmed, entry_a=confirmed["ioc_limit_a"], entry_b=confirmed["ioc_limit_b"])
+        deadline = now + (config["max_holding_time_ms"] or 3_600_000)
+        if entry.get("funding_deadline_ms"):
+            deadline = min(deadline, entry["funding_deadline_ms"])
+        self.open[key] = dict(entry=entry, config=config, last=now, peak=0.0, deadline=deadline)
+
+
+class Analysis:
+    def __init__(self):
+        self.forward = Forward()
+        self.counters = Counter()
+        self.pairs = Counter()
+        self.nearest = {}
+        self.last_build = None
+        self.last_profile = None
+
+    def economics(self, row, config):
+        """Check the price hurdle independently of fee refresh and L2 availability."""
+        sp = row["spread"]
+        if not replay.directional_structural_regime_is_stable(sp):
+            self.counters["l1/unstable"] += 1
+            return
+        cost = replay.break_even_pct(*replay.sample_fees(row, config))
+        if cost is None:
+            self.counters["l1/no_estimate"] += 1
+            return
+        deviation = max(config["min_structural_deviation"],
+                        config.get("k_sigma", 0) * (sp.get("spread_sigma_pct") or 0))
+        hurdle = max(config["min_entry_spread"], max(0, sp["structural_spread"]) + cost + deviation)
+        delta = sp["spread"] - hurdle
+        self.counters["l1/below" if delta < 0 else "l1/reached"] += 1
+        pair = sp["pair"]
+        if pair not in self.nearest or self.nearest[pair]["delta_pct"] < delta:
+            self.nearest[pair] = dict(pair=pair, recorded_ms=row["recorded_ms"],
+                                      gross_pct=sp["spread"], hurdle_pct=hurdle, delta_pct=delta)
+
+    def sample(self, row, config):
+        now = row["recorded_ms"]
+        sp = row["spread"]
+        self.counters["sampled"] += 1
+        if self.last_profile != config or self.last_build != row.get("build_sha"):
+            self.forward.interrupt(now, "CONFIG_CHANGE")
+            self.last_profile = config
+            self.last_build = row.get("build_sha")
+        if self.forward.open:
+            self.forward.mark(row)
+        if not config["enabled"] or any(
+            sp.get("exchange" + name) in config["disabled_exchanges"] for name in "AB"
+        ):
+            return
+        name = sp["pair"]
+        regular = row.get("capture_reason") == "discovery"
+        funded = None
+        if regular and row.get("funding_a") and row.get("funding_b"):
+            funded, why = replay.evaluate_funding(row, config)
+            self.counters["funding/" + why] += 1
+        if (not config["min_entry_spread"] <= sp["spread"] <= config["max_entry_spread"]
+                or min(sp["volA"], sp["volB"]) < config["min_volume_usd"]):
+            if self.forward.pending:
+                if regular:
+                    self.forward.consider("profile", row, None, config)
+                self.forward.consider("no_persistence", row, None, config)
+            return
+        if regular:
+            self.economics(row, config)
+            event, reason = replay.evaluate(row, config) if funded is None else (None, "funding_priority")
+            self.counters["profile/" + reason] += 1
+            self.pairs[(name, reason)] += 1
+            self.forward.consider("profile", row, event, config)
+        # Keep the alternate model separate even when both accept the same sample.
+        event, reason = trial_event(row, config)
+        self.counters["paper/" + reason] += 1
+        if not regular:
+            self.pairs[(name, "diagnostic_" + reason)] += 1
+        self.forward.consider("no_persistence", row, event, config)
+
+    def snapshot(self):
+        return dict(build=self.last_build, counts=dict(self.counters),
+                    nearest=sorted(self.nearest.values(), key=lambda p: -p["delta_pct"])[:6],
+                    reasons=[dict(pair=pair, reason=why, count=n)
+                             for (pair, why), n in self.pairs.most_common(16)],
+                    paper_open=len(self.forward.open), paper_closed=self.forward.closed,
+                    paper_totals=self.forward.totals)
+
+
+def read_tail(db, cursor):
+    latest = db.execute("SELECT max(id) FROM book_samples").fetchone()[0] or 0
+    if cursor is None or latest < cursor:
+        return latest, [], 0
+    # Shed old research data instead of competing with the order supervisor.
+    skip = max(0, latest - cursor - 2400)
+    rows = db.execute("SELECT id,snapshot FROM book_samples WHERE id>? ORDER BY id LIMIT 640",
+                      (cursor + skip,)).fetchall()
+    return (rows[-1]["id"] if rows else cursor + skip), rows, skip
+
+
+def render(state):
+    book = state["ledger"]
+    lines = ["# CEX arbitrage", "", "Updated " + stamp(state["as_of_ms"]),
+             "Profile " + state["profile_id"] + " · after trade #" + str(state["after_id"]),
+             "", "## Live, confirmed", "",
+             f"Verified {book['verified_count']} · profitable hedges {book['wins']} · losses {book['losses']}",
+             f"Net {book['net_usdt']:+.8f} USDT · unresolved {book['unresolved_count']}",
+             "Goal met" if state["goal_met"] else "Watching for two profitable hedges and positive total net PnL.",
+             "", "| ID | Pair | State | Exit | Net USDT |", "|---|---|---|---|---:|"]
+    for row in book["trades"]:
+        net = f"{row['net_usdt']:+.8f}" if row["verified"] else "pending"
+        lines.append(f"| {row['id']} | {row['pair']} | {row.get('issue','verified')} | {row['close_reason']} | {net} |")
+    lines += ["", "## Research only", "", "Ticks since " + stamp(state["started_ms"]),
+              "Scanner observations repeat. Simulated profits never count towards the goal.",
+              "The experimental model can use estimated fees and unconfirmed schedules.",
+              "A gap over 750 ms invalidates the simulated exit.", ""]
+    for lane, results in state["analysis"]["paper_totals"].items():
+        lines.append(f"- {lane} · positive {results['wins']} · negative {results['losses']} · "
+                     f"incomplete {results['incomplete']} · modeled {results['net_usdt']:+.8f} USDT")
+    lines += ["", "| Pair | First failed check or eligibility | Observations |", "|---|---|---:|"]
+    for reason in state["analysis"]["reasons"]:
+        lines.append(f"| {reason['pair']} | {reason['reason']} | {reason['count']} |")
+    return "\n".join(lines) + "\n"
+
+
+def report(out, state):
+    payload = json.dumps(state, allow_nan=False, ensure_ascii=False, indent=2) + "\n"
+    atomic(out / "status.json", payload)
+    atomic(out / "report.md", render(state))
+    if state["goal_met"]:
+        atomic(out / "verified-profit.json", payload)
+
+
+def rolling_record(out, state):
+    hour = state["as_of_ms"] // 3_600_000
+    path = out / ("hour-%03d.json" % (hour % 168))
+    atomic(path, json.dumps(state, allow_nan=False) + "\n")
+
+
+def cycle(datadir, out, after_id, profile_id, once=False):
+    analysis = Analysis()
+    started = now_ms()
+    cursor = None
+    last_report = last_history = last_row = 0
+    failures = 0
+    config = None
+    while True:
+        t = now_ms()
+        if not last_report or t - last_report >= 30_000:
+            with closing(readonly(datadir / "real-trader.db")) as db:
+                ledger = arb_verified.summary(db, after_id, profile_id)
+            try:
+                with closing(readonly(datadir / "vps-api.db")) as db:
+                    config = profile(db, profile_id)
+            except (sqlite3.Error, ValueError, KeyError, TypeError):
+                config = None
+                analysis.forward.interrupt(t, "MISSING_CONFIG")
+                failures += 1
+            state = dict(started_ms=started, as_of_ms=t, after_id=after_id, profile_id=profile_id,
+                         ledger=ledger, goal_met=target_met(ledger), profile=config,
+                         analysis=analysis.snapshot(), shadow_last_ms=last_row, data_errors=failures)
+            report(out, state)
+            if t - last_history >= 600_000 or state["goal_met"]:
+                rolling_record(out, state)
+                last_history = t
+            if state["goal_met"] or once:
+                return
+            last_report = t
+        try:
+            with closing(readonly(datadir / "shadow-books.db")) as db:
+                cursor, rows, lost = read_tail(db, cursor)
+            if lost:
+                analysis.counters["skipped_overload"] += lost
+                analysis.forward.interrupt(last_row, "OVERLOAD")
+            for item in rows:
+                try:
+                    row = json.loads(item["snapshot"])
+                    last_row = row["recorded_ms"]
+                    if config:
+                        analysis.sample(row, config)
+                except (ValueError, KeyError, TypeError, IndexError, ArithmeticError, AttributeError):
+                    failures += 1
+                    analysis.forward.interrupt(last_row, "INVALID_DATA")
+            if analysis.forward.open:
+                analysis.forward.advance(max(last_row, now_ms() - 5000))
+        except sqlite3.Error:
+            failures += 1
+        time.sleep(2)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--after-id", type=int, required=True)
+    parser.add_argument("--profile", default="real-default")
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args()
+    if args.after_id < 0:
+        parser.error("negative baseline")
+    os.umask(0o077)
+    args.output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cycle(args.db_dir, args.output, args.after_id, args.profile, args.once)
+
+
+if __name__ == "__main__":
+    main()

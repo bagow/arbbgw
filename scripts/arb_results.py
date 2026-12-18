@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Mirror a read-only arb_watch session and notify this desktop on verified results."""
+import argparse
+from datetime import datetime
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import time
+from zoneinfo import ZoneInfo
+
+
+def stamp(ms):
+    return datetime.fromtimestamp(ms / 1000, ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M:%S")
+
+
+def save(path, text):
+    temp = path.with_suffix(".new-" + path.suffix[1:])
+    temp.write_text(text, encoding="utf-8")
+    temp.replace(path)
+
+
+def fetch(after):
+    host = str(ipaddress.IPv4Address(os.environ["ARB_OBSERVER_HOST"]))
+    cmd = ["ssh", "-F", str(Path.home() / ".ssh/config"), "-T", "-o", "BatchMode=yes",
+           "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+           "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=10",
+           "opc@" + host, f"cat /home/opc/cex-arb-observe-{int(after)}/reports/status.json"]
+    return json.loads(subprocess.run(cmd, check=True, capture_output=True, timeout=30).stdout)
+
+
+def validate(s, after):
+    book = s["ledger"]
+    if s["after_id"] != after or s["profile_id"] != "real-default":
+        raise ValueError("Wrong baseline or profile")
+    if (not math.isfinite(book["net_usdt"]) or not 0 <= book["wins"] <= book["verified_count"]
+            or book["wins"] and (book["first_win_id"] or 0) <= after):
+        raise ValueError("Invalid live counts")
+    goal = (book["wins"] >= 2 and book["clean"] and not book["unresolved_count"]
+            and book["net_usdt"] > 1e-8)
+    if s["goal_met"] is not goal:
+        raise ValueError("Inconsistent goal")
+
+
+CHECKS = {
+    "book_freshness": "устарел стакан",
+    "book_skew": "время стаканов расходится",
+    "l2_entry_window": "спред на нужном объёме вне диапазона",
+    "intra_spread": "широкий спред внутри биржи",
+    "entry_budget": "недостаточно после расходов",
+    "fee_freshness": "нет свежих данных о комиссии",
+    "structural_regime": "фильтр устойчивости спреда",
+    "l1_deviation": "мало отклонение от EMA",
+    "ticker_freshness": "устарела котировка",
+    "hard_stop_compatibility": "слишком близко к стопу",
+    "funding_unavailable": "неизвестно расписание фандинга",
+    "funding_blackout": "близко время фандинга",
+    "eligible": "снимок прошёл фильтры, требуется подтверждение",
+    "ioc_entry_budget": "не хватает запаса при лимитной цене",
+    "reserve_depth": "мало ликвидности",
+}
+
+
+def render(s, now, offline=False):
+    live = s["ledger"]
+    analysis = s["analysis"]
+    counts = analysis["counts"]
+    done = s["goal_met"]
+    lines = ["# Арбитраж на Binance и KuCoin", "",
+             f"Срез на {stamp(s['as_of_ms'])} по Киеву. Профиль `{s['profile_id']}` после сделки №{s['after_id']}.", ""]
+    if offline or (not done and now - s["as_of_ms"] > 300_000):
+        lines += ["> Обновление задерживается. Показаны последние доступные данные.", ""]
+    lines += ["## Реальные сделки", "",
+              f"Подтверждено {live['verified_count']}, прибыльных пар {live['wins']}, "
+              f"убыточных сделок {live['losses']}, ожидают сверки {live['unresolved_count']}.",
+              f"Суммарный результат сверенных сделок с комиссиями и фандингом **{live['net_usdt']:+.8f} USDT**.", "",
+              ("Условие выполнено. Анализ этой серии завершён." if done else
+               "Наблюдение продолжается до двух прибыльных пар и положительного итога всей серии без пропусков в учёте."),
+              "Результат этой серии не доказывает устойчивость стратегии.", ""]
+    if live["trades"]:
+        lines += ["| № | Пара | Закрытие | Сверка | Чистыми, USDT |", "|---|---|---|---|---:|"]
+        for t in live["trades"]:
+            net = f"{t['net_usdt']:+.8f}" if t["verified"] else "—"
+            lines.append(f"| {t['id']} | {t['pair']} | {t['close_reason'] or t['status']} "
+                         f"| {t.get('issue', 'проверено')} | {net} |")
+    lines += ["", "## Проверка входов на записанных стаканах", "",
+              f"С {stamp(s['started_ms'])} обработано {counts.get('sampled', 0)} снимков, "
+              f"пропущено при перегрузке {counts.get('skipped_overload', 0)}, ошибок {s['data_errors']}.",
+              "Счётчики относятся к снимкам. Один сигнал может повторяться много раз. "
+              "Причины получены при воспроизведении фильтров.", ""]
+    if not s.get("profile") or not s["profile"]["enabled"]:
+        lines += ["> Профиль отключён или недоступен.", ""]
+    if not done and now - (s["shadow_last_ms"] or s["started_ms"]) > 300_000:
+        lines += ["> Свежих снимков нет более пяти минут.", ""]
+    reached = counts.get("l1/reached", 0)
+    if "l1/below" in counts or reached:
+        lines += [f"Из {counts.get('l1/below', 0) + reached} обычных снимков с устойчивой EMA "
+                  f"и достаточным объёмом в окне входа порог на лучших ценах достигнут {reached} раз.",
+                  "Расчёт использует доступные оценки комиссий до проверки свежести данных. "
+                  "Для каждой пары ниже приведено наибольшее превышение порога или наименьшая нехватка.",
+                  "", "| Пара | Лучшие цены, % | Порог, % | Разница, п. п. | Время по Киеву |",
+                  "|---|---:|---:|---:|---|"]
+        for p in analysis.get("nearest", []):
+            lines.append(f"| {p['pair']} | {p['gross_pct']:.4f} | {p['hurdle_pct']:.4f} "
+                         f"| {p['delta_pct']:+.4f} | {stamp(p['recorded_ms'])} |")
+        lines.append("")
+    reasons = [(k.split("/", 1)[1], n) for k, n in counts.items() if k.startswith("profile/")]
+    if reasons:
+        lines += ["| Первое условие при проверке профиля | Снимков |", "|---|---:|"]
+        for reason, n in sorted(reasons, key=lambda x: -x[1]):
+            lines.append(f"| {CHECKS.get(reason, reason)} | {n} |")
+    funding = [(k.split("/", 1)[1], n) for k, n in counts.items() if k.startswith("funding/")]
+    if funding:
+        lines += ["", f"Фандинг проверен на {sum(n for _, n in funding)} снимках с двумя расписаниями. "
+                  f"Предварительно подходят {counts.get('funding/eligible', 0)}. "
+                  "Прибыль от фандинга засчитывается только при сверке реальной сделки."]
+    lines += ["", "## Виртуальные сделки", "",
+              "Эти результаты не входят в реальные. Модель без фильтра устойчивости может использовать "
+              "оценочные комиссии и неполное расписание фандинга. Разрывы свыше 750 мс исключают оценку выхода.",
+              "", f"Открыто в модели {analysis['paper_open']}.", ""]
+    for lane, results in analysis["paper_totals"].items():
+        name = "Профиль" if lane == "profile" else "Без фильтра устойчивости"
+        lines += [f"- {name} — прибыльных {results['wins']}, убыточных {results['losses']}, "
+                  f"без оценки {results['incomplete']}, итог оценённых {results['net_usdt']:+.8f} USDT."]
+    return "\n".join(lines) + "\n"
+
+
+def notify(title, body):
+    subprocess.run(["notify-send", "--app-name=cex-arb", "--urgency=critical", title, body],
+                   check=True, timeout=10, capture_output=True)
+
+
+def sync(out, after):
+    status = out / "status.json"
+    now = time.time_ns() // 1_000_000
+    try:
+        s = fetch(after)
+        validate(s, after)
+        text = render(s, now)
+        save(status, json.dumps(s, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, OverflowError):
+        if status.exists():
+            save(out / "report.md", render(json.loads(status.read_text()), now, offline=True))
+        return False
+    save(out / "report.md", text)
+    book = s["ledger"]
+    if s["goal_met"]:
+        marker = out / "complete"
+        title = "Арбитраж · серия закрылась в плюсе"
+    elif book["wins"]:
+        marker = out / "first-win"
+        title = f"Арбитраж · прибыльная сделка №{book['first_win_id']}"
+    else:
+        return False
+    if not marker.exists():
+        body = (f"На {stamp(s['as_of_ms'])} по Киеву прибыльных пар {book['wins']}. "
+                f"Итог по сверенным сделкам {book['net_usdt']:+.8f} USDT. "
+                f"Ожидают сверки {book['unresolved_count']}.")
+        try:
+            notify(title, body)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        save(marker, str(s["as_of_ms"]) + "\n")
+    return s["goal_met"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--after-id", type=int, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    os.umask(0o077)
+    args.output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    while not (args.output / "complete").exists():
+        if sync(args.output, args.after_id):
+            return
+        time.sleep(60)
+
+
+if __name__ == "__main__":
+    main()
