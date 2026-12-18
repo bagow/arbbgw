@@ -68,7 +68,7 @@ const DISCOVERY_REST_REFRESH_SECS: u64 = 1;
 // each candidate's funding deadline just in time.
 const FUNDING_RATE_REFRESH_SECS: u64 = 60;
 // 24 ranked candidates plus the profile-wide maximum of 10 owned trades.
-const MAX_DYNAMIC_DEPTH_SYMBOLS: usize = 40;
+pub(crate) const MAX_DYNAMIC_DEPTH_SYMBOLS: usize = 40;
 // Binance's documented USD-M market-stream endpoints. The `/public/*` relay
 // accepts connections but has been observed delivering ever older events.
 const BINANCE_RAW_WS_URL: &str = "wss://fstream.binance.com/ws";

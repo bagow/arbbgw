@@ -528,6 +528,7 @@ pub fn prewarm_candidate(
     exchange_b: &str,
     pair: &str,
     leverage: f64,
+    fees_only: bool,
     http: Client,
     keys: Arc<ExchangeKeys>,
     ctx: Arc<EngineContext>,
@@ -535,7 +536,7 @@ pub fn prewarm_candidate(
     if candidate_is_prepared(exchange_a, exchange_b, pair, leverage, &ctx) {
         return false;
     }
-    let route_key = format!("{exchange_a}:{exchange_b}:{pair}:{leverage}");
+    let route_key = format!("{exchange_a}:{exchange_b}:{pair}:{leverage}:{fees_only}");
     let inflight = CANDIDATE_PREWARM_INFLIGHT.get_or_init(DashSet::new);
     if inflight.contains(&route_key) {
         return true;
@@ -570,6 +571,13 @@ pub fn prewarm_candidate(
     tokio::spawn(async move {
         let started_ms = now_ms();
         let result = match (get_connector(&exchange_a), get_connector(&exchange_b)) {
+            (Some(ca), Some(cb)) if fees_only => {
+                let (a, b) = tokio::join!(
+                    actual_taker_fee(ca.as_ref(), &exchange_a, &pair, &http, &keys, &ctx),
+                    actual_taker_fee(cb.as_ref(), &exchange_b, &pair, &http, &keys, &ctx),
+                );
+                a.and(b).map(|_| ())
+            }
             (Some(ca), Some(cb)) => {
                 let (
                     fee_a,
@@ -647,6 +655,9 @@ pub fn prewarm_candidate(
             _ => Err("connector unavailable".to_string()),
         };
         match result {
+            Ok(()) if fees_only => {
+                *ctx.scanner_status.entry("funding_fee_probes_total".into()).or_insert(0) += 1;
+            }
             Ok(()) => tracing::info!(
                 "[managed] Candidate prewarm ready for {} {}-{} in {}ms",
                 pair,

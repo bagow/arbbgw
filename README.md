@@ -27,6 +27,14 @@ Each route keeps the best executable price direction and, when different, the di
 
 The default strategy uses an executable L2 spread, a verified EMA structural baseline, round-trip fees, depth, margin, lot-size, freshness, and risk checks. The optional funding-capture path enters only near synchronized funding settlements when conservative funding credit covers immediate liquidation costs and the retained profit target. Funding is reconciled from unique exchange-ledger events; missing evidence never becomes zero funding.
 
+### Candidate selection and execution
+
+A public probe checks the two settlement clocks before a funding watch can use the private preflight queue. A near-settlement route below the estimated four-fee floor can use an idle slot to verify fees without changing leverage. The scanner estimates the remaining funding credit after unwinding the actual quantity. The order of the candidates can change without restarting confirmation on another venue pair. At most one confirmed route per profile and symbol goes to the executor in a cycle.
+
+The scanner confirms updates from the same books it priced. The full stop buffer is required at VWAP. Before reserving any orders the executor tests both rounded IOC prices at the initial movement allowance, then half, a quarter and zero if needed. Both limits must reach the last consumed level and pass the remaining budget and stop checks. This search happens locally and never resubmits an order. Closing quotes use each leg's remaining size and the receipt times of the exact snapshots that supplied the prices.
+
+In `/health`, `scanner_status` separates public funding probes, funding basis failures, uncovered liquidation costs and ordinary EMA budget failures. Observation totals count repeated ticks. `entry_decisions.tightened_ioc_limits` counts times the price allowance was reduced before reservation. Check the execution journal for actual submissions and fills.
+
 ## Safety and accounting
 
 Trade states are `ENTRY → OPEN → CLOSING → CLOSED`; `RECONCILING` means an exchange outcome is still unknown, and `CANCELLED` means no entry fill. Each leg tracks opened and closed base quantity separately.
@@ -60,6 +68,8 @@ scripts/replay_opportunities.py shadow-books.db \
 ```
 
 New samples include local receipt times and the cached funding schedule for each leg. Replay uses a 400 ms receipt-time skew budget. `legacy_book_samples` counts older books that require exchange timestamps as a fallback. The `funding_capture` report counts candidates before confirmation and excludes forecast payments from PnL. Missing schedules cannot establish eligibility for funding capture. Simulated exits cover the EMA strategy only.
+
+To model a rejected nomination, add `--diagnose-nominations-since-ms <unix_ms>` to the replay command. Each nomination has at most one `paper_trade`, starting at the first qualifying confirmation. The simulation assumes full VWAP fills, the original EMA baseline and the sampled fees. It bypasses the rejected stability or volume check, fee age and private readiness. It cannot verify funding blackouts or reconstruct price moves between observations. Check `max_gap_ms` before interpreting a result. An unresolved exit has null PnL. The simulation reads the shadow database and never sends orders.
 
 ## Development and deployment
 

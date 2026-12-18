@@ -271,6 +271,7 @@ struct FundingWatch {
     probe: bool,
     near: bool,
     prepare: bool,
+    check_fees_only: bool,
     score: f64,
 }
 
@@ -336,9 +337,20 @@ fn funding_watch(
         ctx.fee_updated_ms.get(&engine::utils::exchange_pair_key(ex, &row.pair))
             .is_some_and(|t| now >= *t && now - *t <= engine::utils::FEE_TTL_MS)
     });
-    watch.prepare = watch.near && raw >= risk::FUNDING_CAPTURE_WATCH_EDGE_PCT
-        && (!fees_known || credit > 0.99 * 200.0 * (fa + fb) + risk::FUNDING_CAPTURE_MIN_PROFIT_PCT);
+    let above_floor = credit > 0.99 * 200.0 * (fa + fb) + risk::FUNDING_CAPTURE_MIN_PROFIT_PCT;
+    let eligible = watch.near && raw >= risk::FUNDING_CAPTURE_WATCH_EDGE_PCT;
+    watch.prepare = eligible && above_floor;
+    watch.check_fees_only = eligible && !above_floor && !fees_known;
     watch
+}
+
+/// Keep the dynamic socket below its subscription cap even when all 24
+/// preflight routes are active. Open positions get their slots first.
+fn public_warm_slots(wanted: &std::collections::HashSet<String>) -> usize {
+    let used = wanted.iter().filter(|key| key.starts_with("binance:")).count();
+    collector::binance::MAX_DYNAMIC_DEPTH_SYMBOLS
+        .saturating_sub(used + DIAGNOSTIC_L2_PAIR_LIMIT)
+        .min(PUBLIC_L2_WARM_PAIR_LIMIT)
 }
 
 fn publish_wanted(ctx: &state::EngineContext, wanted: std::collections::HashSet<String>) {
@@ -701,7 +713,7 @@ async fn main() -> Result<()> {
                         if watch.probe {
                             probes.push((row, watch.score));
                         }
-                        if watch.near && !watch.prepare {
+                        if watch.near && !watch.prepare && !watch.check_fees_only {
                             fee_filtered += 1;
                         }
                         if row.spread >= entry_discovery_threshold || watch.near {
@@ -831,6 +843,7 @@ async fn main() -> Result<()> {
                         // briefly, so a single L1 wobble cannot churn subscriptions.
                         let mut candidate_rows = 0usize;
                         let mut candidate_preflight_scheduled = false;
+                        let mut fee_probes = Vec::new();
                         let mut binance_depth_prewarm_scheduled = false;
                         let mut kucoin_depth_prewarm_scheduled = false;
                         for &(row, watch, _) in &ranked {
@@ -877,7 +890,7 @@ async fn main() -> Result<()> {
                                         multiplier_b,
                                         ts.vol_tolerance_pct,
                                     )
-                                    && ((watch.prepare
+                                    && (((watch.prepare || watch.check_fees_only)
                                             && row.spread.abs() <= profile.max_entry_spread
                                             && engine::funding_guard::capture_watch(
                                                 &t_e_ctx, &row.exchange_a, &row.exchange_b,
@@ -930,6 +943,12 @@ async fn main() -> Result<()> {
                             let Some(wanted_profile) = wanted_profile else {
                                 continue;
                             };
+                            if watch.check_fees_only
+                                && row.spread < wanted_profile.min_entry_spread * DISCOVERY_PREWARM_RATIO
+                            {
+                                fee_probes.push((row, wanted_profile.leverage));
+                                continue;
+                            }
                             wanted.insert(format!("{}:{}", row.exchange_a, row.pair));
                             wanted.insert(format!("{}:{}", row.exchange_b, row.pair));
                             if !binance_depth_prewarm_scheduled
@@ -968,6 +987,7 @@ async fn main() -> Result<()> {
                                     &row.exchange_b,
                                     &row.pair,
                                     wanted_profile.leverage as f64,
+                                    false,
                                     t_http.clone(),
                                     t_keys.clone(),
                                     t_e_ctx.clone(),
@@ -979,6 +999,20 @@ async fn main() -> Result<()> {
                             }
                         }
 
+                        // An account can pay less than the default fee. Verify that
+                        // possibility without changing leverage or checking open
+                        // orders, and only use an otherwise idle preflight slot.
+                        if !candidate_preflight_scheduled {
+                            for (row, leverage) in fee_probes {
+                                if engine::managed::prewarm_candidate(
+                                    &row.exchange_a, &row.exchange_b, &row.pair,
+                                    leverage as f64, true, t_http.clone(), t_keys.clone(), t_e_ctx.clone(),
+                                ) {
+                                    break;
+                                }
+                            }
+                        }
+
                         // Keep a bounded public L2 head start for the best
                         // liquid routes, including unstable directions. KuCoin's initial Pro snapshot is
                         // too slow to request only after a fleeting excursion
@@ -986,12 +1020,17 @@ async fn main() -> Result<()> {
                         // prewarm or private-account preflight is performed in
                         // this lane, and generate_signals below remains the sole
                         // authority for admission.
+                        let warm_limit = public_warm_slots(&wanted);
+                        let mut retained = 0;
                         t_e_ctx.public_l2_warm_rows.retain(|_, route| {
-                            route.expires_ms > now_ms as i64 && real_profiles.iter().any(|p| {
+                            let keep = retained < warm_limit
+                                && route.expires_ms > now_ms as i64 && real_profiles.iter().any(|p| {
                                 p.is_active && p.strategy_type == "ema"
                                     && !p.disabled_exchanges.contains(&route.row.exchange_a)
                                     && !p.disabled_exchanges.contains(&route.row.exchange_b)
-                            })
+                            });
+                            retained += usize::from(keep);
+                            keep
                         });
                         for route in t_e_ctx.public_l2_warm_rows.iter() {
                             wanted.insert(format!("{}:{}", route.row.exchange_a, route.row.pair));
@@ -1064,7 +1103,7 @@ async fn main() -> Result<()> {
                         });
                         prioritize_one_stable_warm_route(&mut public_warm_rows);
                         for (row, _) in public_warm_rows {
-                            if t_e_ctx.public_l2_warm_rows.len() >= PUBLIC_L2_WARM_PAIR_LIMIT {
+                            if t_e_ctx.public_l2_warm_rows.len() >= warm_limit {
                                 break;
                             }
                             let key_a = format!("{}:{}", row.exchange_a, row.pair);
@@ -1700,6 +1739,9 @@ mod diagnostic_l2_tests {
             ctx.fee_rates.insert(key.clone(), fee);
             ctx.fee_updated_ms.insert(key, now - 1);
         }
+        ctx.fee_updated_ms.remove("kucoin:MOVRUSDT");
+        assert!(watch(&row).check_fees_only);
+        ctx.fee_updated_ms.insert("kucoin:MOVRUSDT".into(), now - 1);
         let weak = watch(&row);
         assert!(weak.near && !weak.prepare && !weak.probe);
         ctx.funding_rates.get_mut("kucoin:MOVRUSDT").unwrap().rate = 0.008;
@@ -1710,6 +1752,19 @@ mod diagnostic_l2_tests {
         row.spread = -0.3;
         ctx.funding_rates.get_mut("kucoin:MOVRUSDT").unwrap().next_ts += 120_000;
         assert!(!watch(&row).near);
+    }
+
+    #[test]
+    fn public_warm_tail_leaves_capacity_for_owned_and_diagnostic_books() {
+        let mut wanted = std::collections::HashSet::new();
+        assert_eq!(public_warm_slots(&wanted), 16);
+        for n in 0..25 {
+            wanted.insert(format!("binance:{n}"));
+            wanted.insert(format!("kucoin:{n}"));
+        }
+        assert_eq!(public_warm_slots(&wanted), 13);
+        wanted.extend((25..41).map(|n| format!("binance:{n}")));
+        assert_eq!(public_warm_slots(&wanted), 0);
     }
 
     #[test]
