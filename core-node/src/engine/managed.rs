@@ -796,6 +796,7 @@ fn request(t: &ManagedTrade, leg: &str, qty: f64, price: f64, reduce: bool) -> J
     let a = leg == "A";
     let entry_buy = if a { !s.is_a_higher } else { s.is_a_higher };
     JournalOrder {
+        updated_ms: 0,
         trade_id: t.id,
         leg: leg.into(),
         exchange: if a {
@@ -1598,6 +1599,33 @@ pub fn supervise(
         }
     });
 }
+// This guard only applies after all previous order outcomes are terminal.
+// It must never delay the first attempt, a partial fill or the other leg.
+fn last_rejected_exit(orders: &[JournalOrder], leg: &str) -> Option<i64> {
+    let order = orders.iter().rev().find(|o| o.leg == leg && o.request.reduce_only)?;
+    (order.observation.state == OrderState::Rejected).then_some(order.updated_ms)
+}
+
+fn wait_after_rejection(rejected_ms: Option<i64>, now: i64, ready: impl FnOnce() -> bool) -> bool {
+    rejected_ms.is_some_and(|at| {
+        // A wall-clock correction must not indefinitely suppress a close.
+        (0..ORDER_RECONCILE_INTERVAL_MS).contains(&now.saturating_sub(at)) || !ready()
+    })
+}
+
+fn exit_stall_requires_halt(stall_ms: i64, rejected_residual: bool) -> bool {
+    stall_ms >= EXIT_STALL_KILL_MS || (rejected_residual && stall_ms >= 10_000)
+}
+
+fn exit_lane_ready(exchange: &str) -> bool {
+    match exchange {
+        "binance" => order_ws_ready(exchange)
+            && !super::exchanges::binance::orders_locally_blocked(),
+        "kucoin" => order_ws_ready(exchange),
+        _ => true,
+    }
+}
+
 async fn manage(
     t: ManagedTrade,
     j: &Journal,
@@ -1614,6 +1642,7 @@ async fn manage(
         return Ok(());
     }
     let mut orders = j.orders(t.id).await?;
+    let had_pending = orders.iter().any(|o| !o.observation.state.terminal());
     for o in &orders {
         if !o.observation.state.terminal() {
             let throttle = LAST_ORDER_RECONCILE.get_or_init(DashMap::new);
@@ -1811,7 +1840,10 @@ async fn manage(
     } else {
         "TIME_STOP"
     };
-    j.state(t.id, "CLOSING", reason).await?;
+    let already_closing = t.state == "CLOSING" && t.reason.as_deref() == Some(reason);
+    if !already_closing {
+        j.state(t.id, "CLOSING", reason).await?;
+    }
     // Exit starts only once. Partial closes remain journaled and only residuals are submitted.
     // A profitable timeout exits at bounded IOC prices instead of paying market
     // slippage; everything else is an emergency.
@@ -1853,6 +1885,7 @@ async fn manage(
         std::cmp::Reverse(super::utils::liquidity_rank(exchange))
     });
     let mut close_orders = Vec::with_capacity(2);
+    let mut waiting = false;
     for (leg, qty, px) in legs {
         let a_leg = leg == "A";
         let observed = if now_ms() - t.created_ms >= 10_000 {
@@ -1867,12 +1900,22 @@ async fn manage(
         } else {
             None
         };
-        let qty = observed.map(|actual| actual.min(qty)).unwrap_or(qty);
+        let owned = qty;
+        let qty = observed.map(|actual| actual.min(owned)).unwrap_or(owned);
         if qty <= 1e-9 {
+            // A zero account snapshot cannot replace a missing ledger fill.
+            waiting |= owned > 1e-9;
             continue;
         }
         let limit = if emergency { 0.0 } else { px.unwrap_or(0.0) };
         if !emergency && limit <= 0.0 {
+            continue;
+        }
+        let exchange = if a_leg { &s.exchange_a } else { &s.exchange_b };
+        if wait_after_rejection(last_rejected_exit(&orders, leg), now_ms(), || {
+            exit_lane_ready(exchange)
+        }) {
+            waiting = true;
             continue;
         }
         close_orders.push(request(&t, leg, qty, limit, true));
@@ -1881,8 +1924,16 @@ async fn manage(
         dispatch_prepared(j, order, http, keys, None)
     })
     .await?;
-    let updated = j.orders(t.id).await?;
-    j.project(&t, &updated, true).await?;
+    // A disconnected lane must not generate a fresh intent and a FULL
+    // transaction every 10 ms. Always project a newly flat position, even
+    // when the final fill arrived by reconciliation and no send was needed.
+    let updated = if waiting && close_orders.is_empty() && already_closing && !had_pending {
+        orders
+    } else {
+        let updated = j.orders(t.id).await?;
+        j.project(&t, &updated, true).await?;
+        updated
+    };
     let flat = aggregate(&updated, "A").remaining() <= 1e-9
         && aggregate(&updated, "B").remaining() <= 1e-9
         && updated.iter().all(|o| o.observation.state.terminal());
@@ -1920,17 +1971,23 @@ async fn manage(
             .get_or_init(DashMap::new)
             .entry(t.id)
             .or_insert_with(now_ms);
-        if now_ms() - since >= EXIT_STALL_KILL_MS && !ctx.is_killed.load(Ordering::Acquire) {
-            kill(
-                ctx,
-                j,
-                format!(
-                    "Trade {} cannot be flattened for {}s; ledger and exchange disagree",
-                    t.id,
-                    (now_ms() - since) / 1000
-                ),
-            )
-            .await;
+        let rejected_residual = ["A", "B"].iter().any(|leg| {
+            last_rejected_exit(&updated, leg).is_some()
+                && aggregate(&updated, leg).remaining() > 1e-9
+        });
+        // CLOSING already vetoes new entries. For a terminal rejection,
+        // measure persistence from the first stalled close, independently
+        // of the age of the position. Unknown orders keep their own gate.
+        let now = now_ms();
+        if exit_stall_requires_halt(now.saturating_sub(since), rejected_residual)
+            && !ctx.is_killed.load(Ordering::Acquire)
+        {
+            let alert = if rejected_residual {
+                format!("Trade {} has a rejected close with remaining exposure, entries paused", t.id)
+            } else {
+                format!("Trade {} still has remaining exposure after {}s", t.id, (now - since) / 1000)
+            };
+            kill(ctx, j, alert).await;
         }
     }
     Ok(())
@@ -2207,6 +2264,7 @@ mod transport_tests {
     }
     fn order() -> JournalOrder {
         JournalOrder {
+            updated_ms: 0,
             trade_id: 42,
             leg: "A".into(),
             exchange: "binance".into(),
@@ -2371,6 +2429,54 @@ mod transport_tests {
             .await
             .is_err());
         assert_eq!(fake.submits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_terminal_rejection_halts_on_persistent_exit_failure() {
+        assert!(!exit_stall_requires_halt(0, true));
+        assert!(!exit_stall_requires_halt(9_999, true));
+        assert!(exit_stall_requires_halt(10_000, true));
+        assert!(!exit_stall_requires_halt(10_000, false));
+        assert!(exit_stall_requires_halt(EXIT_STALL_KILL_MS, false));
+    }
+
+    #[tokio::test]
+    async fn exit_rejection_is_durable_and_throttles_only_its_own_leg() {
+        let j = journal().await;
+        let [a, b] = exit_orders();
+        j.prepare_batch_for_send(&[a.clone(), b.clone()], None).await.unwrap();
+        j.observe(&a, OrderObservation::rejected()).await.unwrap();
+        let updated = j.orders(a.trade_id).await.unwrap();
+        let last = last_rejected_exit(&updated, "A");
+        let at = last.unwrap();
+        assert!(at > 0);
+        assert!(wait_after_rejection(last, at + 249, || true));
+        assert!(wait_after_rejection(last, at + 250, || false));
+        assert!(!wait_after_rejection(last, at + 250, || true));
+        assert!(!wait_after_rejection(last, at - 1, || true));
+        assert_eq!(last_rejected_exit(&updated, "B"), None);
+        assert!(!wait_after_rejection(None, at, || false));
+        assert!(updated.iter().any(|o| o.leg == "B" && !o.observation.state.terminal()));
+
+        // The real supervisor waits for a terminal receipt on B first.
+        j.observe(&b, OrderObservation {
+            state: OrderState::Filled,
+            order_id: Some("filled-b".into()),
+            filled_quantity: b.request.quantity,
+            average_price: Some(10.0),
+            fee: Some(0.06),
+        }).await.unwrap();
+        // The rejected order predates the new attempt even after a clock step.
+        j.db.call(|c| {
+            c.execute("UPDATE execution_orders SET created_ms=created_ms+60000 WHERE leg='A'", [])?;
+            Ok(())
+        }).await.unwrap();
+        let mut next = a;
+        next.request.client_id = "fresh-exit".into();
+        j.prepare_batch_for_send(&[next], None).await.unwrap();
+        let updated = j.orders(b.trade_id).await.unwrap();
+        assert_eq!(last_rejected_exit(&updated, "A"), None);
+        assert_eq!(updated.len(), 3);
     }
 
     #[tokio::test]

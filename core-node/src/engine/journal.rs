@@ -49,6 +49,8 @@ pub struct ManagedTrade {
 }
 #[derive(Clone, Debug)]
 pub struct JournalOrder {
+    /// Time of the last persisted observation, zero for an unjournaled intent.
+    pub updated_ms: i64,
     pub trade_id: i64,
     pub leg: String,
     pub exchange: String,
@@ -122,7 +124,7 @@ impl Journal {
             let tx=c.transaction()?;
             let blocked:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND (pair=? OR profile_id=?)",params![s.pair,s.profile_id],|r|r.get(0))?;
             let same:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND pair=?",[&s.pair],|r|r.get(0))?;
-            let unresolved:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status IN ('ENTRY','RECONCILING')",[],|r|r.get(0))?;
+            let unresolved:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status IN ('ENTRY','RECONCILING','CLOSING')",[],|r|r.get(0))?;
             let active_exposure:f64=tx.query_row("SELECT COALESCE(SUM(volume),0) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND profile_id=?",[&s.profile_id],|r|r.get(0))?;
             let daily_pnl:f64=tx.query_row("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND profile_id=? AND exit_time>=?",params![s.profile_id,loss_window_start],|r|r.get(0))?;
             // Open positions can already be carrying a loss: reserve it so the
@@ -196,7 +198,7 @@ impl Journal {
             let tx=connection.transaction()?;
             let blocked:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND (pair=? OR profile_id=?)",params![s.pair,s.profile_id],|r|r.get(0))?;
             let same:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND pair=?",[&s.pair],|r|r.get(0))?;
-            let unresolved:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status IN ('ENTRY','RECONCILING')",[],|r|r.get(0))?;
+            let unresolved:i64=tx.query_row("SELECT COUNT(*) FROM trades WHERE status IN ('ENTRY','RECONCILING','CLOSING')",[],|r|r.get(0))?;
             let active_exposure:f64=tx.query_row("SELECT COALESCE(SUM(volume),0) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED') AND profile_id=?",[&s.profile_id],|r|r.get(0))?;
             let daily_pnl:f64=tx.query_row("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE status='CLOSED' AND accounting_status='VERIFIED' AND profile_id=? AND exit_time>=?",params![s.profile_id,loss_window_start],|r|r.get(0))?;
             // Open positions can already be carrying a loss: reserve it so the
@@ -299,14 +301,16 @@ impl Journal {
             })
             .collect()
     }
+    // Insertion order survives equal timestamps and a wall-clock rollback.
     pub async fn orders(&self, id: i64) -> anyhow::Result<Vec<JournalOrder>> {
         let rows=self.db.call(move |c| {
-            let mut s=c.prepare("SELECT leg,exchange,request,observation FROM execution_orders WHERE trade_id=? ORDER BY created_ms,client_id")?;
-            let rows=s.query_map([id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
+            let mut s=c.prepare("SELECT leg,exchange,request,observation,updated_ms FROM execution_orders WHERE trade_id=? ORDER BY rowid")?;
+            let rows=s.query_map([id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?)))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
         }).await?;
         rows.into_iter()
-            .map(|(leg, exchange, r, o)| {
+            .map(|(leg, exchange, r, o, updated_ms)| {
                 Ok(JournalOrder {
+                    updated_ms,
                     trade_id: id,
                     leg,
                     exchange,
@@ -810,6 +814,7 @@ mod tests {
     }
     fn order(id: i64) -> JournalOrder {
         JournalOrder {
+            updated_ms: 0,
             trade_id: id,
             leg: "A".into(),
             exchange: "gate".into(),
@@ -1353,6 +1358,26 @@ mod tests {
         let pending = j.active().await.unwrap().remove(0);
         assert!(claim(&ctx, pending.id).is_some());
         assert!(j.entry_pending(pending.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn closing_residual_blocks_new_entries_on_an_unrelated_pair_and_profile() {
+        let j = setup().await;
+        let id = j.reserve(plan()).await.unwrap().unwrap();
+        j.db.call(move |c| {
+            c.execute("UPDATE trades SET pair='OTHER',profile_id='another',status='CLOSING' WHERE id=?", [id])?;
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(
+            j.reserve_and_prepare_entry(plan(), &new_entry_orders()).await.unwrap(),
+            EntryReservation::Rejected,
+        );
+        assert!(j.reserve(plan()).await.unwrap().is_none());
+        j.state(id, "CANCELLED", "ENTRY_UNFILLED").await.unwrap();
+        assert!(matches!(
+            j.reserve_and_prepare_entry(plan(), &new_entry_orders()).await.unwrap(),
+            EntryReservation::Reserved(_),
+        ));
     }
 
     #[tokio::test]

@@ -94,6 +94,14 @@ pub fn check_before_binance_rest() -> Result<(), String> {
     Ok(())
 }
 
+/// Check a rejected close without issuing requests, resetting counters or
+/// repeatedly logging the rate limit during the supervisor's 10 ms polls.
+pub(crate) fn orders_locally_blocked() -> bool {
+    is_binance_banned()
+        || ((now_ms() as i64) <= WEIGHT_WINDOW_RESET_MS.load(Ordering::Relaxed)
+            && USED_WEIGHT_1M.load(Ordering::Relaxed) >= WEIGHT_HARD_STOP)
+}
+
 /// PUBLIC: Is Binance currently banned? (no-request check)
 pub fn is_binance_banned() -> bool {
     let until = BINANCE_BANNED_UNTIL_MS.load(Ordering::Relaxed);
@@ -397,11 +405,8 @@ async fn execute_binance_order(
     entry_since: Option<std::time::Instant>,
 ) -> Result<Value, String> {
     if let Err(error) = check_ip_ban() {
-        if entry_since.is_some() {
-            tracing::warn!("[binance_ws] local entry rejection before write: {error}");
-            return Ok(json!({"managed_rejection":true}));
-        }
-        return Err(error);
+        tracing::warn!("[binance_ws] local order rejection before write: {error}");
+        return Ok(json!({"managed_rejection":true}));
     }
     use crate::engine::exchanges::ws_trader::send_ws_request;
 
@@ -476,8 +481,8 @@ async fn execute_binance_order(
             }
             Ok(v_ws.get("result").cloned().unwrap_or(v_ws))
         }
-        Err(super::ws_queue::Failure::NotSent(reason)) if entry_since.is_some() => {
-            tracing::warn!("[binance_ws] local entry rejection before write: {reason}");
+        Err(super::ws_queue::Failure::NotSent(reason)) => {
+            tracing::warn!("[binance_ws] local order rejection before write: {reason}");
             Ok(json!({"managed_rejection":true}))
         }
         Err(e) => Err(format!("Binance submit: {e}")),

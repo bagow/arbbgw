@@ -368,6 +368,7 @@ mod tests {
     ) -> super::super::journal::JournalOrder {
         use super::super::orders::{OrderObservation, OrderRequest, OrderState};
         super::super::journal::JournalOrder {
+            updated_ms: 0,
             trade_id: 7,
             leg: leg.into(),
             exchange: exchange.into(),

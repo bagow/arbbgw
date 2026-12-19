@@ -34,13 +34,13 @@ impl std::fmt::Display for Failure {
 }
 
 #[derive(Clone)]
-struct Entry {
-    since: Instant,
+struct WritePermit {
+    since: Option<Instant>,
     phase: Arc<AtomicU8>,
 }
 
-impl Entry {
-    fn new(since: Instant) -> Self {
+impl WritePermit {
+    fn new(since: Option<Instant>) -> Self {
         Self {
             since,
             phase: Arc::new(AtomicU8::new(QUEUED)),
@@ -59,7 +59,7 @@ pub(super) struct QueuedRequest {
     payload: String,
     enqueued: Instant,
     response: ResponseSender,
-    entry: Option<Entry>,
+    permit: WritePermit,
 }
 
 impl QueuedRequest {
@@ -72,13 +72,13 @@ impl QueuedRequest {
         if self.response.is_closed() {
             return None;
         }
-        if let Some(entry) = self.entry {
-            if entry.since < connected
-                || entry.since.elapsed() >= ENTRY_MAX_DELAY
-                || !entry.claim(STARTED)
-            {
-                return None;
-            }
+        if self
+            .permit
+            .since
+            .is_some_and(|since| since < connected || since.elapsed() >= ENTRY_MAX_DELAY)
+            || !self.permit.claim(STARTED)
+        {
+            return None;
         }
         Some((self.id, self.payload, self.enqueued, self.response))
     }
@@ -97,21 +97,21 @@ pub(super) async fn request(
     if entry_since.is_some_and(|t| t.elapsed() >= ENTRY_MAX_DELAY) {
         return Err(Failure::NotSent("expired before enqueue"));
     }
-    let entry = entry_since.map(Entry::new);
+    let permit = WritePermit::new(entry_since);
     let (response, mut rx) = oneshot::channel();
     tx.try_send(QueuedRequest {
         id,
         payload,
         enqueued,
         response,
-        entry: entry.clone(),
+        permit: permit.clone(),
     })
     .map_err(|_| Failure::NotSent("WS queue full or closed"))?;
     let end = TokioInstant::from_std(enqueued + wait);
-    let result = if let Some(ticket) = &entry {
-        let until = TokioInstant::from_std(ticket.since + ENTRY_MAX_DELAY).min(end);
+    let result = if let Some(since) = entry_since {
+        let until = TokioInstant::from_std(since + ENTRY_MAX_DELAY).min(end);
         match timeout_at(until, &mut rx).await {
-            Err(_) if ticket.claim(CANCELLED) => {
+            Err(_) if permit.claim(CANCELLED) => {
                 return Err(Failure::NotSent("expired in WS queue"))
             }
             Err(_) => timeout_at(end, rx).await, // write already started
@@ -122,9 +122,12 @@ pub(super) async fn request(
     };
     match result {
         Ok(Ok(response)) => Ok(response),
-        Ok(Err(_)) if entry.is_some_and(|ticket| ticket.claim(CANCELLED)) => Err(Failure::NotSent(
-            "entry expired or socket replaced before write",
-        )),
+        // Also resolve an unwritten close if its normal response deadline
+        // expires before the actor can pick it up. Never infer this from a
+        // timeout alone. Only winning this race revokes write permission.
+        Ok(Err(_)) | Err(_) if permit.claim(CANCELLED) => {
+            Err(Failure::NotSent("WS request withdrawn before write"))
+        }
         Ok(Err(_)) => Err(Failure::Unknown("WS response sender dropped")),
         Err(_) => Err(Failure::Unknown("WS response timeout")),
     }
@@ -215,13 +218,27 @@ mod tests {
         assert_eq!(result, Ok(Value::Bool(true)));
     }
 
+    #[tokio::test]
+    async fn unwritten_close_can_be_revoked_but_lost_ack_remains_unknown() {
+        let (tx, mut rx) = mpsc::channel::<QueuedRequest>(1);
+        let connected = Instant::now();
+        let result = request(&tx, "close".into(), "{}".into(), Duration::ZERO, None).await;
+        assert!(matches!(result, Err(Failure::NotSent(_))));
+        assert!(rx.try_recv().unwrap().begin(connected).is_none());
+        let (result, ()) = tokio::join!(dispatch(&tx, None), async {
+            let (_, _, _, sender) = rx.recv().await.unwrap().begin(connected).unwrap();
+            drop(sender);
+        });
+        assert!(matches!(result, Err(Failure::Unknown(_))));
+    }
+
     #[test]
     fn caller_and_actor_cannot_both_claim_entry() {
-        let a = Entry::new(Instant::now());
+        let a = WritePermit::new(Some(Instant::now()));
         let b = a.clone();
         assert!(a.claim(CANCELLED));
         assert!(!b.claim(STARTED));
-        let a = Entry::new(Instant::now());
+        let a = WritePermit::new(Some(Instant::now()));
         let b = a.clone();
         assert!(a.claim(STARTED));
         assert!(!b.claim(CANCELLED));

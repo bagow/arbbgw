@@ -254,8 +254,8 @@ impl ExchangeConnector for KucoinConnector {
             entry_since,
         ).await {
             Ok(response) => response,
-            Err(super::ws_queue::Failure::NotSent(reason)) if entry_since.is_some() => {
-                tracing::warn!("[kucoin_order_ws] local entry rejection before write: {reason}");
+            Err(super::ws_queue::Failure::NotSent(reason)) => {
+                tracing::warn!("[kucoin_order_ws] local order rejection before write: {reason}");
                 return Ok(crate::engine::orders::OrderObservation::rejected());
             }
             Err(error) => return Err(format!("KuCoin submit: {error}")),
