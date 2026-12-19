@@ -1120,6 +1120,50 @@ class ReplayParityTests(unittest.TestCase):
         self.assertEqual(replay.evaluate(self.sample, overrides)[1], "eligible")
         self.assertEqual(replay.evaluate_minimum_lot(self.sample, overrides), (None, "fee_freshness"))
 
+    def _retime_for_fee_checks(self):
+        # Keep the oldest synthetic fee timestamp positive and all other data current.
+        now = 4_000_000
+        self.sample.update(recorded_ms=now, fee_a_updated_ms=now, fee_b_updated_ms=now)
+        self.sample["spread"].update(sourceMsA=now, sourceMsB=now)
+        for leg in "ab":
+            self.sample["book_" + leg].update(updated_ms=now, received_ms=now)
+            self.sample["spec_" + leg]["fetched_ms"] = now
+        return now
+
+    def test_entry_fee_age_reserves_hold_and_exit_for_both_ema_lots(self):
+        for invalid in [0, -1, True, None]:
+            self.assertFalse(replay.fee_fresh_for_entry(invalid, 100_000, self.profile))
+        self._minimum_lot_books()
+        now = self._retime_for_fee_checks()
+        for leg in "ab":
+            self.sample["funding_" + leg]["next_ts"] = now + 4_000_000
+        for hold, max_age in ((600_000, 2_990_000), (3_600_000, 1_800_000), (0, 1_800_000)):
+            profile = dict(self.profile, max_holding_time_ms=hold)
+            for evaluate in (replay.evaluate, replay.evaluate_minimum_lot):
+                with self.subTest(hold=hold, check=evaluate.__name__):
+                    self.sample["fee_a_updated_ms"] = now - max_age
+                    self.assertEqual(evaluate(self.sample, profile)[1], "eligible")
+                    for age in (max_age + 1, 3_600_001, -1):
+                        self.sample["fee_a_updated_ms"] = now - age
+                        self.assertEqual(evaluate(self.sample, profile), (None, "fee_freshness"))
+        self.sample["fee_a_updated_ms"] = now - 2_990_001
+        overrides = dict(self.profile, fee_overrides={"binance": 0.0005})
+        self.assertEqual(replay.evaluate(self.sample, overrides)[1], "eligible")
+        self.assertEqual(replay.evaluate_minimum_lot(self.sample, overrides), (None, "fee_freshness"))
+        self.assertEqual(replay.diagnose_nomination_sample(self.sample, self.profile)[1], "priced")
+
+    def test_funding_fee_age_uses_profile_hold_even_if_settlement_is_sooner(self):
+        self.funding_snapshot()
+        now = self._retime_for_fee_checks()
+        for leg in "ab":
+            self.sample["funding_" + leg]["next_ts"] = now + 70_000
+        self.sample["fee_b_updated_ms"] = now - 2_990_000
+        self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "eligible")
+        self.sample["fee_b_updated_ms"] -= 1
+        self.assertEqual(replay.evaluate_funding(self.sample, self.profile), (None, "fee_freshness"))
+        overrides = dict(self.profile, fee_overrides={"binance": 0.0005})
+        self.assertEqual(replay.evaluate_funding(self.sample, overrides)[1], "eligible")
+
     def test_ema_funding_blackout_and_deadline(self):
         self.sample["funding_a"] = {"rate": 0.0, "next_ts": 700_000}
         self.sample["funding_b"] = {"rate": 0.0, "next_ts": 800_000}

@@ -204,6 +204,21 @@ class MonitorTests(unittest.TestCase):
                      dict(clean=False), dict(net_usdt=float("nan")), dict(wins=5)):
             self.assertFalse(watch.target_met({**base, **args}))
 
+    def test_trial_flags_insufficient_fee_lifetime_without_rejecting_or_repricing(self):
+        row = self.next_books(self.samples[0], 4_000_000)
+        now = row["recorded_ms"]
+        row.update(fee_a_updated_ms=now, fee_b_updated_ms=now - 2_990_000)
+        for leg in "ab":
+            row["spec_" + leg]["fetched_ms"] = now
+            row["funding_" + leg] = {"next_ts": now + 700_000, "rate": 0}
+        event, reason = watch.trial_event(row, self.profile)
+        self.assertEqual(reason, "eligible")
+        self.assertFalse(event["estimated_metadata"])
+        row["fee_b_updated_ms"] -= 1
+        estimated, reason = watch.trial_event(row, self.profile)
+        self.assertEqual(reason, "eligible")
+        self.assertEqual(estimated, dict(event, estimated_metadata=True))
+
     def test_paper_only_first_full_confirmation_and_real_costs(self):
         a = watch.Analysis()
         for row in self.samples[:5]:

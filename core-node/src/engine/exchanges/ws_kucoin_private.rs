@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
+use tokio::time::{timeout_at, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -8,8 +8,13 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use dashmap::DashMap;
 
-// Order identity comes from the signed order response.
-pub static KUCOIN_ORDER_CACHE: OnceLock<Arc<DashMap<String, KucoinOrderState>>> = OnceLock::new();
+#[derive(Default)]
+struct OrderCache {
+    orders: DashMap<String, KucoinOrderState>,
+    ready: Notify,
+}
+
+static KUCOIN_ORDER_CACHE: OnceLock<OrderCache> = OnceLock::new();
 
 #[derive(Debug)]
 pub enum KucoinOrderState {
@@ -88,8 +93,50 @@ impl KucoinOrderState {
     }
 }
 
-pub fn get_order_cache() -> Arc<DashMap<String, KucoinOrderState>> {
-    KUCOIN_ORDER_CACHE.get_or_init(|| Arc::new(DashMap::new())).clone()
+impl OrderCache {
+    fn record(&self, order_id: String, data: &Value) {
+        let ready = {
+            let mut state = self.orders.entry(order_id).or_default();
+            state.record(data);
+            !matches!(&*state, KucoinOrderState::Collecting(_))
+        };
+        if ready {
+            // The notification carries no identity. Wake every waiter so an
+            // unrelated order cannot consume the intended waiter's signal.
+            self.ready.notify_waiters();
+        }
+    }
+
+    fn take_ready(&self, order_id: &str) -> Option<KucoinOrderState> {
+        self.orders
+            .remove_if(order_id, |_, state| !matches!(state, KucoinOrderState::Collecting(_)))
+            .map(|(_, state)| state)
+    }
+
+    async fn wait_until(&self, order_id: &str, deadline: Instant) -> Option<KucoinOrderState> {
+        loop {
+            // Register before inspecting the cache, including on the first
+            // pass when a match may already have arrived before the ACK.
+            let wake = self.ready.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            if let Some(state) = self.take_ready(order_id) {
+                return Some(state);
+            }
+            if Instant::now() >= deadline || timeout_at(deadline, wake).await.is_err() {
+                return self.take_ready(order_id);
+            }
+        }
+    }
+}
+
+// Order identity comes from the signed order response.
+pub(super) async fn wait_for_order(order_id: &str) -> Option<KucoinOrderState> {
+    let deadline = Instant::now() + Duration::from_millis(150);
+    KUCOIN_ORDER_CACHE
+        .get_or_init(OrderCache::default)
+        .wait_until(order_id, deadline)
+        .await
 }
 
 // Ensure the private WS is running for this set of keys
@@ -131,7 +178,7 @@ async fn get_bullet_private(api_key: &str, api_secret: &str, passphrase: &str) -
 }
 
 async fn kucoin_private_ws_loop(api_key: String, api_secret: String, passphrase: String) {
-    let cache = get_order_cache();
+    let cache = KUCOIN_ORDER_CACHE.get_or_init(OrderCache::default);
     
     loop {
         tracing::info!("[kucoin_ws_private] Fetching bullet-private token...");
@@ -199,7 +246,7 @@ async fn kucoin_private_ws_loop(api_key: String, api_secret: String, passphrase:
                                         if let Some(id) = crate::engine::orders::identity(data, "orderId")
                                             .filter(|id| !id.is_empty())
                                         {
-                                            cache.entry(id).or_default().record(data);
+                                            cache.record(id, data);
                                         }
                                     }
                                 } else if val["type"].as_str() == Some("welcome") {
@@ -239,5 +286,87 @@ async fn kucoin_private_ws_loop(api_key: String, api_secret: String, passphrase:
             tracing::warn!("[kucoin_ws_private] Connection dropped. Reconnecting in 2s...");
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::Poll;
+
+    fn fill(contracts: u64) -> Value {
+        serde_json::json!({
+            "type": "match", "status": "done", "tradeId": "trade-1",
+            "matchSize": contracts, "matchPrice": "12.5", "filledSize": contracts
+        })
+    }
+
+    #[tokio::test]
+    async fn match_before_ack_is_consumed_once_even_at_deadline() {
+        let cache = OrderCache::default();
+        cache.record("own".into(), &fill(3));
+        let state = cache.wait_until("own", Instant::now()).await;
+        assert!(matches!(
+            state,
+            Some(KucoinOrderState::Filled { contracts: 3, average_price }) if average_price == 12.5
+        ));
+        assert!(cache.wait_until("own", Instant::now()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn each_sleeping_waiter_consumes_only_its_own_fill() {
+        let cache = OrderCache::default();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let first = cache.wait_until("first", deadline);
+        let second = cache.wait_until("second", deadline);
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+
+        cache.record("second".into(), &fill(4));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(matches!(
+            futures_util::poll!(second.as_mut()),
+            Poll::Ready(Some(KucoinOrderState::Filled { contracts: 4, .. }))
+        ));
+        cache.record("first".into(), &fill(3));
+        assert!(matches!(
+            futures_util::poll!(first.as_mut()),
+            Poll::Ready(Some(KucoinOrderState::Filled { contracts: 3, .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn missing_match_evidence_wakes_waiter_for_lookup() {
+        let cache = OrderCache::default();
+        let wait = cache.wait_until("own", Instant::now() + Duration::from_secs(30));
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        cache.record(
+            "own".into(),
+            &serde_json::json!({"type": "filled", "status": "done", "filledSize": 3}),
+        );
+        assert!(matches!(
+            futures_util::poll!(wait.as_mut()),
+            Poll::Ready(Some(KucoinOrderState::Lookup))
+        ));
+    }
+
+    #[tokio::test]
+    async fn timeout_does_not_consume_partial_matches() {
+        let cache = OrderCache::default();
+        let mut partial = fill(3);
+        partial["status"] = serde_json::json!("match");
+        cache.record("own".into(), &partial);
+        let deadline = Instant::now() + Duration::from_millis(1);
+        assert!(cache.wait_until("own", deadline).await.is_none());
+        cache.record(
+            "own".into(),
+            &serde_json::json!({"type": "filled", "status": "done", "filledSize": 3}),
+        );
+        assert!(matches!(
+            cache.take_ready("own"),
+            Some(KucoinOrderState::Filled { contracts: 3, .. })
+        ));
     }
 }

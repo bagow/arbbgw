@@ -1223,6 +1223,7 @@ async fn main() -> Result<()> {
                                     &row.exchange_b,
                                     &row.pair,
                                     wanted_profile.leverage as f64,
+                                    wanted_profile.max_holding_time_ms,
                                     false,
                                     t_http.clone(),
                                     t_keys.clone(),
@@ -1242,7 +1243,7 @@ async fn main() -> Result<()> {
                             for (row, leverage) in fee_probes {
                                 if engine::managed::prewarm_candidate(
                                     &row.exchange_a, &row.exchange_b, &row.pair,
-                                    leverage as f64, true, t_http.clone(), t_keys.clone(), t_e_ctx.clone(),
+                                    leverage as f64, 0, true, t_http.clone(), t_keys.clone(), t_e_ctx.clone(),
                                 ) {
                                     break;
                                 }

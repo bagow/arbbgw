@@ -272,6 +272,23 @@ fn ticker_is_fresh(prices: &PriceMap, ex: &str, pair: &str, now: i64) -> bool {
         ))
 }
 
+/// Refresh the rate before a new trade could outlive it. Leave ten seconds
+/// beyond a normal hold for closing the pair. Long or unlimited holds cannot
+/// be covered by an hourly cache, so start them in the first half of the TTL.
+/// Never extend validity or substitute a stale fee for an open position.
+fn entry_fee_coverage_ms(max_holding_ms: i64) -> i64 {
+    if max_holding_ms > 0 {
+        max_holding_ms.saturating_add(10_000).min(FEE_TTL_MS / 2)
+    } else {
+        FEE_TTL_MS / 2
+    }
+}
+
+fn fee_covers_window(stamp: i64, now: i64, required_ms: i64) -> bool {
+    stamp > 0 && now >= stamp && (0..=FEE_TTL_MS).contains(&required_ms)
+        && now - stamp <= FEE_TTL_MS - required_ms
+}
+
 async fn actual_taker_fee(
     connector: &dyn ExchangeConnector,
     exchange: &str,
@@ -279,11 +296,12 @@ async fn actual_taker_fee(
     http: &Client,
     keys: &ExchangeKeys,
     ctx: &EngineContext,
+    required_ms: i64,
 ) -> Result<f64, String> {
     let cache_key = super::utils::exchange_pair_key(exchange, pair);
     let now = now_ms();
     let fresh = ctx.fee_updated_ms.get(&cache_key)
-        .map(|stamp| now >= *stamp && now - *stamp <= FEE_TTL_MS).unwrap_or(false);
+        .is_some_and(|stamp| fee_covers_window(*stamp, now, required_ms));
     if fresh {
         if let Some(value) = ctx.fee_rates.get(&cache_key).map(|v| *v) {
             if value.is_finite() && (0.0..=0.01).contains(&value) { return Ok(value); }
@@ -362,6 +380,7 @@ fn candidate_is_prepared(
     exchange_b: &str,
     pair: &str,
     leverage: f64,
+    fee_coverage_ms: i64,
     ctx: &EngineContext,
 ) -> bool {
     let now = now_ms();
@@ -370,7 +389,7 @@ fn candidate_is_prepared(
         let fee_ready = ctx
             .fee_updated_ms
             .get(&fee_key)
-            .is_some_and(|stamp| now >= *stamp && now - *stamp <= FEE_TTL_MS)
+            .is_some_and(|stamp| fee_covers_window(*stamp, now, fee_coverage_ms))
             && ctx.fee_rates.get(&fee_key).is_some_and(|value| {
                 value.is_finite() && (0.0..=0.01).contains(value.value())
             });
@@ -664,12 +683,17 @@ pub fn prewarm_candidate(
     exchange_b: &str,
     pair: &str,
     leverage: f64,
+    max_holding_ms: i64,
     fees_only: bool,
     http: Client,
     keys: Arc<ExchangeKeys>,
     ctx: Arc<EngineContext>,
 ) -> bool {
-    if candidate_is_prepared(exchange_a, exchange_b, pair, leverage, &ctx) {
+    // A public funding lead can trigger an account fee probe without
+    // authorizing an entry. Full preparation and both entry checks use
+    // the same stricter deadline.
+    let coverage = if fees_only { 0 } else { entry_fee_coverage_ms(max_holding_ms) };
+    if candidate_is_prepared(exchange_a, exchange_b, pair, leverage, coverage, &ctx) {
         return false;
     }
     let lane = CANDIDATE_PREWARM.get_or_init(Mutex::default);
@@ -690,8 +714,8 @@ pub fn prewarm_candidate(
         let result = match (get_connector(&exchange_a), get_connector(&exchange_b)) {
             (Some(ca), Some(cb)) if fees_only => {
                 let (a, b) = tokio::join!(
-                    actual_taker_fee(ca.as_ref(), &exchange_a, &pair, &http, &keys, &ctx),
-                    actual_taker_fee(cb.as_ref(), &exchange_b, &pair, &http, &keys, &ctx),
+                    actual_taker_fee(ca.as_ref(), &exchange_a, &pair, &http, &keys, &ctx, coverage),
+                    actual_taker_fee(cb.as_ref(), &exchange_b, &pair, &http, &keys, &ctx, coverage),
                 );
                 a.and(b).map(|_| ())
             }
@@ -706,8 +730,8 @@ pub fn prewarm_candidate(
                     open_orders_a,
                     open_orders_b,
                 ) = tokio::join!(
-                    actual_taker_fee(ca.as_ref(), &exchange_a, &pair, &http, &keys, &ctx),
-                    actual_taker_fee(cb.as_ref(), &exchange_b, &pair, &http, &keys, &ctx),
+                    actual_taker_fee(ca.as_ref(), &exchange_a, &pair, &http, &keys, &ctx, coverage),
+                    actual_taker_fee(cb.as_ref(), &exchange_b, &pair, &http, &keys, &ctx, coverage),
                     ensure_leverage_cached(
                         ca.as_ref(),
                         &exchange_a,
@@ -1067,6 +1091,7 @@ async fn enter(
             &s.exchange_b,
             &s.pair,
             p.leverage as f64,
+            entry_fee_coverage_ms(p.max_holding_time_ms),
             ctx,
         ) {
             record_entry_decision(ctx, "rejected_candidate_not_prepared");
@@ -1674,7 +1699,11 @@ async fn manage(
             }
         }
     }
-    orders = j.orders(t.id).await?;
+    // Under the exclusive trade guard only reconciliation above can
+    // have changed the order snapshot before exit evaluation.
+    if had_pending {
+        orders = j.orders(t.id).await?;
+    }
     if orders.iter().any(|o| !o.observation.state.terminal()) {
         // A pending exit can survive several polls. Preserve the actual stop
         // or TP trigger for recovery and avoid rewriting it on every tick.
@@ -1731,23 +1760,28 @@ async fn manage(
     // Both legs must have real notional: `percent` divides by leg A's entry
     // value, so a dust/partial hedge would amplify it to ~1e12.
     let balanced = a.entry_value > 1e-6 && b.entry_value > 1e-6;
+    // Both valuations refer to one book sample. A journal await between
+    // them must not switch the fee basis or the age of the cached rates.
+    let mark_fee = |exchange: &str| super::utils::get_exchange_fee(exchange, &s.pair, 0.001, ctx);
+    let (mark_a, mark_b) = (mark_fee(&s.exchange_a), mark_fee(&s.exchange_b));
     let entry_fees: f64 = orders
         .iter()
         .map(|o| {
-            o.observation
-                .fee_with_reserve(super::utils::get_exchange_fee(&o.exchange, &s.pair, 0.001, ctx))
+            let rate = if o.exchange == s.exchange_a {
+                mark_a
+            } else if o.exchange == s.exchange_b {
+                mark_b
+            } else {
+                mark_fee(&o.exchange)
+            };
+            o.observation.fee_with_reserve(rate)
         })
         .sum();
     // Include realized fills and mark only the remaining quantity, then deduct
     // all paid fees and the reserve for closing the remainder.
     let net_at = |price_a: f64, price_b: f64| -> (f64, f64) {
         let pnl = super::pnl::marked_gross_pnl(s.is_a_higher, &a, &b, price_a, price_b);
-        let reserve = a.remaining()
-            * price_a
-            * super::utils::get_exchange_fee(&s.exchange_a, &s.pair, 0.001, ctx)
-            + b.remaining()
-                * price_b
-                * super::utils::get_exchange_fee(&s.exchange_b, &s.pair, 0.001, ctx);
+        let reserve = a.remaining() * price_a * mark_a + b.remaining() * price_b * mark_b;
         (
             pnl,
             (pnl - entry_fees - reserve) / a.entry_value.max(1e-12) * 100.0,
@@ -2006,6 +2040,56 @@ async fn manage(
 #[cfg(test)]
 mod transport_tests {
     use super::*;
+
+    #[test]
+    fn entry_fees_must_cover_the_position_and_exit_window() {
+        let now = 5_000_000;
+        let coverage = entry_fee_coverage_ms(600_000);
+        assert_eq!(coverage, 610_000);
+        let boundary = now - FEE_TTL_MS + coverage;
+        assert!(fee_covers_window(boundary, now, coverage));
+        assert!(!fee_covers_window(boundary, now + 1, coverage));
+        // A fee-only inquiry can reuse this rate. An entry cannot.
+        assert!(fee_covers_window(now - FEE_TTL_MS, now, 0));
+        assert!(!fee_covers_window(now - FEE_TTL_MS, now, coverage));
+        for stamp in [0, -1, now + 1, now - FEE_TTL_MS - 1] {
+            assert!(!fee_covers_window(stamp, now, 0));
+        }
+        for holding in [0, -1, FEE_TTL_MS, i64::MAX] {
+            assert_eq!(entry_fee_coverage_ms(holding), FEE_TTL_MS / 2);
+            assert!(fee_covers_window(now, now, entry_fee_coverage_ms(holding)));
+        }
+    }
+
+    #[test]
+    fn full_preflight_requires_both_fee_rates_to_survive_the_hold() {
+        let ctx = EngineContext::default();
+        let now = now_ms();
+        let pair = "TESTUSDT";
+        let ready = |coverage| candidate_is_prepared(
+            "binance", "kucoin", pair, 2.0, coverage, &ctx,
+        );
+        let coverage = entry_fee_coverage_ms(600_000);
+        for (ex, rate) in [("binance", 0.0005), ("kucoin", 0.0006)] {
+            let key = super::super::utils::exchange_pair_key(ex, pair);
+            ctx.fee_rates.insert(key.clone(), rate);
+            ctx.fee_updated_ms.insert(key.clone(), now);
+            ctx.funding_rates.insert(key, crate::state::FundingInfo {
+                rate: 0.0, next_ts: now + 3_600_000, fetched_at: now,
+            });
+            ctx.leverage_set.insert(leverage_cache_key(ex, pair, 2.0), true);
+            ctx.open_orders_clear_ms.insert(open_orders_cache_key(ex, pair), now);
+        }
+        assert!(ready(coverage));
+        for ex in ["binance", "kucoin"] {
+            let key = super::super::utils::exchange_pair_key(ex, pair);
+            ctx.fee_updated_ms.insert(key.clone(), now - FEE_TTL_MS + 60_000);
+            assert!(ready(0));
+            assert!(!ready(coverage));
+            ctx.fee_updated_ms.insert(key, now);
+            assert!(ready(coverage));
+        }
+    }
 
     #[test]
     fn pending_top_candidate_leaves_the_next_tick_available_to_another_pair() {

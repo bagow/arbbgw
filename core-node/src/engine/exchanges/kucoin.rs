@@ -289,14 +289,8 @@ impl ExchangeConnector for KucoinConnector {
         }
         let order_id = crate::engine::orders::identity(&v["data"], "orderId")
             .ok_or("KuCoin accepted managed order without order id")?;
-        let cache = super::ws_kucoin_private::get_order_cache();
-        for _ in 0..15 {
-            if let Some((_, state)) = cache.remove_if(&order_id, |_, state| {
-                !matches!(state, super::ws_kucoin_private::KucoinOrderState::Collecting(_))
-            }) {
-                return Ok(managed_kucoin_ws_observation(&order_id, &state, r));
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        if let Some(state) = super::ws_kucoin_private::wait_for_order(&order_id).await {
+            return Ok(managed_kucoin_ws_observation(&order_id, &state, r));
         }
         Ok(crate::engine::orders::OrderObservation::pending(Some(
             order_id,

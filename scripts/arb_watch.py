@@ -95,8 +95,7 @@ def trial_event(sample, config):
     if not all(leg in sample and sample[leg].get("received_ms") for leg in ("book_a", "book_b")):
         return None, "missing_clock"
     event["estimated_metadata"] = None in times or any(
-        not isinstance(sample.get("fee_" + leg + "_updated_ms"), int)
-        or not 0 <= now - sample["fee_" + leg + "_updated_ms"] <= replay.FEE_TTL_MS
+        not replay.fee_fresh_for_entry(sample.get("fee_" + leg + "_updated_ms"), now, config)
         for leg in "ab"
     )
     return event, "eligible"

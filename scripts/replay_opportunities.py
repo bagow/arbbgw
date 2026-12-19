@@ -39,6 +39,15 @@ def sample_fees(sample, profile):
     )
 
 
+def fee_fresh_for_entry(stamp, now_ms, profile):
+    """Reserve time for the planned hold and exit, capped at half the fee TTL."""
+    holding_ms = profile.get("max_holding_time_ms", 0)
+    reserve_ms = FEE_TTL_MS // 2
+    if holding_ms > 0:
+        reserve_ms = min(reserve_ms, holding_ms + 10_000)
+    return type(stamp) is int and stamp > 0 and 0 <= now_ms - stamp <= FEE_TTL_MS - reserve_ms
+
+
 def finite_positive(value):
     return isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
@@ -484,8 +493,8 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
     if not diagnostic:
         for exchange, key in ((exchange_a, "fee_a_updated_ms"), (exchange_b, "fee_b_updated_ms")):
             stamp = sample.get(key)
-            if (minimum_lot or exchange not in fee_overrides) and (
-                not isinstance(stamp, int) or not 0 <= now_ms - stamp <= FEE_TTL_MS
+            if (minimum_lot or exchange not in fee_overrides) and not fee_fresh_for_entry(
+                stamp, now_ms, profile
             ):
                 return None, "fee_freshness"
         # New captures record explicit nulls when the live cache is stale.

@@ -34,6 +34,7 @@ pub(super) fn validate(
             &s.exchange_b,
             &s.pair,
             profile.leverage as f64,
+            super::entry_fee_coverage_ms(profile.max_holding_time_ms),
             ctx,
         )
     {
