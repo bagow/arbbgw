@@ -1495,14 +1495,18 @@ async fn main() -> Result<()> {
                             wanted.insert(format!("{}:{}", row.exchange_a, row.pair));
                             wanted.insert(format!("{}:{}", row.exchange_b, row.pair));
                         }
-                        for &(row, _, _) in &preflights {
+                        for &(row, _, priority) in &preflights {
                             if !binance_depth_prewarm_scheduled
                                 && (row.exchange_a == "binance" || row.exchange_b == "binance")
                             {
                                 binance_depth_prewarm_scheduled =
                                     engine::managed::prewarm_binance_execution_book(
                                         &row.pair,
-                                        engine::managed::DepthPurpose::Candidate,
+                                        if priority == 1 {
+                                            engine::managed::DepthPurpose::NearEntry
+                                        } else {
+                                            engine::managed::DepthPurpose::Candidate
+                                        },
                                         t_prices.clone(),
                                         t_signal.clone(),
                                         t_http.clone(),

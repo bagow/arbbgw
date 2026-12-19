@@ -322,14 +322,31 @@ pub async fn fetch_public_depth_snapshot_ws(
 ) -> Result<crate::state::L2Snapshot, String> {
     use crate::engine::exchanges::ws_trader::send_ws_request;
 
-    let response = send_ws_request(json!({
+    // The preceding REST attempt can itself install a ban or consume the
+    // remaining weight, even when its snapshot is stale or undecodable.
+    request_public_depth_ws(pair, check_before_binance_rest(), |req| {
+        send_ws_request(req, None)
+    })
+    .await
+}
+
+async fn request_public_depth_ws<F>(
+    pair: &str,
+    allowed: Result<(), String>,
+    send: impl FnOnce(Value) -> F,
+) -> Result<crate::state::L2Snapshot, String>
+where
+    F: std::future::Future<Output = Result<Value, super::ws_queue::Failure>>,
+{
+    allowed.map_err(|reason| format!("WS depth fallback skipped: {reason}"))?;
+    let response = send(json!({
         "id": uuid::Uuid::new_v4().to_string(),
         "method": "depth",
         "params": {
             "symbol": crate::engine::utils::normalize_symbol(pair),
             "limit": 5,
         }
-    }), None)
+    }))
     .await
     .map_err(|error| format!("Binance public WS depth request failed: {error}"))?;
     parse_public_depth_ws_response(&response, now_ms() as i64)
@@ -353,7 +370,7 @@ impl std::fmt::Display for PublicDepthFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Binance depth REST recovery failed ({}), WS fallback failed ({})",
+            "Binance depth REST recovery failed ({}), WS fallback unavailable ({})",
             self.rest, self.websocket
         )
     }
@@ -363,7 +380,7 @@ impl std::fmt::Display for PublicDepthFailure {
 /// endpoint first. On this VPS REST remains fresh while both market WS and the
 /// request/response WS lane queue old snapshots. The WS request is retained as
 /// a fallback for REST failures. Both paths use the same strict parser and
-/// <=750 ms exchange-time budget; REST passes through the shared IP rate guard.
+/// <=750 ms exchange-time budget. Both check the shared IP rate guard.
 pub async fn fetch_public_depth_snapshot_resilient(
     http: &Client,
     pair: &str,
@@ -1314,6 +1331,39 @@ mod fee_tests {
         assert_eq!(snapshot.updated_ms, 9_750);
         assert_eq!(snapshot.bids[0], (100.0, 2.0));
         assert_eq!(snapshot.asks[0], (101.0, 4.0));
+    }
+
+    #[tokio::test]
+    async fn depth_ws_skips_send_when_rest_guard_blocks_ban_or_weight() {
+        // HTTP 418 and 429 both set the IP ban checked by the shared guard.
+        for reason in [
+            "Binance IP banned for 630s more",
+            "Binance IP banned for 130s more",
+            "Binance weight 2200/2400 too high",
+        ] {
+            let mut sent = false;
+            let error = request_public_depth_ws("BTCUSDT", Err(reason.into()), |_| {
+                sent = true;
+                std::future::ready(Ok(Value::Null))
+            })
+            .await
+            .unwrap_err();
+            assert!(!sent);
+            assert_eq!(error, format!("WS depth fallback skipped: {reason}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn depth_ws_reports_an_actual_rate_limit_separately_from_a_skipped_send() {
+        let error = request_public_depth_ws("BTCUSDT", Ok(()), |request| {
+            assert_eq!(request["method"], "depth");
+            assert_eq!(request["params"]["symbol"], "BTCUSDT");
+            assert_eq!(request["params"]["limit"], 5);
+            std::future::ready(Ok(json!({"status": 429})))
+        })
+        .await
+        .unwrap_err();
+        assert!(error.starts_with("Binance public WS depth returned status Some(429):"));
     }
 
     #[test]
