@@ -15,7 +15,7 @@ use crate::spreads::{unverified_ema_keys, warmup_with_diagnostics, HistoryReject
 use crate::state::{EngineContext, L2OrderbookMap, PriceMap};
 
 const LOOKBACK_SECS: u64 = 86_400; // 24 hours
-const CANDLE_SECS: u64 = 900;
+pub(crate) const CANDLE_SECS: u64 = 900;
 const MAX_CONCURRENT: usize = 2;
 
 // 97 consecutive closes span 24 hours. Anchor both requests to closed
@@ -400,7 +400,11 @@ fn history_jobs(
     ts: &shared::TechnicalSettings,
     profiles: &[shared::TradingSettings],
     now: i64,
+    both_blocked: impl Fn(&str, i64) -> bool,
 ) -> (Vec<(String, String)>, [usize; 3]) {
+    if prices.len() < 2 {
+        return (Vec::new(), [0; 3]);
+    }
     let mut symbols = std::collections::HashMap::<String, Vec<(String, shared::TickerData)>>::new();
     for venue in prices.iter() {
         for (pair, tick) in venue.value() {
@@ -420,11 +424,17 @@ fn history_jobs(
             crate::engine::specification::current_grid(ctx, &format!("{venue}:{pair}"), now)
         };
         let mut priority = HistoryPriority::Other;
+        let mut possible = false;
         let mut score = f64::NEG_INFINITY;
         for (ex_a, a) in &venues {
             for (ex_b, b) in &venues {
                 if ex_a == ex_b {
                     continue;
+                }
+                // The veto key uses canonical venue order. A symbol may
+                // have more than two venues and needs only one open route.
+                if ex_a < ex_b && !possible {
+                    possible = !both_blocked(&format!("{pair}|{ex_a}|{ex_b}"), now);
                 }
                 let spread = (a.bid / b.ask - 1.0) * 100.0;
                 let quoted = [a.bid, a.ask, b.bid, b.ask].into_iter()
@@ -462,7 +472,7 @@ fn history_jobs(
         }
         venues.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         counts[priority as usize] += 1;
-        groups.push((priority, score, pair, venues));
+        groups.push(((priority, possible), score, pair, venues));
     }
     groups.sort_unstable_by(|a, b| b.0.cmp(&a.0)
         .then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
@@ -470,6 +480,57 @@ fn history_jobs(
         .flat_map(|(_, _, pair, venues)| venues.into_iter().map(move |(venue, _)| (venue, pair.clone())))
         .collect();
     (jobs, counts)
+}
+
+async fn ordered_history_jobs(
+    prices: &PriceMap,
+    ctx: &EngineContext,
+    settings: &RwLock<shared::TechnicalSettings>,
+    profiles: &RwLock<Vec<shared::TradingSettings>>,
+    first_pass: bool,
+) -> Vec<(String, String)> {
+    loop {
+        let ts = settings.read().await.clone();
+        let active = profiles.read().await.clone();
+        let (jobs, counts) = history_jobs(
+            prices, ctx, &ts, &active, crate::engine::utils::now_ms(),
+            crate::spreads::crossings::both_directions_blocked,
+        );
+        if !first_pass {
+            return jobs;
+        }
+        if !jobs.is_empty() {
+            info!(
+                "[ema_warmup] Starting EMA warmup: fetching candles for {} unique (exchange, pair) combos (tau={}s), symbols LotReady={} Liquid={} Other={}",
+                jobs.len(), ts.ema_tau_secs, counts[HistoryPriority::LotReady as usize],
+                counts[HistoryPriority::Liquid as usize], counts[HistoryPriority::Other as usize]
+            );
+            return jobs;
+        }
+        // No requests have started. A late collector should not have to
+        // wait for the ten-minute retry round. Poll only local state.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
+// Jobs for each symbol are adjacent and its venues sorted canonically.
+// Retain exactly the unverified combinations still present on both venues.
+fn retry_routes(
+    jobs: &[(String, String)],
+    unverified: Vec<String>,
+) -> Vec<(String, String, String)> {
+    let keys: std::collections::HashSet<_> = unverified.into_iter().collect();
+    let mut routes = Vec::new();
+    for group in jobs.chunk_by(|a, b| a.1 == b.1) {
+        for (i, (a, pair)) in group.iter().enumerate() {
+            for (b, _) in &group[i + 1..] {
+                if keys.contains(&format!("{pair}|{a}|{b}")) {
+                    routes.push((pair.clone(), a.clone(), b.clone()));
+                }
+            }
+        }
+    }
+    routes
 }
 
 // Lazily stamp each symbol when its first venue gets a fetch slot. A slow
@@ -557,14 +618,7 @@ pub async fn run(
     // One bounded headroom wait for the initial cohort, even if a public
     // stream stays offline. A separate 60 s wait per job could take hours.
     wait_for_market_headroom(&ctx.l2_books).await;
-    let ts = settings.read().await.clone();
-    let profiles = profiles.read().await.clone();
-    let (jobs, counts) = history_jobs(&prices, &ctx, &ts, &profiles, crate::engine::utils::now_ms());
-    info!(
-        "[ema_warmup] Starting EMA warmup: fetching candles for {} unique (exchange, pair) combos (tau={}s), symbols LotReady={} Liquid={} Other={}",
-        jobs.len(), ts.ema_tau_secs, counts[HistoryPriority::LotReady as usize],
-        counts[HistoryPriority::Liquid as usize], counts[HistoryPriority::Other as usize]
-    );
+    let jobs = ordered_history_jobs(&prices, &ctx, &settings, &profiles, true).await;
     let started = std::time::Instant::now();
     // Spawn lazily. Each slot covers one venue request including retries
     // and pacing. A stalled request cannot hold the other completed symbols.
@@ -613,11 +667,10 @@ pub async fn run(
     // Ten minutes of ticks alone cannot establish directional persistence.
     let http2 = http.clone();
     let prices2 = prices.clone();
-    let books2 = ctx.l2_books.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(600)).await; // 10 min
-            let verified = run_retry_unverified(&http2, &prices2, &books2, &settings).await;
+            let verified = run_retry_unverified(&http2, &prices2, &ctx, &settings, &profiles).await;
             if verified > 0 {
                 info!("[ema_warmup] 🔄 Background re-warmup verified {} new pair(s)", verified);
             }
@@ -630,8 +683,9 @@ pub async fn run(
 async fn run_retry_unverified(
     http: &Client,
     prices: &PriceMap,
-    books: &L2OrderbookMap,
+    ctx: &EngineContext,
     settings: &Arc<RwLock<shared::TechnicalSettings>>,
+    profiles: &RwLock<Vec<shared::TradingSettings>>,
 ) -> usize {
     let unverified = unverified_ema_keys();
     if unverified.is_empty() {
@@ -639,31 +693,19 @@ async fn run_retry_unverified(
     }
 
     // Share the bounded startup wait across this entire retry round.
-    wait_for_market_headroom(books).await;
+    wait_for_market_headroom(&ctx.l2_books).await;
+    let jobs = ordered_history_jobs(prices, ctx, settings, profiles, false).await;
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT));
     let mut handles = Vec::new();
 
-    for key in unverified {
-        // Key format: "SYMBOL|exchange1|exchange2"
-        let parts: Vec<&str> = key.splitn(3, '|').collect();
-        if parts.len() != 3 { continue; }
-        let pair = parts[0].to_string();
-        let ex_a = parts[1].to_string();
-        let ex_b = parts[2].to_string();
-
-        // Only retry if pair is still present on both exchanges
-        let pair_exists = {
-            let has_a = prices.get(ex_a.as_str()).map(|m| m.contains_key(pair.as_str())).unwrap_or(false);
-            let has_b = prices.get(ex_b.as_str()).map(|m| m.contains_key(pair.as_str())).unwrap_or(false);
-            has_a && has_b
-        };
-        if !pair_exists { continue; }
-
+    for (pair, ex_a, ex_b) in retry_routes(&jobs, unverified) {
+        // Acquire in queue order. Each spawned task runs independently and
+        // releases its slot on completion, before we await the handles.
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
         let http = http.clone();
         let settings = Arc::clone(settings);
-        let sem = semaphore.clone();
         handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire().await.unwrap();
+            let _permit = permit;
             let anchor = now_secs();
             let candles_a = fetch_candles_for_with_retry(&http, &ex_a, &pair, anchor).await;
             let candles_b = fetch_candles_for_with_retry(&http, &ex_b, &pair, anchor).await;
@@ -946,6 +988,29 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn an_empty_start_waits_locally_for_the_first_shared_symbol() {
+        let prices = PriceMap::default();
+        let ctx = EngineContext::default();
+        let settings = RwLock::new(shared::TechnicalSettings::default());
+        let profiles = RwLock::new(Vec::new());
+        let add = |venue: &str| {
+            prices.entry(venue.to_owned()).or_default()
+                .insert("LATE".into(), shared::TickerData::default());
+        };
+        add("binance");
+        assert!(ordered_history_jobs(&prices, &ctx, &settings, &profiles, false).await.is_empty());
+        let initial = ordered_history_jobs(&prices, &ctx, &settings, &profiles, true);
+        tokio::pin!(initial);
+        assert!(futures_util::poll!(initial.as_mut()).is_pending());
+        add("kucoin");
+        let jobs = tokio::time::timeout(std::time::Duration::from_secs(5), initial).await.unwrap();
+        assert_eq!(jobs, [
+            ("binance".to_owned(), "LATE".to_owned()),
+            ("kucoin".to_owned(), "LATE".to_owned()),
+        ]);
+    }
+
     #[test]
     fn history_priority_groups_all_shared_venues_and_keeps_unpriced_symbols() {
         let prices = PriceMap::default();
@@ -966,13 +1031,19 @@ mod tests {
             });
         }
         let ts = shared::TechnicalSettings { spread_max: 5.0, ..Default::default() };
-        let (jobs, counts) = history_jobs(&prices, &EngineContext::default(), &ts, &[], 1_000);
+        let (jobs, counts) = history_jobs(&prices, &EngineContext::default(), &ts, &[], 1_000, |_, _| false);
         assert_eq!(counts, [4, 0, 0]); // Four shared symbols across nine venue jobs.
         let labels: Vec<_> = jobs.iter().map(|(ex, pair)| format!("{ex}:{pair}")).collect();
         assert_eq!(labels, [
             "binance:NEAR", "gate:NEAR", "kucoin:NEAR", "binance:SMALL", "kucoin:SMALL",
             "binance:COLD", "kucoin:COLD", "binance:OUTLIER", "kucoin:OUTLIER",
         ]);
+        let routes = retry_routes(&jobs, vec![
+            "SMALL|binance|kucoin".into(), "ALONE|binance|kucoin".into(),
+            "NEAR|gate|kucoin".into(), "NEAR|binance|kucoin".into(),
+        ]);
+        let labels: Vec<_> = routes.iter().map(|(pair, a, b)| format!("{pair}|{a}|{b}")).collect();
+        assert_eq!(labels, ["NEAR|binance|kucoin", "NEAR|gate|kucoin", "SMALL|binance|kucoin"]);
     }
 
     #[test]
@@ -1009,7 +1080,7 @@ mod tests {
             }
         }
         let order = |profiles: &[shared::TradingSettings]| {
-            let (jobs, counts) = history_jobs(&prices, &ctx, &ts, profiles, now);
+            let (jobs, counts) = history_jobs(&prices, &ctx, &ts, profiles, now, |_, _| false);
             let pairs = jobs.chunks(2).map(|jobs| {
                 assert_eq!(jobs[0].0, "binance");
                 assert_eq!(jobs[1].0, "kucoin");
@@ -1027,6 +1098,22 @@ mod tests {
         let (pairs, counts) = order(&[inactive, disabled, profile.clone()]);
         assert_eq!(pairs, ["READY", "SMALL", "LARGE", "COLD", "BLOCKED", "STALE", "THIN"]);
         assert_eq!(counts, [3, 2, 2]);
+        // Defer only within the same group, even when a lower group has
+        // an open direction and a much larger spread.
+        let (ordered, after) = history_jobs(
+            &prices, &ctx, &ts, std::slice::from_ref(&profile), now, |key, at| {
+                assert_eq!(at, now);
+                matches!(key, "READY|binance|kucoin" | "LARGE|binance|kucoin" | "BLOCKED|binance|kucoin")
+            },
+        );
+        assert_eq!(after, counts);
+        let symbols: Vec<_> = ordered.chunks(2).map(|pair| pair[0].1.as_str()).collect();
+        assert_eq!(symbols, ["SMALL", "READY", "COLD", "LARGE", "STALE", "THIN", "BLOCKED"]);
+        let retry = retry_routes(&ordered, vec![
+            "LARGE|binance|kucoin".into(), "READY|binance|kucoin".into(),
+            "SMALL|binance|kucoin".into(),
+        ]);
+        assert_eq!(retry.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["SMALL", "READY", "LARGE"]);
         assert_eq!(order(&[profile.clone(), larger]).0[0], "LARGE");
         ctx.specifications.remove("binance:READY");
         assert_eq!(order(&[profile]).0[0], "SMALL");

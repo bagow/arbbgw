@@ -18,6 +18,25 @@ pub(super) fn ready() -> bool {
     !PENDING.load(Ordering::Acquire)
 }
 
+fn restored(key: &str) -> [i64; 2] {
+    RESTORED.get().and_then(|rows| rows.get(key)).copied().unwrap_or_default()
+}
+
+fn both_vetoed(prior: [i64; 2], live: [i64; 2], now: i64) -> bool {
+    prior.into_iter().zip(live).all(|(saved, recent)| {
+        let stamp = saved.max(recent);
+        stamp > 0 && now.saturating_sub(stamp) <= WINDOW_MS
+    })
+}
+
+/// Download order only. Missing evidence never verifies a direction.
+pub(crate) fn both_directions_blocked(key: &str, now: i64) -> bool {
+    let live = STRUCTURAL_EMA.get()
+        .and_then(|rows| rows.get(key).map(|slot| slot.crossings()))
+        .unwrap_or_default();
+    both_vetoed(restored(key), live, now)
+}
+
 impl EmaEntry {
     fn crossings(&self) -> [i64; 2] {
         [self.premium_12, self.premium_21]
@@ -38,12 +57,7 @@ impl EmaEntry {
     }
 
     pub(super) fn restart(self, key: &str) -> Self {
-        let prior = RESTORED
-            .get()
-            .and_then(|rows| rows.get(key))
-            .copied()
-            .unwrap_or_default();
-        self.keep_crossings(prior)
+        self.keep_crossings(restored(key))
     }
 
     pub(super) fn after_gap(self, previous: Self) -> Self {
@@ -186,6 +200,17 @@ mod tests {
         assert_eq!(cold.observed_since, t);
         assert!(!cold.premium_12.persistent(cold.observed_since, t));
         assert!(read(&db, now + WINDOW_MS + 1).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn scheduling_needs_two_unexpired_vetoes_from_either_source() {
+        let now = WINDOW_MS + 1_000;
+        assert!(!both_vetoed([0, 0], [0, 0], now));
+        assert!(!both_vetoed([now, 0], [now, 0], now));
+        assert!(both_vetoed([1_000, now], [0, 0], now));
+        assert!(!both_vetoed([1_000, now], [0, 0], now + 1));
+        assert!(both_vetoed([1_000, 0], [0, now], now));
+        assert!(both_vetoed([999, 0], [now, now], now));
     }
 
     #[test]
