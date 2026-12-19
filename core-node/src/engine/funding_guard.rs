@@ -16,6 +16,7 @@ const CAPTURE_SCHEDULE_REFRESH_MS: i64 = 300_000;
 // preflight already refreshes open-order state every five seconds, so a
 // thirty-second funding refresh adds little load and keeps entry fail-closed.
 const CACHE_TTL_MS: i64 = 30_000;
+const FETCH_TIMEOUT_MS: i64 = 3_000;
 
 fn cache_key(exchange: &str, pair: &str) -> String {
     format!("{exchange}:{pair}")
@@ -175,6 +176,27 @@ pub fn capture_watch(
     CaptureWatch::Near
 }
 
+// A recheck cannot retry for a full TTL. If next() reuses a leg that
+// expires during the other request, successive probes can alternate legs
+// without ever making both rates available to the scanner.
+fn defer_public_recheck(ctx: &EngineContext, pair: &str, a: &str, b: &str, now: i64) -> bool {
+    let read = |exchange| ctx.funding_rates.get(&cache_key(exchange, pair))
+        .map(|info| info.value().clone());
+    let Some((a, b)) = read(a).zip(read(b)) else { return false; };
+    let (fresh, stale) = match (valid_cached_timestamp(&a, now), valid_cached_timestamp(&b, now)) {
+        (Some(_), None) => (a, b),
+        (None, Some(_)) => (b, a),
+        _ => return false,
+    };
+    // The last millisecond of the TTL is still valid. Keep the lead
+    // discoverable until retry and leave time for a complete HTTP request.
+    let retry = fresh.fetched_at + CACHE_TTL_MS + 1;
+    retry - now <= FETCH_TIMEOUT_MS
+        && now.saturating_sub(stale.fetched_at) > CACHE_TTL_MS
+        && retry.saturating_sub(stale.fetched_at) < CAPTURE_SCHEDULE_REFRESH_MS
+        && fresh.next_ts.min(stale.next_ts) > retry + FETCH_TIMEOUT_MS + CAPTURE_MIN_LEAD_MS
+}
+
 /// At most one public pair request per second and two concurrent pairs.
 /// Per-route retry suppression lets the next venue pair use the following slot.
 #[derive(Default)]
@@ -215,6 +237,19 @@ impl ScheduleProbes {
         Some(permit)
     }
 
+    fn reserve_route(
+        &mut self,
+        (pair, a, b): (&str, &str, &str),
+        ctx: &EngineContext,
+        now: i64,
+        recheck: bool,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if recheck && defer_public_recheck(ctx, pair, a, b, now) {
+            return None;
+        }
+        self.reserve(format!("{pair}:{a}:{b}"), now, recheck)
+    }
+
     pub fn schedule(
         &mut self,
         (pair, a, b): (&str, &str, &str),
@@ -223,8 +258,7 @@ impl ScheduleProbes {
         now: i64,
         recheck: bool,
     ) -> bool {
-        let key = format!("{pair}:{a}:{b}");
-        let Some(permit) = self.reserve(key, now, recheck) else { return false; };
+        let Some(permit) = self.reserve_route((pair, a, b), ctx, now, recheck) else { return false; };
         let (http, ctx) = (http.clone(), ctx.clone());
         let (pair, a, b) = (pair.to_owned(), a.to_owned(), b.to_owned());
         tokio::spawn(async move {
@@ -409,7 +443,7 @@ async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> Result<Funding
     }
     let response = http
         .get(url)
-        .timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS as u64))
         .send()
         .await?;
     if exchange == "binance" {
@@ -783,6 +817,61 @@ mod tests {
         assert_eq!(watch(), CaptureWatch::Probe);
         ctx.funding_rates.get_mut("kucoin:TESTUSDT").unwrap().next_ts += 3_600_000;
         assert_eq!(watch(), CaptureWatch::Probe, "both distant schedules can change");
+    }
+
+    #[test]
+    fn public_recheck_waits_for_both_rates_without_consuming_a_slot() {
+        let now = 1_000_000;
+        let ctx = EngineContext::default();
+        let route = ("TUSDT", "binance", "kucoin");
+        let set = |exchange, rate, at| {
+            ctx.funding_rates.insert(cache_key(exchange, route.0), FundingInfo {
+                rate, next_ts: now + CAPTURE_MAX_LEAD_MS, fetched_at: at,
+            });
+        };
+        set("binance", 0.006, now - CACHE_TTL_MS - 100);
+        set("kucoin", 0.0, now - CACHE_TTL_MS + 100);
+        let snapshot = FundingSnapshot::at(&ctx, now);
+        assert!(snapshot.expired_watch(route.0, route.1, route.2).is_some());
+        assert!(snapshot.pair(route.0, route.1, route.2).is_none());
+        let mut probes = ScheduleProbes::default();
+        assert!(probes.reserve_route(route, &ctx, now, true).is_none());
+        assert!(probes.reserve_route(route, &ctx, now + 100, true).is_none());
+        assert!(probes.last_ms.is_none() && probes.attempts.is_empty());
+        // A 205 ms response would have outlived the cached KuCoin rate.
+        let retry = now + 101;
+        assert!(probes.reserve_route(route, &ctx, retry, true).is_some());
+        for exchange in [route.1, route.2] {
+            let info = ctx.funding_rates.get(&cache_key(exchange, route.0)).unwrap();
+            assert!(valid_cached_timestamp(info.value(), retry).is_none());
+        }
+        set("binance", 0.006, retry + 205);
+        set("kucoin", 0.0, retry + 100);
+        assert_eq!(FundingSnapshot::at(&ctx, retry + 210).pair(route.0, route.1, route.2),
+            Some((0.006, 0.0)));
+    }
+
+    #[test]
+    fn recheck_wait_is_bounded_by_timeout_and_capture_deadlines() {
+        let now = 1_000_000;
+        let ctx = EngineContext::default();
+        let route = ("TUSDT", "kucoin", "binance");
+        let allowed = |remaining, lead, age, recheck| {
+            for (ex, fetched_at) in [(route.1, now - CACHE_TTL_MS + remaining), (route.2, now - age)] {
+                ctx.funding_rates.insert(cache_key(ex, route.0), FundingInfo {
+                    rate: 0.001, next_ts: now + lead, fetched_at,
+                });
+            }
+            ScheduleProbes::default().reserve_route(route, &ctx, now, recheck).is_some()
+        };
+        let old = CACHE_TTL_MS + 1;
+        assert!(allowed(FETCH_TIMEOUT_MS, CAPTURE_MAX_LEAD_MS, old, true));
+        assert!(!allowed(FETCH_TIMEOUT_MS - 1, CAPTURE_MAX_LEAD_MS, old, true));
+        assert!(allowed(0, CAPTURE_MAX_LEAD_MS, old, false), "ordinary probe must not wait");
+        assert!(allowed(0, CAPTURE_MAX_LEAD_MS, CAPTURE_SCHEDULE_REFRESH_MS - 1, true));
+        let lead = CAPTURE_MIN_LEAD_MS + FETCH_TIMEOUT_MS + 1;
+        assert!(allowed(0, lead, old, true), "waiting would reach the exclusive cutoff");
+        assert!(!allowed(0, lead + 1, old, true));
     }
 
     #[test]
