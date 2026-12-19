@@ -224,6 +224,13 @@ pub fn hard_stop_entry_is_compatible(
                 > -hard_stop_percent + 2.0 * entry_slippage_limit_per_leg_pct)
 }
 
+/// Sum the two half-widths relative to each venue's midpoint. Use the
+/// same arithmetic for discovery and both levels of execution checks.
+pub(crate) fn close_cross_cost_pct(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let width = |(bid, ask): (f64, f64)| (ask - bid) / ((bid + ask) / 2.0);
+    (width(a) + width(b)) * 50.0
+}
+
 /// Return the verified structural reserve used by every EMA entry.
 ///
 /// `min_structural_deviation` controls the additional deviation required by

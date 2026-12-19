@@ -116,6 +116,7 @@ struct EntryCheck {
     quote_ms: i64,
     updated_ms: [i64; 2],
     fee_rates: [f64; 2],
+    structural_reserve_pct: f64,
     vwap: Valuation,
     ioc: Valuation,
 }
@@ -177,8 +178,9 @@ fn check_books(
     if !s.funding_capture && entry_spread_is_widening(s.spread.min(prepared_spread), gross) {
         return Err("rejected_commit_widening");
     }
-    // A move on the *opposite* sides can consume the stop buffer or the
-    // funding credit even if neither entry price has changed.
+    // A move on the opposite sides can consume the stop buffer, EMA
+    // budget or funding credit even if neither entry price has changed.
+    let structural_reserve_pct = books.reserve_for(s).ok_or("rejected_commit_budget")?;
     let value = |[pa, pb]: [f64; 2], movement| -> Result<Valuation, &'static str> {
         let spread = books.spread_at(pa, pb);
         let funding = if s.funding_capture {
@@ -192,7 +194,7 @@ fn check_books(
         let budget_pct = entry_budget(
             profile,
             spread,
-            s.structural_spread,
+            structural_reserve_pct,
             scanner_common::directional_ioc_break_even_pct(fa, fb, s.is_a_higher, spread),
             funding,
             liquidation,
@@ -212,6 +214,7 @@ fn check_books(
         quote_ms: now,
         updated_ms: if s.is_a_higher { [sell_ms, buy_ms] } else { [buy_ms, sell_ms] },
         fee_rates: [fa, fb],
+        structural_reserve_pct,
         vwap: value(vwap, profile.slippage_percent)?,
         ioc: value(limits, 0.0)?,
     })
@@ -288,6 +291,9 @@ mod tests {
             break_even_pct: 0.30,
             spread: 1.3,
             structural_spread: 0.25,
+            close_cross_cost_pct: scanner_common::close_cross_cost_pct(
+                (101.3, 101.31), (99.99, 100.0),
+            ),
             funding_capture: false,
             expected_funding_pct: 0.0,
             tick_a: 0.01,
@@ -401,6 +407,54 @@ mod tests {
             signal.funding_capture.then_some((0.005, 0.0)),
             10_100,
         ).map(|_| ())
+    }
+
+    #[test]
+    fn commit_charges_only_extra_width_even_if_neither_entry_price_moves() {
+        for short_a in [true, false] {
+            let (ctx, mut s, profile) = fixture(short_a);
+            // Meet the stop and the EMA budget at exactly the opening prices.
+            s.limit_price_a = s.entry_a;
+            s.limit_price_b = s.entry_b;
+            s.structural_spread = 0.63 + s.close_cross_cost_pct;
+            let inspect = |signal: &TradeSignal| check_books(
+                &ctx, signal, &profile, SIZE_RULES, (0.0005, 0.0006),
+                signal.spread, None, 10_100,
+            );
+            let before = inspect(&s).unwrap();
+            assert_eq!(before.structural_reserve_pct, s.structural_spread);
+            assert!(before.ioc.budget_pct > 0.008 && before.ioc.budget_pct < 0.009);
+
+            ctx.l2_books.get_mut("high:TEST").unwrap().asks[0].0 = 101.33;
+            ctx.l2_books.get_mut("low:TEST").unwrap().bids[0].0 = 99.97;
+            assert_eq!(inspect(&s), Err("rejected_commit_budget"));
+            // Leave enough room to inspect both new valuations.
+            s.structural_spread -= 0.03;
+            let wider = inspect(&s).unwrap();
+            let cost = scanner_common::close_cross_cost_pct((101.3, 101.33), (99.97, 100.0));
+            assert!((wider.structural_reserve_pct - (0.60 + cost)).abs() < 1e-12);
+            assert_eq!(before.vwap.prices, wider.vwap.prices);
+            assert!(wider.ioc.worst_pct.unwrap() > -0.30);
+            // The updated width is now included. A narrower book cannot
+            // erase the reserve already used to confirm this signal.
+            s.structural_spread = wider.structural_reserve_pct;
+            s.close_cross_cost_pct = cost;
+            assert_eq!(inspect(&s).unwrap(), wider);
+            ctx.l2_books.get_mut("high:TEST").unwrap().asks[0].0 = 101.31;
+            assert_eq!(inspect(&s).unwrap().structural_reserve_pct, s.structural_spread);
+            s.close_cross_cost_pct = f64::NAN;
+            assert_eq!(inspect(&s), Err("rejected_commit_budget"));
+        }
+    }
+
+    #[test]
+    fn old_signals_remain_readable_without_the_crossing_breakdown() {
+        let (_, s, _) = fixture(true);
+        let mut raw = serde_json::to_value(&s).unwrap();
+        raw.as_object_mut().unwrap().remove("close_cross_cost_pct").unwrap();
+        let restored: TradeSignal = serde_json::from_value(raw).unwrap();
+        assert_eq!(restored.close_cross_cost_pct, 0.0);
+        assert_eq!(restored.structural_spread, s.structural_spread);
     }
 
     #[test]

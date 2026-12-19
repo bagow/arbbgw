@@ -821,6 +821,7 @@ mod tests {
                 break_even_pct: 0.2,
                 spread: 10.0,
                 structural_spread: 0.0,
+                close_cross_cost_pct: 0.0,
                 is_a_higher: false,
                 funding_capture: false,
                 expected_funding_pct: 0.0,

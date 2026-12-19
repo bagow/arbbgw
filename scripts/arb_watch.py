@@ -570,7 +570,14 @@ class Analysis:
             sell, buy = high["bids"][0][0], low["asks"][0][0]
             gross = 100 * (sell / buy - 1) if buy > 0 else 0
             if 0.50 <= gross <= config["max_entry_spread"]:
-                quote = dict(row, spread=dict(sp, spread=gross,
+                # The trial takes its opening prices from depth. Preserve the
+                # original crossing reserve before substituting all four quotes.
+                baseline = sp.get("structural_spread")
+                if (isinstance(baseline, (int, float)) and math.isfinite(baseline)
+                        and all(replay.finite_positive(book[side][0][0])
+                                for book in (a, b) for side in ("asks", "bids"))):
+                    baseline = max(0.0, baseline) + replay.extra_close_cross_cost_pct(sp, a, b)
+                quote = dict(row, spread=dict(sp, spread=gross, structural_spread=baseline,
                              bidA=a["bids"][0][0], askA=a["asks"][0][0],
                              bidB=b["bids"][0][0], askB=b["asks"][0][0]))
         for name, cap in (("ema_next", 0.05), ("tight_next", 0.025)):

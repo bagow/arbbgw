@@ -127,6 +127,10 @@ pub struct TradeSignal {
     pub break_even_pct: f64,
     pub spread: f64,
     pub structural_spread: f64,
+    /// Sum of the two half-widths already included in the EMA reserve, in
+    /// percentage points. Legacy plans remain readable for reconciliation.
+    #[serde(default)]
+    pub close_cross_cost_pct: f64,
     pub is_a_higher: bool,
     /// True when admission is funded by the next synchronized funding payment
     /// rather than an assumed EMA convergence. Old persisted plans default to

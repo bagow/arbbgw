@@ -1639,10 +1639,14 @@ async fn enter(
                 .map(Some)
                 .ok_or("rejected_funding_edge")
         };
+        let Some(structural_reserve) = books.reserve_for(&s) else {
+            record_entry_decision(ctx, "rejected_entry_budget");
+            continue;
+        };
         let check_budget = |a, b, movement| {
             let spread = books.spread_at(a, b);
             entry_budget(
-                &p, spread, s.structural_spread, break_even(spread),
+                &p, spread, structural_reserve, break_even(spread),
                 funding_at(a, b)?,
                 books.liquidation_at(a, b, fee_a, fee_b), movement,
             )
@@ -2682,6 +2686,7 @@ mod transport_tests {
         let buy = super::super::book::DepthQuote { vwap: 100.0, worst_price: 100.0 };
         for short_a in [true, false] {
             let books = super::super::scanner::EntryBooks {
+                close_cross_cost_pct: 0.0,
                 entry_a: if short_a { sell } else { buy },
                 entry_b: if short_a { buy } else { sell },
                 exit_a: None, exit_b: None, is_a_higher: short_a, quantity: 1.0,
@@ -2709,6 +2714,7 @@ mod transport_tests {
         };
         let quote = |vwap, worst_price| super::super::book::DepthQuote { vwap, worst_price };
         let books = super::super::scanner::EntryBooks {
+            close_cross_cost_pct: 0.0,
             entry_a: quote(0.04051, 0.04051),
             entry_b: quote(0.0400608, 0.04007),
             exit_a: Some(quote(0.04052, 0.04052)),
@@ -2758,6 +2764,7 @@ mod transport_tests {
         assert!((a - 100.45).abs() < 1e-8 && (b - 100.75).abs() < 1e-8);
         assert_eq!(budget(a, b), Err("rejected_entry_budget"));
         let books = super::super::scanner::EntryBooks {
+            close_cross_cost_pct: 0.0,
             entry_a: sell, entry_b: buy, exit_a: None, exit_b: None,
             is_a_higher: true, quantity: 1.0,
         };

@@ -606,10 +606,6 @@ pub fn compute_spreads_with_rechecks(
                 let exec_12 = ((data1.bid + data1.ask) / (data2.bid + data2.ask) - 1.0) * 100.0; // sell 1, buy 2
                 let exec_21 = ((data2.bid + data2.ask) / (data1.bid + data1.ask) - 1.0) * 100.0; // sell 2, buy 1
 
-                // Mid prices are used only to reserve the crossing cost below.
-                let mid1 = (data1.bid + data1.ask) / 2.0;
-                let mid2 = (data2.bid + data2.ask) / 2.0;
-
                 let ema_key = format!("{}|{}|{}", sym, name1, name2);
                 // Both directions share a single observation and sampling clock.
                 // Hold the entry while updating it so concurrent history cannot
@@ -636,8 +632,9 @@ pub fn compute_spreads_with_rechecks(
                     entry.observe(now_f64, exec_12, exec_21, ts.ema_tau_secs);
                     *entry
                 };
-                let close_cross_cost =
-                    ((data1.ask - data1.bid) / mid1 + (data2.ask - data2.bid) / mid2) * 50.0;
+                let close_cross_cost = crate::engine::scanner_common::close_cross_cost_pct(
+                    (data1.bid, data1.ask), (data2.bid, data2.ask),
+                );
 
                 let stamp = data_a.last_updated.min(data_b.last_updated) as f64;
                 let observed_qualifies = match first_seen_map.get_mut(&ema_key) {

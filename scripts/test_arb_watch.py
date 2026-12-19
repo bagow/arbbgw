@@ -945,6 +945,25 @@ class MonitorTests(unittest.TestCase):
         row["book_b"].update(requested=True, asks=[[100, 4]])
         return row
 
+    def test_research_keeps_widening_when_substituting_new_prices(self):
+        row = self.depth_sample()
+        sp = row["spread"]
+        sp.update(bidA=101.1, askA=101.11, bidB=99.99, askB=100.0)
+        row["book_a"]["asks"] = [[101.13, 2]]
+        row["book_b"]["bids"] = [[99.97, 4]]
+        before = copy.deepcopy(row)
+        with patch.object(watch, "trial_event", return_value=(None, "entry_budget")) as trial:
+            watch.Analysis().research(row, self.profile)
+        self.assertEqual(before, row)
+        self.assertEqual(trial.call_count, 2)
+        for call in trial.call_args_list:
+            sample = call.args[0]
+            updated = sample["spread"]
+            extra = 50 * (0.03 / 101.115 + 0.03 / 99.985 - 0.01 / 101.105 - 0.01 / 99.995)
+            self.assertAlmostEqual(updated["structural_spread"], sp["structural_spread"] + extra)
+            self.assertEqual(watch.replay.extra_close_cross_cost_pct(
+                updated, sample["book_a"], sample["book_b"]), 0)
+
     def test_depth_example_uses_actual_opening_levels_in_either_direction(self):
         for short_a in (True, False):
             with self.subTest(short_a=short_a):
@@ -965,7 +984,9 @@ class MonitorTests(unittest.TestCase):
                 self.assertAlmostEqual(result["l1_pct"], 1.1)
                 self.assertAlmostEqual(result["gross_pct"], 0.56)
                 self.assertAlmostEqual(result["hurdle_pct"], 1.1511 if short_a else 1.15132)
-                self.assertAlmostEqual(result["required_pct"], 1.15056 if short_a else 1.150672)
+                # The opposite ask moved from 101.11 to 101.12 while the bid held.
+                extra = 50 * (0.02 / 101.11 - 0.01 / 101.105)
+                self.assertAlmostEqual(result["required_pct"], (1.15056 if short_a else 1.150672) + extra)
                 event, _ = watch.replay.diagnose_nomination_sample(row, self.profile)
                 self.assertAlmostEqual(result["net_pct"], event["initial_liquidation_net_pct"])
                 self.assertEqual(a.counters["l1/below"], 1)

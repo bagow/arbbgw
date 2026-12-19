@@ -236,6 +236,7 @@ pub(crate) struct EntryBooks {
     pub exit_b: Option<super::book::DepthQuote>,
     pub is_a_higher: bool,
     pub quantity: f64,
+    pub close_cross_cost_pct: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -245,6 +246,25 @@ pub(crate) struct Liquidation {
 }
 
 impl EntryBooks {
+    // The previous reserve already paid for the quoted half-widths. Retain
+    // the original floor and charge only the excess on these exact books.
+    fn updated_reserve(&self, reserve: f64, included: f64) -> Option<f64> {
+        let current = self.close_cross_cost_pct;
+        if ![reserve, included, current].iter().all(|x| x.is_finite() && *x >= 0.0)
+            || included > reserve
+        {
+            return None;
+        }
+        Some(reserve + (current - included).max(0.0))
+    }
+
+    pub(super) fn reserve_for(&self, signal: &TradeSignal) -> Option<f64> {
+        if signal.funding_capture {
+            return Some(0.0);
+        }
+        self.updated_reserve(signal.structural_spread, signal.close_cross_cost_pct)
+    }
+
     pub fn liquidation_at(&self, a: f64, b: f64, fee_a: f64, fee_b: f64) -> Option<Liquidation> {
         let (exit_a, exit_b) = (self.exit_a?, self.exit_b?);
         let net = |pa, pb| {
@@ -322,11 +342,12 @@ fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
                 return None;
             }
         }
-        Some((entry, quote(!buy), generation(&book)))
+        let top = (book.bids.first()?.0, book.asks.first()?.0);
+        Some((entry, quote(!buy), generation(&book), top))
     };
     for _ in 0..2 {
-        let (entry_a, exit_a, first) = leg(key_a, !is_a_higher, read(key_a)?)?;
-        let (entry_b, exit_b, second) = leg(key_b, is_a_higher, read(key_b)?)?;
+        let (entry_a, exit_a, first, top_a) = leg(key_a, !is_a_higher, read(key_a)?)?;
+        let (entry_b, exit_b, second, top_b) = leg(key_b, is_a_higher, read(key_b)?)?;
         // A must still be the generation that existed when B was priced.
         // A change discards both valuations, including their timestamps.
         if read(key_a).map(|book| generation(&book))? != first {
@@ -336,7 +357,10 @@ fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
         let (update_b, time_b, _, _) = second;
         let (sell, buy) = if is_a_higher { (update_a, update_b) } else { (update_b, update_a) };
         return (time_a.abs_diff(time_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some((
-            EntryBooks { entry_a, entry_b, exit_a, exit_b, is_a_higher, quantity },
+            EntryBooks {
+                entry_a, entry_b, exit_a, exit_b, is_a_higher, quantity,
+                close_cross_cost_pct: super::scanner_common::close_cross_cost_pct(top_a, top_b),
+            },
             sell, buy,
         ));
     }
@@ -833,7 +857,11 @@ pub fn generate_signals(
                 )?;
                 Some((terms.credit_pct, terms.budget(initial_net_pct?)?))
             });
+            let l1_cross = super::scanner_common::close_cross_cost_pct(
+                (row.bid_a, row.ask_a), (row.bid_b, row.ask_b),
+            );
             let ema_budget = ema_structural_reserve.and_then(|reserve| {
+                let reserve = books.updated_reserve(reserve, l1_cross)?;
                 crate::engine::scanner_common::entry_execution_budget(
                     executable_spread,
                     profile.min_entry_spread,
@@ -981,8 +1009,12 @@ pub fn generate_signals(
 
                 break_even_pct,
                 spread: executable_spread,
-                // Carry only the baseline that this profile explicitly enabled.
                 structural_spread: structural_reserve,
+                close_cross_cost_pct: if funding_capture {
+                    0.0
+                } else {
+                    l1_cross.max(books.close_cross_cost_pct)
+                },
                 is_a_higher,
                 funding_capture,
                 expected_funding_pct,

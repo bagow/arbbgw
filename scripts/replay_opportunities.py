@@ -220,6 +220,21 @@ def directional_structural_regime_is_stable(spread):
     )
 
 
+def extra_close_cross_cost_pct(spread, book_a, book_b):
+    """Reserve only widening since discovery, using the two best quotes per book."""
+    def cost(bid_a, ask_a, bid_b, ask_b):
+        mid_a, mid_b = (bid_a + ask_a) / 2.0, (bid_b + ask_b) / 2.0
+        return 50.0 * ((ask_a - bid_a) / mid_a + (ask_b - bid_b) / mid_b)
+
+    l1 = tuple(spread.get(key) for key in ("bidA", "askA", "bidB", "askB"))
+    if not all(map(finite_positive, l1)) or l1[0] >= l1[1] or l1[2] >= l1[3]:
+        # Legacy captures may lack the opposite L1 prices. Keep the recorded reserve.
+        return 0.0
+    l2 = cost(book_a["bids"][0][0], book_a["asks"][0][0],
+              book_b["bids"][0][0], book_b["asks"][0][0])
+    return max(0.0, l2 - cost(*l1))
+
+
 def crossing_cost_pct(is_a_higher, entry_a, entry_b, exit_a, exit_b):
     values = (entry_a, entry_b, exit_a, exit_b)
     if not all(finite_positive(value) for value in values):
@@ -525,10 +540,14 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
     if fixed_costs is None:
         return None, "fees"
 
+    l2_reserve = max(0.0, baseline)
+    if not funding:
+        l2_reserve += extra_close_cross_cost_pct(spread, book_a, book_b)
+
     def ema_required(cost):
-        # The structural reserve already includes the cost of crossing on exit.
+        # VWAP and every rounded IOC pair share the same observed L2 widening.
         return max(profile["min_entry_spread"],
-                   max(0.0, baseline) + cost + profile["min_structural_deviation"])
+                   l2_reserve + cost + profile["min_structural_deviation"])
 
     def liquidation_net(price_a, price_b, level):
         if unwind_a is None or unwind_b is None:

@@ -1005,15 +1005,16 @@ class ReplayParityTests(unittest.TestCase):
         row["book_a"].update(bids=[[0.6242, 100]], asks=[[0.6243, 100]])
         row["book_b"].update(bids=[[0.6155, 100]], asks=[[0.6156, 100]])
         self.assertEqual(replay.evaluate(row, self.profile)[1], "l1_deviation")
-        # A better discovery quote still cannot rescue this VWAP.
+        # A better discovery quote still cannot rescue this VWAP. The weaker
+        # book bid also widens A by one tick relative to discovery.
         row["spread"].update(spread=1.4133, bidA=0.6243, askA=0.6244)
         row["book_a"]["asks"] = [[0.6244, 100]]
         self.assertEqual(replay.evaluate(row, self.profile)[1], "entry_budget")
         event, reason = replay.diagnose_nomination_sample(row, self.profile)
         self.assertEqual(reason, "priced")
         self.assertAlmostEqual(event["gross_pct"], 1.3970110461)
-        self.assertAlmostEqual(event["required_pct"], 1.3982970110)
-        self.assertAlmostEqual(event["headroom_pct"], -0.0012859649)
+        self.assertAlmostEqual(event["required_pct"], 1.4063066225)
+        self.assertAlmostEqual(event["headroom_pct"], -0.0092955763)
 
         # VWAP improves but the final five coins still need the old sell limit.
         row["book_a"]["bids"] = [[0.6243, 5], [0.6242, 100]]
@@ -1176,6 +1177,58 @@ class ReplayParityTests(unittest.TestCase):
         self.sample.update(funding_a={"rate": 0, "next_ts": 800_000},
                            funding_b={"rate": 0, "next_ts": 700_001})
         return sides
+
+    def test_l2_widening_raises_only_the_ema_execution_floor_in_both_directions(self):
+        for short_a in (True, False):
+            with self.subTest(short_a=short_a):
+                sell, buy = self._minimum_lot_books(short_a)
+                self.sample["spread"]["structural_spread"] = 0.63
+                before, reason = replay.evaluate(self.sample, self.profile)
+                self.assertEqual(reason, "eligible")
+                # Entry prices stay unchanged. Both closing sides widen from one
+                # to three ticks, with enough liquidity to pass the hard stop.
+                sell["asks"] = [[0.008270, 740]]
+                buy["bids"] = [[0.008158, 740]]
+                for evaluate in (replay.evaluate, replay.evaluate_minimum_lot):
+                    self.assertEqual(evaluate(self.sample, self.profile), (None, "entry_budget"))
+                after, reason = replay.diagnose_nomination_sample(self.sample, self.profile)
+                self.assertEqual(reason, "priced")
+                self.assertTrue(after["hard_stop_pass"])
+                self.assertEqual(after["gross_pct"], before["gross_pct"])
+                self.assertAlmostEqual(after["required_pct"] - before["required_pct"],
+                                       0.0243497644453, places=12)
+
+    def test_ioc_uses_the_same_l2_widening_as_vwap_even_with_a_deeper_last_fill(self):
+        self.profile["min_structural_deviation"] = 0.35
+        self.sample["spread"]["structural_spread"] = 0.43
+        self.sample["book_a"]["bids"] = [[101.10, 0.9], [101.09, 2]]
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "eligible")
+        self.sample["book_a"]["asks"] = [[101.14, 2]]
+        self.assertEqual(replay.evaluate(self.sample, self.profile), (None, "ioc_entry_budget"))
+        event, _ = replay.diagnose_nomination_sample(self.sample, self.profile)
+        self.assertTrue(event["budget_pass"] and event["hard_stop_pass"])
+        self.assertAlmostEqual(event["required_pct"], 1.0959321272)
+        self.assertAlmostEqual(event["ioc_limit_spread_pct"], 1.09)
+        self.assertEqual(event["ioc_rejection"], "ioc_entry_budget")
+
+    def test_equal_narrower_and_legacy_books_keep_the_recorded_reserve(self):
+        self.profile["min_structural_deviation"] = 0.35
+        sp = self.sample["spread"]
+        sp.update(structural_spread=0.43, bidB=99.98)
+        self.sample["book_b"]["bids"] = [[99.98, 2]]
+        expected = replay.evaluate(self.sample, self.profile)
+        self.assertEqual(expected[1], "eligible")
+        self.assertEqual(expected[0]["required_pct"], 0.43 + expected[0]["fixed_cost_pct"] + 0.35)
+        # B widens by one tick but A narrows by three. Compare the combined cost.
+        sp.update(askA=101.14, bidB=99.99)
+        self.assertEqual(replay.evaluate(self.sample, self.profile), expected)
+        # Missing opposite L1 quotes cannot be reconstructed from the L2 book.
+        del sp["askA"], sp["bidB"]
+        self.assertEqual(replay.evaluate(self.sample, self.profile), expected)
+        self.sample["book_a"]["asks"] = [[101.14, 2]]
+        result, reason = replay.evaluate(self.sample, self.profile)
+        self.assertEqual(reason, "eligible")
+        self.assertEqual(result["required_pct"], expected[0]["required_pct"])
 
     def test_minimum_lot_uses_both_discovery_prices_and_keeps_default(self):
         for short_a in (True, False):
@@ -1379,6 +1432,13 @@ class ReplayParityTests(unittest.TestCase):
         self.sample["book_b"].update(bids=[[2.522, 20]], asks=[[2.523, 20]])
         for key in ("spec_a", "spec_b"):
             self.sample[key].update(price_tick=0.001, quantity_step=0.1)
+
+    def test_funding_prices_the_actual_unwind_without_an_extra_ema_width_reserve(self):
+        self.funding_snapshot()
+        expected = replay.evaluate_funding(self.sample, self.profile)
+        self.assertEqual(expected[1], "eligible")
+        self.sample["spread"].update(askA=2.5271, bidB=2.5229)
+        self.assertEqual(replay.evaluate_funding(self.sample, self.profile), expected)
 
     def test_funding_audit_uses_the_same_quotes_and_vwap_budget_as_the_entry(self):
         self.funding_snapshot()
