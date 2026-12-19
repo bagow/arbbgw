@@ -28,22 +28,47 @@ pub(crate) fn read_price_pair<T>(
     snapshot: impl Fn(&str, &HashMap<String, TickerData>) -> T,
     on_retry: impl FnOnce(),
 ) -> Option<(T, T)> {
+    read_price_pair_with_final_try(prices, a, b, snapshot, on_retry, || false)
+}
+
+/// Discovery can opt into one more nonblocking read on a second conflict.
+/// Both callbacks run without price guards. A missing venue is not contention.
+pub(crate) fn read_price_pair_with_final_try<T>(
+    prices: &PriceMap,
+    a: &str,
+    b: &str,
+    snapshot: impl Fn(&str, &HashMap<String, TickerData>) -> T,
+    on_retry: impl FnOnce(),
+    retry_again: impl FnOnce() -> bool,
+) -> Option<(T, T)> {
     use dashmap::try_result::TryResult;
     {
         let left = prices.get(a)?;
         let first = snapshot(a, &left);
-        if let TryResult::Present(right) = prices.try_get(b) {
-            drop(left);
-            return Some((first, snapshot(b, &right)));
+        match prices.try_get(b) {
+            TryResult::Present(right) => {
+                drop(left);
+                return Some((first, snapshot(b, &right)));
+            }
+            TryResult::Absent => return None,
+            TryResult::Locked => {}
         }
     }
-    // A writer was active. Wait for B without holding A, and try A once
-    // immediately. Preserve the original venue order and discard both old
-    // prices. A second conflict cannot provide a paired quote.
+    // Wait for B without holding A, then try A immediately.
     on_retry();
     let right = prices.get(b)?;
-    let TryResult::Present(left) = prices.try_get(a) else {
-        return None;
+    let (left, right) = match prices.try_get(a) {
+        TryResult::Present(left) => (left, right),
+        TryResult::Absent => return None,
+        TryResult::Locked => {
+            drop(right);
+            if !retry_again() {
+                return None;
+            }
+            let TryResult::Present(left) = prices.try_get(a) else { return None };
+            let TryResult::Present(right) = prices.try_get(b) else { return None };
+            (left, right)
+        }
     };
     let first = snapshot(a, &left);
     drop(left);
@@ -254,6 +279,63 @@ impl Default for EngineContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_price_try_discards_both_earlier_reads_and_never_waits_for_a_writer() {
+        use dashmap::try_result::TryResult;
+        use std::cell::Cell;
+
+        // Select independent shards so the first writer blocks only B.
+        let prices = PriceMap::default();
+        let a = "0";
+        for i in 0..64 {
+            prices.insert(i.to_string(), HashMap::new());
+        }
+        let b = {
+            let _left = prices.get(a).unwrap();
+            (1..64).map(|i| i.to_string())
+                .find(|key| matches!(prices.try_get_mut(key), TryResult::Present(_)))
+                .unwrap()
+        };
+        let b = b.as_str();
+        let writer = prices.get_mut(b).unwrap();
+        assert_eq!(
+            read_price_pair_with_final_try(
+                &prices, a, b, |name, _| name == a,
+                || drop(writer),
+                || panic!("a single conflict must need only one retry"),
+            ),
+            Some((true, false)),
+        );
+        for busy in [None, Some(a), Some(b)] {
+            for key in [a, b] {
+                prices.get_mut(key).unwrap().insert("PAIR".into(), TickerData::default());
+            }
+            let writer = Cell::new(prices.get_mut(b));
+            let mut final_try = false;
+            let pair = read_price_pair_with_final_try(
+                &prices, a, b, |_, venue| venue["PAIR"].bid,
+                || {
+                    drop(writer.take());
+                    writer.set(prices.get_mut(a));
+                },
+                || {
+                    final_try = true;
+                    drop(writer.take());
+                    for (key, bid) in [(a, 101.0), (b, 99.0)] {
+                        let TryResult::Present(mut venue) = prices.try_get_mut(key) else {
+                            panic!("a price guard survived the second conflict");
+                        };
+                        venue.get_mut("PAIR").unwrap().bid = bid;
+                    }
+                    writer.set(busy.and_then(|key| prices.get_mut(key)));
+                    true
+                },
+            );
+            assert!(final_try);
+            assert_eq!(pair, busy.is_none().then_some((101.0, 99.0)));
+        }
+    }
 
     #[test]
     fn a_late_or_duplicate_book_cannot_change_receipt_time_or_prices() {

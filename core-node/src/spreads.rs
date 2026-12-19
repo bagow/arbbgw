@@ -13,6 +13,15 @@ const STRUCTURAL_WINDOW_SECS: f64 = 86_000.0;
 /// Apply the same coverage limit to candle history and a resumed live feed.
 const MAX_HISTORY_GAP_SECS: f64 = 1_800.0;
 
+// Decimal conversions, addition on each venue and division can put the
+// ratio of two equal midpoints just above one. Only the sign used by
+// the persistence clock needs an allowance for these rounding errors.
+const MID_ROUNDOFF_PCT: f64 = 4.0 * f64::EPSILON * 100.0;
+
+fn breaks_positive_premium(pct: f64) -> bool {
+    !pct.is_finite() || pct <= MID_ROUNDOFF_PCT
+}
+
 /// One direction of the signed mid-price premium. A positive first sample
 /// starts coverage, but provides no evidence of a zero crossing.
 #[derive(Clone, Copy)]
@@ -34,7 +43,7 @@ impl Premium {
             first: value,
             max: value,
             min: value,
-            last_nonpositive: (value <= 0.0).then_some(stamp),
+            last_nonpositive: breaks_positive_premium(value).then_some(stamp),
             last_x: value,
             var_rate: 0.0,
             sigma_n: 0,
@@ -45,7 +54,7 @@ impl Premium {
         self.ema += alpha * (value - self.ema);
         self.max = self.max.max(value);
         self.min = self.min.min(value);
-        if value <= 0.0 {
+        if breaks_positive_premium(value) {
             self.last_nonpositive = Some(stamp);
         }
         update_variance_rate(
@@ -351,16 +360,26 @@ fn snapshot_venue(name: &str, tickers: &HashMap<String, shared::TickerData>) -> 
 
 /// The running collector has two venues. An old A paired with a new B can
 /// fabricate a zero crossing and veto the direction for an entire day.
-/// Take the same paired read as the risk-only exit fallback.
+/// Count a contended snapshot once, even if it needs the final try.
 fn snapshot_pair(
     prices: &PriceMap,
     a: &str,
     b: &str,
     ctx: &EngineContext,
 ) -> Option<(VenueSnapshot, VenueSnapshot)> {
-    crate::state::read_price_pair(prices, a, b, snapshot_venue, || {
-        *ctx.scanner_status.entry("l1_snapshot_retries_total".into()).or_insert(0) += 1;
-    })
+    let mut final_try = false;
+    let pair = crate::state::read_price_pair_with_final_try(
+        prices, a, b, snapshot_venue,
+        || *ctx.scanner_status.entry("l1_snapshot_retries_total".into()).or_insert(0) += 1,
+        || {
+            final_try = true;
+            true
+        },
+    );
+    if final_try {
+        *ctx.scanner_status.entry("l1_snapshot_final_tries_total".into()).or_insert(0) += 1;
+    }
+    pair
 }
 
 fn snapshot_prices(price_map: &PriceMap, ctx: &EngineContext) -> Vec<(String, VenueSnapshot)> {
@@ -1039,6 +1058,19 @@ mod quality_tests {
     }
 
     #[test]
+    fn paired_snapshot_does_not_retry_a_missing_venue_or_reuse_an_old_quote() {
+        let pair = "TESTMISSINGVENUEUSDT";
+        let prices = test_prices(pair, 0.0, 0.0);
+        let ctx = EngineContext::default();
+        assert!(snapshot_pair(&prices, "binance", "kucoin", &ctx).is_some());
+        prices.remove("kucoin");
+        assert!(snapshot_pair(&prices, "binance", "kucoin", &ctx).is_none());
+        assert!(snapshot_pair(&prices, "kucoin", "binance", &ctx).is_none());
+        assert!(!ctx.scanner_status.contains_key("l1_snapshot_retries_total"));
+        assert!(!ctx.scanner_status.contains_key("l1_snapshot_final_tries_total"));
+    }
+
+    #[test]
     fn snapshot_keeps_each_price_and_its_clock_across_same_second_updates() {
         let pair = "TESTDISCOVERYCLOCKUSDT";
         let prices = test_prices(pair, 0.0, 0.0);
@@ -1389,6 +1421,45 @@ mod quality_tests {
         q.first = 900.0;
         q.observe(end + 6.0);
         assert_eq!(q.continuous_window_start(live, end + 6.0), None);
+    }
+
+    #[test]
+    fn equal_decimal_midpoints_reset_both_premium_clocks_without_rounding_prices() {
+        // Both XLM midpoints are exactly 0.119265 in the public quote.
+        let a = 0.11926_f64 + 0.11927;
+        let b = 0.11921_f64 + 0.11932;
+        let (ab, ba) = ((a / b - 1.0) * 100.0, (b / a - 1.0) * 100.0);
+        assert!(ab > 0.0 && ba < 0.0);
+        let at = 90_000.0;
+        let seed = EmaEntry::new(at, ab, ba);
+        assert_eq!(seed.premium_12.ema, ab);
+        assert_eq!(seed.premium_21.ema, ba);
+        assert_eq!(seed.premium_12.last_nonpositive, Some(at));
+        assert_eq!(seed.premium_21.last_nonpositive, Some(at));
+
+        for (forward, reverse) in [(ab, ba), (ba, ab)] {
+            let mut live = EmaEntry::new(1_000.0, 0.8, -0.79);
+            assert!(live.premium_12.persistent(live.observed_since, at));
+            live.observe(at, forward, reverse, 86_400.0);
+            live.observe(at + 1.0, 0.8, -0.79, 86_400.0);
+            assert_eq!(live.premium_12.last_nonpositive, Some(at));
+            let boundary = at + STRUCTURAL_WINDOW_SECS;
+            assert!(!live.premium_12.persistent(live.observed_since, boundary));
+            assert!(live.premium_12.persistent(live.observed_since, boundary + 1.0));
+        }
+    }
+
+    #[test]
+    fn a_resolvable_half_tick_preserves_the_positive_direction() {
+        let premium = ((0.11926_f64 + 0.11927) / (0.11921 + 0.11931999) - 1.0) * 100.0;
+        assert!(premium > MID_ROUNDOFF_PCT);
+        let mut p = Premium::new(premium, 1_000.0);
+        p.observe(premium, 2_000.0, 0.1, 1_000.0, 86_400.0);
+        assert_eq!(p.last_nonpositive, None);
+        assert_eq!(p.ema, premium);
+        for value in [0.0, -premium, f64::NAN, f64::INFINITY] {
+            assert!(breaks_positive_premium(value));
+        }
     }
 
     #[test]
