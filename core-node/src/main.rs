@@ -429,6 +429,11 @@ fn funding_watch(
     watch.score = unwind.map_or(f64::NEG_INFINITY, |net| {
         net + credit - risk::FUNDING_CAPTURE_MIN_PROFIT_PCT
     });
+    // Public probes only need a ranking score. Avoid the fee-cache checks
+    // and leave both private preparation flags disabled.
+    if !watch.near {
+        return watch;
+    }
     // Even ideal zero-width books must pay four fees. Leave room for
     // different leg notionals and let unknown fees be verified once.
     let fees_known = [&row.exchange_a, &row.exchange_b].iter().all(|ex| {
@@ -436,8 +441,8 @@ fn funding_watch(
             .is_some_and(|t| now >= *t && now - *t <= engine::utils::FEE_TTL_MS)
     });
     let above_floor = credit > 0.99 * 200.0 * (fa + fb) + risk::FUNDING_CAPTURE_MIN_PROFIT_PCT;
-    watch.prepare = watch.near && above_floor;
-    watch.check_fees_only = watch.near && !above_floor && !fees_known;
+    watch.prepare = above_floor;
+    watch.check_fees_only = !above_floor && !fees_known;
     watch
 }
 

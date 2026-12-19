@@ -377,159 +377,146 @@ async fn fetch_bybit_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)
 
 // ─── Main warmup function — called from main.rs after WS collectors start ────
 
-pub async fn run(http: Client, prices: PriceMap, books: L2OrderbookMap, ts: shared::TechnicalSettings) {
-    // Give the websocket routes a full stabilization window before background REST.
-    for _ in 0..30 {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-
-    // Histories are useful only for symbols shared by at least two venues.
-    let exchanges: Vec<String> = prices.iter().map(|e| e.key().clone()).collect();
-    let mut venue_counts = std::collections::HashMap::<String, usize>::new();
-    for ex in &exchanges {
-        if let Some(map) = prices.get(ex.as_str()) {
-            for pair in map.keys() { *venue_counts.entry(pair.clone()).or_default() += 1; }
+/// Keep each symbol's venues adjacent. Only the download order uses quotes.
+/// Eligibility and both directional premiums are validated independently.
+fn history_jobs(prices: &PriceMap, spread_max: f64) -> Vec<(String, String)> {
+    let mut symbols = std::collections::HashMap::<String, Vec<(String, f64, f64)>>::new();
+    for venue in prices.iter() {
+        for (pair, tick) in venue.value() {
+            symbols.entry(pair.clone()).or_default()
+                .push((venue.key().clone(), tick.bid, tick.ask));
         }
     }
-    let mut unique_ex_pairs = std::collections::HashSet::new();
-    for ex in &exchanges {
-        if let Some(map) = prices.get(ex.as_str()) {
-            for pair in map.keys() {
-                if venue_counts.get(pair).copied().unwrap_or(0) >= 2 {
-                    unique_ex_pairs.insert((ex.clone(), pair.clone()));
+    let mut groups = Vec::new();
+    for (pair, mut venues) in symbols {
+        if venues.len() < 2 {
+            continue;
+        }
+        let mut score = f64::NEG_INFINITY;
+        for (ex_a, bid_a, ask_a) in &venues {
+            for (ex_b, bid_b, ask_b) in &venues {
+                if ex_a == ex_b || ![bid_a, ask_a, bid_b, ask_b].into_iter()
+                    .all(|v| v.is_finite() && *v > 0.0)
+                    || bid_a > ask_a || bid_b > ask_b
+                {
+                    continue;
+                }
+                let spread = (*bid_a / *ask_b - 1.0) * 100.0;
+                if spread.is_finite() && spread.abs() <= spread_max {
+                    score = score.max(spread);
                 }
             }
         }
+        venues.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        groups.push((score, pair, venues));
     }
+    groups.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    groups.into_iter()
+        .flat_map(|(_, pair, venues)| venues.into_iter().map(move |(venue, _, _)| (venue, pair.clone())))
+        .collect()
+}
 
+fn seed_route(
+    pair: &str,
+    a: &str,
+    candles_a: &[(f64, f64)],
+    b: &str,
+    candles_b: &[(f64, f64)],
+    ts: &shared::TechnicalSettings,
+) -> usize {
+    if a == b || candles_a.is_empty() || candles_b.is_empty() {
+        return 0;
+    }
+    let (first, left, second, right) = if a < b {
+        (a, candles_a, b, candles_b)
+    } else {
+        (b, candles_b, a, candles_a)
+    };
+    let history: Vec<_> = merge_candles(left, right).into_iter()
+        .filter(|&(_, x, y)| x > 0.0 && y > 0.0)
+        .map(|(at, x, y)| (
+            at, (x - y) / y * 100.0, (y - x) / x * 100.0,
+            pair.to_owned(), first.to_owned(), second.to_owned(),
+        )).collect();
+    warmup_ema_from_premiums(&history, ts)
+}
+
+#[derive(Default)]
+struct SymbolHistory {
+    venues: std::collections::HashMap<String, Vec<(f64, f64)>>,
+}
+
+impl SymbolHistory {
+    fn insert(
+        &mut self,
+        pair: &str,
+        venue: String,
+        candles: Vec<(f64, f64)>,
+        ts: &shared::TechnicalSettings,
+    ) -> usize {
+        if candles.is_empty() || self.venues.contains_key(&venue) {
+            return 0;
+        }
+        let count = self.venues.iter().map(|(other, rows)| {
+            seed_route(pair, &venue, &candles, other, rows, ts)
+        }).sum();
+        self.venues.insert(venue, candles);
+        count
+    }
+}
+
+pub async fn run(http: Client, prices: PriceMap, books: L2OrderbookMap, ts: shared::TechnicalSettings) {
+    use futures_util::{stream, StreamExt};
+
+    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    // One bounded headroom wait for the initial cohort, even if a public
+    // stream stays offline. A separate 60 s wait per job could take hours.
+    wait_for_market_headroom(&books).await;
+    let jobs = history_jobs(&prices, ts.spread_max);
     info!(
         "[ema_warmup] Starting EMA warmup: fetching candles for {} unique (exchange, pair) combos (tau={}s)",
-        unique_ex_pairs.len(),
-        ts.ema_tau_secs
+        jobs.len(), ts.ema_tau_secs
     );
-
-    use dashmap::DashMap;
-    let candle_cache: Arc<DashMap<String, Vec<(f64, f64)>>> = Arc::new(DashMap::new());
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT));
-    let mut fetch_handles = Vec::new();
-
-    for (ex, pair) in unique_ex_pairs {
-        let http = http.clone();
-        let sem = semaphore.clone();
-        let cache = candle_cache.clone();
-        let books = books.clone();
-        fetch_handles.push(tokio::spawn(async move {
-            // Wait for market headroom before taking a scarce fetch permit.
-            wait_for_market_headroom(&books).await;
-            let _permit = sem.acquire().await.unwrap();
-            let candles = fetch_candles_for_with_retry(&http, &ex, &pair).await;
-            if !candles.is_empty() {
-                cache.insert(format!("{}:{}", ex, pair), candles);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }));
-    }
-
-    for h in fetch_handles {
-        let _ = h.await;
-    }
-
-    info!("[ema_warmup] Fetched candles. Reconstructing cross-exchange historical premiums...");
-
-    let mut handles = Vec::new();
-
-    for i in 0..exchanges.len() {
-        for j in (i + 1)..exchanges.len() {
-            let ex_a = exchanges[i].clone();
-            let ex_b = exchanges[j].clone();
-
-            let pairs: Vec<String> = {
-                // Release the first DashMap guard before taking the next one.
-                let symbols: Vec<_> = match prices.get(ex_a.as_str()) {
-                    Some(m) => m.keys().cloned().collect(),
-                    None => continue,
-                };
-                let map_b = match prices.get(ex_b.as_str()) {
-                    Some(m) => m,
-                    None => continue,
-                };
-
-                // Only warm pairs present on BOTH exchanges
-                symbols
-                    .into_iter()
-                    .filter(|k| map_b.contains_key(k.as_str()))
-                    .collect()
-            };
-
-            for pair in pairs {
-                let ex_a = ex_a.clone();
-                let ex_b = ex_b.clone();
-                let ts = ts.clone();
-                let cache = candle_cache.clone();
-
-                handles.push(tokio::spawn(async move {
-                    let candles_a = cache.get(&format!("{}:{}", ex_a, pair)).map(|v| v.clone()).unwrap_or_default();
-                    let candles_b = cache.get(&format!("{}:{}", ex_b, pair)).map(|v| v.clone()).unwrap_or_default();
-
-                    if candles_a.is_empty() || candles_b.is_empty() {
-                        return 0usize;
-                    }
-
-                    // Merge by timestamp (align to 15-min buckets)
-                    let merged = merge_candles(&candles_a, &candles_b);
-                    if merged.len() < 2 {
-                        return 0;
-                    }
-
-                    // Canonical order: name1 < name2 (matching live compute_spreads)
-                    let is_a_first = ex_a < ex_b;
-                    let (name1, name2) = if is_a_first {
-                        (ex_a.clone(), ex_b.clone())
-                    } else {
-                        (ex_b.clone(), ex_a.clone())
-                    };
-
-                    // Calculate canonical premium at each historical point.
-                    // Treat close price as mid-price proxy (candles don't have bid/ask).
-                    let mut history = Vec::with_capacity(merged.len());
-                    for (ts_val, price_a, price_b) in &merged {
-                        if *price_a <= 0.0 || *price_b <= 0.0 {
-                            continue;
-                        }
-                        let (close1, close2) = if is_a_first {
-                            (*price_a, *price_b)
-                        } else {
-                            (*price_b, *price_a)
-                        };
-                        let premium_12 = (close1 - close2) / close2 * 100.0;
-                        let premium_21 = (close2 - close1) / close1 * 100.0;
-                        history.push((
-                            *ts_val,
-                            premium_12,
-                            premium_21,
-                            pair.to_string(),
-                            name1.clone(),
-                            name2.clone(),
-                        ));
-                    }
-
-                    warmup_ema_from_premiums(&history, &ts)
-                }));
-            }
+    let started = std::time::Instant::now();
+    // Spawn lazily. Each slot covers one venue request including retries
+    // and pacing. A stalled request cannot hold the other completed symbols.
+    let mut pending = stream::iter(jobs)
+        .map(|(venue, pair)| {
+            let client = http.clone();
+            tokio::spawn(async move {
+                let candles = fetch_candles_for_with_retry(&client, &venue, &pair).await;
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                (venue, pair, candles)
+            })
+        })
+        .buffer_unordered(MAX_CONCURRENT);
+    let mut histories = std::collections::HashMap::<String, SymbolHistory>::new();
+    let (mut warmed, mut completed, mut empty, mut failed) = (0usize, 0usize, 0usize, 0usize);
+    while let Some(result) = pending.next().await {
+        completed += 1;
+        let Ok((venue, pair, candles)) = result else {
+            failed += 1;
+            continue;
+        };
+        if candles.is_empty() {
+            empty += 1;
+            continue;
         }
-    }
-
-    // Wait for all tasks to complete
-    let mut warmed = 0usize;
-    for h in handles {
-        if let Ok(count) = h.await {
-            warmed += count;
+        let added = histories.entry(pair.clone()).or_default().insert(&pair, venue, candles, &ts);
+        if added > 0 && warmed == 0 {
+            info!("[ema_warmup] First verified history after {}ms and {} venue jobs",
+                  started.elapsed().as_millis(), completed);
         }
+        warmed += added;
     }
-
+    let paired: usize = histories.values().map(|h| {
+        let n = h.venues.len();
+        n * n.saturating_sub(1) / 2
+    }).sum();
+    drop(histories);
     info!(
-        "[ema_warmup] ✅ Warmed EMA for {} pair combinations from 24h history",
-        warmed
+        "[ema_warmup] Warmed EMA for {} pair combinations from 24h history. Paired={} empty={} failed={} elapsed_ms={}",
+        warmed, paired, empty, failed, started.elapsed().as_millis()
     );
 
     // Retry missing historical windows even after live EMA verification.
@@ -590,20 +577,7 @@ async fn run_retry_unverified(
             wait_for_market_headroom(&books).await;
             let candles_a = fetch_candles_for_with_retry(&http, &ex_a, &pair).await;
             let candles_b = fetch_candles_for_with_retry(&http, &ex_b, &pair).await;
-            if candles_a.is_empty() || candles_b.is_empty() { return 0usize; }
-            let merged = merge_candles(&candles_a, &candles_b);
-            if merged.len() < 2 { return 0; }
-            let is_a_first = ex_a < ex_b;
-            let (name1, name2) = if is_a_first { (ex_a.clone(), ex_b.clone()) } else { (ex_b.clone(), ex_a.clone()) };
-            let mut history = Vec::with_capacity(merged.len());
-            for (ts_val, price_a, price_b) in &merged {
-                if *price_a <= 0.0 || *price_b <= 0.0 { continue; }
-                let (c1, c2) = if is_a_first { (*price_a, *price_b) } else { (*price_b, *price_a) };
-                let p12 = (c1 - c2) / c2 * 100.0;
-                let p21 = (c2 - c1) / c1 * 100.0;
-                history.push((*ts_val, p12, p21, pair.to_string(), name1.clone(), name2.clone()));
-            }
-            warmup_ema_from_premiums(&history, &ts)
+            seed_route(&pair, &ex_a, &candles_a, &ex_b, &candles_b, &ts)
         }));
     }
 
@@ -859,6 +833,67 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_priority_groups_all_shared_venues_and_keeps_unpriced_symbols() {
+        let prices = PriceMap::default();
+        for (ex, pair, bid, ask) in [
+            ("kucoin", "NEAR", 102.0, 102.02),
+            ("binance", "NEAR", 100.0, 100.02),
+            ("gate", "NEAR", 100.0, 100.02),
+            ("binance", "SMALL", 101.0, 101.1),
+            ("kucoin", "SMALL", 100.0, 100.1),
+            ("kucoin", "OUTLIER", 1000.0, 1001.0),
+            ("binance", "OUTLIER", 1.0, 1.01),
+            ("binance", "COLD", f64::NAN, 1.0),
+            ("kucoin", "COLD", 1.0, 1.01),
+            ("binance", "ALONE", 100.0, 101.0),
+        ] {
+            prices.entry(ex.to_owned()).or_default().insert(pair.to_owned(), shared::TickerData {
+                bid, ask, ..Default::default()
+            });
+        }
+        let jobs = history_jobs(&prices, 5.0);
+        let labels: Vec<_> = jobs.iter().map(|(ex, pair)| format!("{ex}:{pair}")).collect();
+        assert_eq!(labels, [
+            "binance:NEAR", "gate:NEAR", "kucoin:NEAR", "binance:SMALL", "kucoin:SMALL",
+            "binance:COLD", "kucoin:COLD", "binance:OUTLIER", "kucoin:OUTLIER",
+        ]);
+    }
+
+    #[test]
+    fn a_completed_route_seeds_before_a_third_venue_finishes() {
+        let pair = "TESTEARLYHISTORYUSDT";
+        let ts = shared::TechnicalSettings { ema_tau_secs: 1200.0, ..Default::default() };
+        let end = now_secs() / CANDLE_SECS * CANDLE_SECS;
+        let candles = |price| (0..97).rev()
+            .map(|i| ((end - i * CANDLE_SECS) as f64, price)).collect::<Vec<_>>();
+        let mut ready = SymbolHistory::default();
+        assert_eq!(ready.insert(pair, "kucoin".into(), candles(100.0), &ts), 0);
+        assert_eq!(ready.insert(pair, "binance".into(), candles(102.0), &ts), 1);
+        assert_eq!(ready.insert(pair, "binance".into(), candles(99.0), &ts), 0);
+        assert_eq!(ready.insert(pair, "gate".into(), vec![], &ts), 0);
+        assert_eq!(ready.insert(pair, "gate".into(), candles(101.0), &ts), 2);
+        let prices = PriceMap::default();
+        for (venue, bid, ask) in [("binance", 101.9, 102.0), ("kucoin", 99.9, 100.0)] {
+            prices.entry(venue.to_owned()).or_default().insert(pair.to_owned(), shared::TickerData {
+                bid, ask, price: (bid + ask) / 2.0, vol: 2_000_000.0, last_updated: now_secs(),
+                ..Default::default()
+            });
+        }
+        let rows = crate::spreads::compute_spreads(
+            &prices, 0.0, &ts, &crate::state::EngineContext::default(),
+        );
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].structural_verified);
+        assert_eq!(rows[0].direction, "binance>kucoin");
+        assert!(rows[0].structural_min > 0.0);
+        // Reversing the fetch order must target the already verified key.
+        assert_eq!(seed_route(pair, "kucoin", &candles(100.0), "binance", &candles(102.0), &ts), 0);
+        let mut gap = candles(103.0);
+        gap.drain(30..46);
+        assert_eq!(ready.insert(pair, "other".into(), gap, &ts), 0);
+    }
 
     #[test]
     fn history_uses_closed_candles_for_a_full_day() {

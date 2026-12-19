@@ -29,6 +29,8 @@ The default strategy uses an executable L2 spread, a verified EMA structural bas
 
 ### Candidate selection and execution
 
+Startup fetches closed candle history for at most two venue instruments at a time. Both sides of a symbol are scheduled together, with the largest valid quoted spreads first. Each complete pair goes through history validation immediately. The first verified history is logged separately from completion of the full pass. Gaps and short windows still block the affected routes.
+
 Discovery uses the two per-contract funding rates together if both were refreshed within 30 seconds and their settlement times are still valid. Otherwise it keeps the two ticker rates for public discovery. The scanner rechecks the rates, settlement times and fee budget before scheduling private work.
 
 The scanner skips new requests and signals for symbols under the existing seven-day loss quarantine. It loads the deadlines at startup and replaces them after settlement reviews. The reservation transaction checks the original journal again. Market snapshots, owned books and diagnostic followups remain available. The `pair_quarantine_rows_total` counter in `/health` counts excluded rows across ticks, including repeats.
