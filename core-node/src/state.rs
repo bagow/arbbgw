@@ -7,6 +7,7 @@
 //! и ждёт `signal.notified()` вместо polling — нулевой overhead в idle.
 
 use dashmap::{DashMap, DashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Notify;
 
@@ -27,6 +28,8 @@ pub struct L2Snapshot {
     /// True only for a validated KuCoin Pro frame. Keep provenance under
     /// the same book lock so a newer fallback cannot inherit Pro readiness.
     pub kucoin_pro: bool,
+    /// Validated end sequence of this KuCoin Pro frame, zero for any other source.
+    pub kucoin_pro_sequence: i64,
     /// Sorted descending by price (best bid first)
     pub bids: Vec<(f64, f64)>,
     /// Sorted ascending by price (best ask first)
@@ -35,6 +38,12 @@ pub struct L2Snapshot {
     pub updated_ms: i64,
     /// Local unix millis when this snapshot was received (used for cross-exchange skew)
     pub received_ms: i64,
+}
+
+static KUCOIN_PRO_SAME_MS_UPDATES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn kucoin_pro_same_ms_updates() -> u64 {
+    KUCOIN_PRO_SAME_MS_UPDATES.load(Ordering::Relaxed)
 }
 
 /// Redundant streams and the REST fallback can finish in either order. The
@@ -51,10 +60,23 @@ pub(crate) fn store_newer_book(
     }
     match books.entry(key) {
         Entry::Occupied(mut current) => {
-            if current.get().updated_ms >= book.updated_ms {
+            let previous = current.get();
+            // KuCoin can push multiple contiguous Pro deltas in one millisecond.
+            // Only their own sequence can order a tie. Keep both clocks as sent.
+            let later_pro_frame = book.updated_ms == previous.updated_ms
+                && current.key().starts_with("kucoin:")
+                && previous.kucoin_pro
+                && book.kucoin_pro
+                && previous.kucoin_pro_sequence > 0
+                && book.kucoin_pro_sequence > previous.kucoin_pro_sequence
+                && book.received_ms >= previous.received_ms;
+            if book.updated_ms <= previous.updated_ms && !later_pro_frame {
                 return false;
             }
             current.insert(book);
+            if later_pro_frame {
+                KUCOIN_PRO_SAME_MS_UPDATES.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Entry::Vacant(slot) => {
             slot.insert(book);
@@ -202,6 +224,7 @@ mod tests {
         let write = |updated_ms, received_ms, price| {
             store_newer_book(&books, key.to_string(), L2Snapshot {
                 kucoin_pro: false,
+                kucoin_pro_sequence: 0,
                 bids: vec![(price, 1.0)],
                 asks: vec![(price + 1.0, 1.0)],
                 updated_ms,
@@ -215,5 +238,46 @@ mod tests {
         let current = books.get(key).unwrap();
         assert_eq!((current.updated_ms, current.received_ms), (950, 970));
         assert_eq!(current.bids[0].0, 6.0);
+    }
+
+    #[test]
+    fn equal_millisecond_requires_two_ordered_kucoin_pro_frames() {
+        let pro = |seq, received_ms| L2Snapshot {
+            kucoin_pro: true,
+            kucoin_pro_sequence: seq,
+            updated_ms: 9_900,
+            received_ms,
+            bids: vec![(100.0, 1.0)],
+            asks: vec![(101.0, 1.0)],
+        };
+        let fallback = L2Snapshot { kucoin_pro: false, ..pro(0, 10_000) };
+        let key = "kucoin:SEQUSDT";
+        for (route, first, second) in [
+            (key, pro(4, 10_000), pro(4, 10_001)),
+            (key, pro(4, 10_000), pro(3, 10_001)),
+            (key, pro(4, 10_000), pro(5, 9_999)),
+            (key, pro(0, 10_000), pro(5, 10_001)),
+            (key, pro(4, 10_000), fallback.clone()),
+            (key, fallback.clone(), pro(5, 10_001)),
+            (key, pro(4, 10_000), L2Snapshot { kucoin_pro: false, ..pro(5, 10_001) }),
+            ("binance:SEQUSDT", pro(4, 10_000), pro(5, 10_001)),
+        ] {
+            let books = L2OrderbookMap::default();
+            assert!(store_newer_book(&books, route.into(), first.clone()));
+            assert!(!store_newer_book(&books, route.into(), second));
+            let current = books.get(route).unwrap();
+            assert_eq!(current.kucoin_pro_sequence, first.kucoin_pro_sequence);
+            assert_eq!(current.received_ms, first.received_ms);
+            assert_eq!(current.kucoin_pro, first.kucoin_pro);
+        }
+        let books = L2OrderbookMap::default();
+        let write = |book| store_newer_book(&books, key.into(), book);
+        assert!(write(pro(4, 10_000)));
+        assert!(write(pro(5, 10_000)));
+        assert!(write(pro(7, 10_001)));
+        assert!(!write(L2Snapshot { updated_ms: 9_899, ..pro(8, 10_002) }));
+        assert_eq!(books.get(key).unwrap().kucoin_pro_sequence, 7);
+        assert!(write(L2Snapshot { updated_ms: 9_901, ..fallback }));
+        assert!(!books.get(key).unwrap().kucoin_pro);
     }
 }

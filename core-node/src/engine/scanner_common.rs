@@ -340,6 +340,12 @@ pub fn required_depth_usd(trade_volume: f64, min_depth_percent: f64) -> Option<f
     }
 }
 
+/// A venue minimum above this amount cannot be satisfied at any valid price.
+/// Use the same floating-point allowance in discovery and at execution.
+pub fn max_entry_notional(target: f64, tolerance_pct: f64) -> f64 {
+    target * (1.0 + tolerance_pct / 100.0) + target * 1e-9
+}
+
 /// Check both legs against the configured lower and upper order-volume bounds.
 pub fn volumes_within_tolerance(
     target: f64,
@@ -358,11 +364,11 @@ pub fn volumes_within_tolerance(
         return false;
     }
     let lower = target * (1.0 - tolerance_pct / 100.0).max(0.0);
-    let upper = target * (1.0 + tolerance_pct / 100.0);
+    let upper = max_entry_notional(target, tolerance_pct);
     let epsilon = target * 1e-9;
     [actual_a, actual_b]
         .iter()
-        .all(|actual| *actual >= lower - epsilon && *actual <= upper + epsilon)
+        .all(|actual| *actual >= lower - epsilon && *actual <= upper)
 }
 
 /// Choose the common lot nearest the target on the higher-priced leg,

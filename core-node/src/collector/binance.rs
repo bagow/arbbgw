@@ -1490,6 +1490,7 @@ fn apply_depth_update(
         &symbol,
         L2Snapshot {
             kucoin_pro: false,
+            kucoin_pro_sequence: 0,
             bids,
             asks,
             updated_ms: exchange_ms,
@@ -1864,6 +1865,7 @@ mod tests {
         let signal = UpdateSignal::default();
         assert!(publish_depth_book(&books, &prices, pair, L2Snapshot {
             kucoin_pro: false,
+            kucoin_pro_sequence: 0,
             bids: vec![(100.0, 1.0)], asks: vec![(101.0, 1.0)],
             updated_ms: now - 100, received_ms: now,
         }));
@@ -2088,6 +2090,7 @@ mod tests {
             "binance:HUSDT".into(),
             L2Snapshot {
                 kucoin_pro: false,
+                kucoin_pro_sequence: 0,
                 bids: vec![(0.0614, 1_000.0)],
                 asks: vec![(0.0615, 1_000.0)],
                 updated_ms: 1_000_000,
@@ -2129,6 +2132,7 @@ mod tests {
             format!("binance:{symbol}"),
             L2Snapshot {
                 kucoin_pro: false,
+                kucoin_pro_sequence: 0,
                 bids: vec![(100.0, 1.0)],
                 asks: vec![(101.0, 1.0)],
                 updated_ms: 1_000_000,

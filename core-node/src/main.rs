@@ -26,6 +26,7 @@ use settings::load_all_settings;
 use spreads::{compute_spreads_with_rechecks, discovery_spread_threshold, DISCOVERY_PREWARM_RATIO};
 use state::{PriceMap, UpdateSignal};
 
+const CANDIDATE_PREFLIGHT_LIMIT: usize = 24;
 const DIAGNOSTIC_L2_PAIR_LIMIT: usize = 2;
 const DIAGNOSTIC_MIN_VOLUME_RATIO: f64 = 0.75;
 // KuCoin's first Pro top-500 snapshot can take several seconds. Keep a very
@@ -75,13 +76,13 @@ fn l1_break_even_pct(row: &shared::SpreadRow, fee_a: f64, fee_b: f64) -> f64 {
 /// Reject discovery routes whose common contract grid cannot produce both
 /// legs inside the profile's notional tolerance. This mirrors the scanner's
 /// lot and volume checks before an impossible route consumes scarce L2 slots.
-fn l1_lot_is_profile_compatible(
+fn l1_profile_lot(
     row: &shared::SpreadRow,
     profile: &settings::TradingSettings,
     multiplier_a: f64,
     multiplier_b: f64,
     volume_tolerance_pct: f64,
-) -> bool {
+) -> Option<engine::scanner_common::LotSize> {
     let is_a_higher =
         engine::scanner_common::direction_starts_at(&row.direction, &row.exchange_a);
     let entry_a = if is_a_higher { row.bid_a } else { row.ask_a };
@@ -94,14 +95,57 @@ fn l1_lot_is_profile_compatible(
         multiplier_b,
         volume_tolerance_pct,
     )
-    .is_some_and(|lot| {
-        engine::scanner_common::volumes_within_tolerance(
-            profile.trade_volume,
-            volume_tolerance_pct,
-            lot.phys_qty * entry_a,
-            lot.phys_qty * entry_b,
-        )
+}
+
+type PrewarmGrids = [(engine::specification::Specification, f64, f64); 2];
+
+fn prewarm_grids(
+    row: &shared::SpreadRow,
+    ctx: &state::EngineContext,
+    now: i64,
+) -> Option<PrewarmGrids> {
+    let grid = |venue: &str| {
+        engine::specification::current_grid(ctx, &format!("{venue}:{}", row.pair), now)
+    };
+    Some([grid(&row.exchange_a)?, grid(&row.exchange_b)?])
+}
+
+fn prewarm_lot_is_compatible(
+    row: &shared::SpreadRow,
+    profile: &settings::TradingSettings,
+    grids: &PrewarmGrids,
+    ts: &settings::TechnicalSettings,
+    now: i64,
+) -> bool {
+    let Some(lot) = l1_profile_lot(row, profile, grids[0].1, grids[1].1, ts.vol_tolerance_pct) else {
+        return false;
+    };
+    // Quantity is fixed at discovery, but VWAP and IOC prices can differ.
+    // Reject a notional floor only if no price in the allowed band can meet it.
+    let upper = engine::scanner_common::max_entry_notional(profile.trade_volume, ts.vol_tolerance_pct);
+    upper >= ts.binance_min_notional && grids.iter().all(|(spec, step, tick)| {
+        spec.permits_lot(now, lot.phys_qty, upper, *step, *tick)
     })
+}
+
+/// A retained public lease can outlive its instrument specification. Mandatory
+/// books for owned positions and diagnostics are tracked separately in wanted.
+fn prune_invalid_public_grids(
+    ctx: &state::EngineContext,
+    profiles: &[settings::TradingSettings],
+    ts: &settings::TechnicalSettings,
+    now: i64,
+) {
+    ctx.public_l2_warm_rows.retain(|_, lease| {
+        let row = &lease.row;
+        let Some(grids) = prewarm_grids(row, ctx, now) else { return false };
+        profiles.iter().any(|profile| {
+            profile.is_active && profile.strategy_type == "ema"
+                && !profile.disabled_exchanges.contains(&row.exchange_a)
+                && !profile.disabled_exchanges.contains(&row.exchange_b)
+                && prewarm_lot_is_compatible(row, profile, &grids, ts, now)
+        })
+    });
 }
 
 /// Never evict a nominated outcome path for a newer spike, or extend its
@@ -510,7 +554,7 @@ fn preparation_for_profile(
 /// Use the same candidate order for depth requests and private preflight.
 /// Recurring refreshes must not starve a route with a complete L1 budget.
 fn prioritize_candidate_preflight(
-    candidates: &mut [(&shared::SpreadRow, &settings::TradingSettings, u8)],
+    candidates: &mut Vec<(&shared::SpreadRow, &settings::TradingSettings, u8)>,
     ctx: &state::EngineContext,
     ts: &settings::TechnicalSettings,
 ) {
@@ -542,7 +586,18 @@ fn prioritize_candidate_preflight(
             1 if ready => 2,
             other => other,
         };
-        if *priority >= 2 {
+    }
+    // A lower headline spread can be the only route with a complete budget.
+    // Rank the entire queue before assigning any of the limited slots.
+    candidates.sort_by_key(|(_, _, tier)| std::cmp::Reverse(*tier));
+    if candidates.len() > CANDIDATE_PREFLIGHT_LIMIT {
+        let excess = candidates.len() - CANDIDATE_PREFLIGHT_LIMIT;
+        *ctx.scanner_status.entry("candidate_preflight_overflow_total".into()).or_insert(0)
+            += excess as u64;
+        candidates.truncate(CANDIDATE_PREFLIGHT_LIMIT);
+    }
+    for &(row, _, priority) in candidates.iter() {
+        if priority >= 2 {
             // Count observations, not entries. These are the books available
             // before a prewarm request, independently of shadow retention.
             let paired = engine::scanner::execution_books_are_fresh(
@@ -561,7 +616,6 @@ fn prioritize_candidate_preflight(
             *ctx.scanner_status.entry(metric.to_owned()).or_insert(0) += 1;
         }
     }
-    candidates.sort_by_key(|(_, _, tier)| std::cmp::Reverse(*tier));
 }
 
 /// Keep the dynamic socket below its subscription cap even when all 24
@@ -1221,29 +1275,13 @@ async fn main() -> Result<()> {
                         // mandatory regardless of rank. The collector retains candidates
                         // briefly, so a single L1 wobble cannot churn subscriptions.
                         let mut preflights = Vec::new();
+                        let mut unavailable_grids = 0u64;
                         let mut fee_probes = Vec::new();
                         let mut binance_depth_prewarm_scheduled = false;
                         let mut kucoin_depth_prewarm_scheduled = false;
                         for &(row, watch, priority) in &ranked {
-                            let key_a = format!("{}:{}", row.exchange_a, row.pair);
-                            let key_b = format!("{}:{}", row.exchange_b, row.pair);
-                            // Discovery feeds can contain same-named indices or
-                            // TradFi contracts which are not the crypto contract
-                            // available on the other venue. Only warm routes for
-                            // which both venues published executable metadata.
-                            if [&key_a, &key_b].iter().any(|key| {
-                                !t_e_ctx.specifications.contains_key(*key)
-                                    || !t_e_ctx.multipliers.contains_key(*key)
-                                    || !t_e_ctx.tick_sizes.contains_key(*key)
-                            }) {
-                                continue;
-                            }
-                            let Some((multiplier_a, multiplier_b)) = t_e_ctx
-                                .multipliers
-                                .get(&key_a)
-                                .map(|value| *value)
-                                .zip(t_e_ctx.multipliers.get(&key_b).map(|value| *value))
-                            else {
+                            let Some(grids) = prewarm_grids(row, &t_e_ctx, now_ms as i64) else {
+                                unavailable_grids += 1;
                                 continue;
                             };
                             if pair_in_cooldown(&t_e_ctx, &row.pair, now_ms as i64) {
@@ -1256,9 +1294,7 @@ async fn main() -> Result<()> {
                                     || profile.disabled_exchanges.contains(&row.exchange_b)
                                     || !(row.vol_a >= profile.min_volume_millions * 1_000_000.0
                                         && row.vol_b >= profile.min_volume_millions * 1_000_000.0)
-                                    || !l1_lot_is_profile_compatible(
-                                        row, profile, multiplier_a, multiplier_b, ts.vol_tolerance_pct,
-                                    )
+                                    || !prewarm_lot_is_compatible(row, profile, &grids, &ts, now_ms as i64)
                                 {
                                     return false;
                                 }
@@ -1279,14 +1315,17 @@ async fn main() -> Result<()> {
                                 }
                                 continue;
                             };
-                            wanted.insert(format!("{}:{}", row.exchange_a, row.pair));
-                            wanted.insert(format!("{}:{}", row.exchange_b, row.pair));
                             preflights.push((row, wanted_profile, priority));
-                            if preflights.len() >= 24 {
-                                break;
-                            }
+                        }
+                        if unavailable_grids > 0 {
+                            *t_e_ctx.scanner_status.entry("candidate_preflight_grid_unavailable_total".into())
+                                .or_insert(0) += unavailable_grids;
                         }
                         prioritize_candidate_preflight(&mut preflights, &t_e_ctx, &ts);
+                        for &(row, _, _) in &preflights {
+                            wanted.insert(format!("{}:{}", row.exchange_a, row.pair));
+                            wanted.insert(format!("{}:{}", row.exchange_b, row.pair));
+                        }
                         for &(row, _, _) in &preflights {
                             if !binance_depth_prewarm_scheduled
                                 && (row.exchange_a == "binance" || row.exchange_b == "binance")
@@ -1353,28 +1392,15 @@ async fn main() -> Result<()> {
                         // authority for admission.
                         let mut public_warm_rows: Vec<WarmRoute<'_>> = observation_spreads
                             .iter()
-                            .filter(|row| {
+                            .filter_map(|row| {
                                 let key_a = format!("{}:{}", row.exchange_a, row.pair);
                                 let key_b = format!("{}:{}", row.exchange_b, row.pair);
                                 if (wanted.contains(&key_a) && wanted.contains(&key_b))
                                     || pair_block(&t_e_ctx, &deadlines, &row.pair, now_ms as i64).is_some()
                                 {
-                                    return false;
+                                    return None;
                                 }
-                                [&key_a, &key_b].iter().all(|key| {
-                                    t_e_ctx.specifications.contains_key(*key)
-                                        && t_e_ctx.multipliers.contains_key(*key)
-                                        && t_e_ctx.tick_sizes.contains_key(*key)
-                                })
-                            })
-                            .filter_map(|row| {
-                                let key_a = format!("{}:{}", row.exchange_a, row.pair);
-                                let key_b = format!("{}:{}", row.exchange_b, row.pair);
-                                let (multiplier_a, multiplier_b) = t_e_ctx
-                                    .multipliers
-                                    .get(&key_a)
-                                    .map(|value| *value)
-                                    .zip(t_e_ctx.multipliers.get(&key_b).map(|value| *value))?;
+                                let grids = prewarm_grids(row, &t_e_ctx, now_ms as i64)?;
                                 let fee_a = engine::utils::get_exchange_fee(
                                     &row.exchange_a,
                                     &row.pair,
@@ -1392,13 +1418,7 @@ async fn main() -> Result<()> {
                                 let score = real_profiles
                                     .iter()
                                     .filter_map(|profile| {
-                                        if l1_lot_is_profile_compatible(
-                                            row,
-                                            profile,
-                                            multiplier_a,
-                                            multiplier_b,
-                                            ts.vol_tolerance_pct,
-                                        ) {
+                                        if prewarm_lot_is_compatible(row, profile, &grids, &ts, now_ms as i64) {
                                             let funding = public_funding_warm_score(
                                                 row, profile, &t_e_ctx, now_ms as i64, fee_a, fee_b,
                                             );
@@ -1414,6 +1434,7 @@ async fn main() -> Result<()> {
                             })
                             .collect();
                         rank_public_warm_routes(&mut public_warm_rows);
+                        prune_invalid_public_grids(&t_e_ctx, &real_profiles, &ts, now_ms as i64);
                         refresh_public_warm_routes(
                             &t_e_ctx, &deadlines, &mut wanted, &real_profiles, &public_warm_rows, now_ms as i64,
                         );
@@ -1465,13 +1486,13 @@ async fn main() -> Result<()> {
                             );
                             let break_even_pct = l1_break_even_pct(row, fee_a, fee_b);
                             let capture_reason = real_profiles.iter().find_map(|profile| {
-                                if !l1_lot_is_profile_compatible(
+                                if l1_profile_lot(
                                     row,
                                     profile,
                                     multiplier_a,
                                     multiplier_b,
                                     ts.vol_tolerance_pct,
-                                ) {
+                                ).is_none() {
                                     None
                                 } else if diagnostic_l2_profile_matches(
                                     row,
@@ -1930,6 +1951,10 @@ async fn handle_health(
         .scanner_status
         .iter()
         .map(|entry| (entry.key().clone(), *entry.value()))
+        .chain(std::iter::once((
+            "kucoin_pro_same_ms_updates_total".to_string(),
+            state::kucoin_pro_same_ms_updates(),
+        )))
         .chain(engine::shadow::metrics().into_iter().map(|(k, v)| (k.to_string(), v)))
         .collect();
     (
@@ -2226,17 +2251,22 @@ mod diagnostic_l2_tests {
         for ex in ["kucoin", "binance"] {
             ctx.l2_books.insert(format!("{ex}:P6USDT"), state::L2Snapshot {
                 kucoin_pro: false,
+                kucoin_pro_sequence: 0,
                 bids: vec![(1.0, 100.0)],
                 asks: vec![(1.01, 100.0)],
                 updated_ms: now, received_ms: now,
             });
         }
-        let mut single = [original[6]];
+        let mut single = vec![original[6]];
         prioritize_candidate_preflight(&mut single, &ctx, &ts);
         assert_eq!(count("candidate_full_l1_waiting_pro_total"), 1);
         assert_eq!(count("candidate_full_l1_fresh_books_total"), 0);
-        ctx.l2_books.get_mut("kucoin:P6USDT").unwrap().kucoin_pro = true;
-        let mut single = [original[6]];
+        {
+            let mut book = ctx.l2_books.get_mut("kucoin:P6USDT").unwrap();
+            book.kucoin_pro = true;
+            book.kucoin_pro_sequence = 1;
+        }
+        let mut single = vec![original[6]];
         prioritize_candidate_preflight(&mut single, &ctx, &ts);
         assert_eq!(count("candidate_full_l1_fresh_books_total"), 1);
         let mut queue = original;
@@ -2245,6 +2275,34 @@ mod diagnostic_l2_tests {
         prioritize_candidate_preflight(&mut queue, &ctx, &ts);
         assert_eq!(queue[0].0.pair, funding.pair);
         assert_eq!(queue[1].0.pair, "P6USDT");
+    }
+
+    #[test]
+    fn twenty_fifth_ema_wins_a_slot_before_the_prewarm_limit() {
+        let ctx = state::EngineContext::default();
+        let ts = settings::TechnicalSettings::default();
+        let profile = settings::TradingSettings {
+            min_entry_spread: 1.0, min_structural_deviation: 0.35, ..profile()
+        };
+        let rows: Vec<_> = (0..25).map(|i| shared::SpreadRow {
+            pair: format!("P{i}USDT"),
+            has_structural_spread: true, structural_min: 0.01, structural_max: 1.6,
+            spread: if i == 24 { 1.3 } else { 1.5 },
+            structural_spread: if i == 24 { 0.54 } else { 1.0 },
+            ..unstable_row()
+        }).collect();
+        let mut queue: Vec<_> = rows.iter().map(|row| {
+            assert_eq!(preparation_for_profile(
+                row, &profile, FundingWatch::default(), &ctx, ts.default_fee_rate, 1_000,
+            ), Preparation::Full);
+            (row, &profile, 1)
+        }).collect();
+        prioritize_candidate_preflight(&mut queue, &ctx, &ts);
+        assert_eq!(queue.len(), 24);
+        assert_eq!(queue[0].0.pair, "P24USDT");
+        assert_eq!(queue[23].0.pair, "P22USDT");
+        assert!(!queue.iter().any(|(row, _, _)| row.pair == "P23USDT"));
+        assert_eq!(*ctx.scanner_status.get("candidate_preflight_overflow_total").unwrap(), 1);
     }
 
     #[test]
@@ -2456,12 +2514,58 @@ mod diagnostic_l2_tests {
         row.bid_b = 0.39061;
         row.ask_b = 0.39086;
 
-        assert!(!l1_lot_is_profile_compatible(
-            &row, &profile, 1.0, 10.0, 15.0,
-        ));
-        assert!(l1_lot_is_profile_compatible(
-            &row, &profile, 1.0, 1.0, 15.0,
-        ));
+        assert!(l1_profile_lot(&row, &profile, 1.0, 10.0, 15.0).is_none());
+        assert!(l1_profile_lot(&row, &profile, 1.0, 1.0, 15.0).is_some());
+    }
+
+    #[test]
+    fn prewarm_needs_both_current_grids_and_an_attainable_profile_notional() {
+        let ctx = state::EngineContext::default();
+        let ts = settings::TechnicalSettings::default();
+        let row = unstable_row();
+        let profile = settings::TradingSettings { trade_volume: 6.0, ..profile() };
+        let now = 1_000_000;
+        let a = "kucoin:MOVRUSDT";
+        let b = "binance:MOVRUSDT";
+        let install = |key: &str| {
+            ctx.specifications.insert(key.into(), engine::specification::Specification {
+                fetched_ms: now, quantity_step: 0.1, price_tick: 0.01,
+                min_quantity: 0.1, max_quantity: 100.0, min_notional: 0.0,
+            });
+            ctx.multipliers.insert(key.into(), 0.1);
+            ctx.tick_sizes.insert(key.into(), 0.01);
+        };
+        let eligible = |at| prewarm_grids(&row, &ctx, at)
+            .is_some_and(|grids| prewarm_lot_is_compatible(&row, &profile, &grids, &ts, at));
+        install(a);
+        assert!(!eligible(now));
+        install(b);
+        assert!(eligible(now));
+        assert!(!eligible(now + 600_001));
+        ctx.tick_sizes.insert(b.into(), 0.1);
+        assert!(!eligible(now));
+        install(b);
+        // The fixed lot is 0.6. Binance L1 is only $5.94, but a higher
+        // realized notional is possible and the upper bound is inclusive.
+        ctx.specifications.get_mut(b).unwrap().min_notional = 6.90;
+        assert!(eligible(now));
+        ctx.specifications.get_mut(b).unwrap().min_notional = 100.0;
+        assert!(!eligible(now));
+        install(b);
+        ctx.specifications.get_mut(a).unwrap().min_quantity = 0.7;
+        assert!(!eligible(now));
+        install(a);
+        ctx.specifications.get_mut(b).unwrap().max_quantity = 0.5;
+        assert!(!eligible(now));
+
+        install(b);
+        assert!(retain_public_warm_route(&ctx, &row, now));
+        let profiles = std::slice::from_ref(&profile);
+        prune_invalid_public_grids(&ctx, profiles, &ts, now);
+        assert_eq!(ctx.public_l2_warm_rows.len(), 1);
+        ctx.specifications.remove(a);
+        prune_invalid_public_grids(&ctx, profiles, &ts, now);
+        assert!(ctx.public_l2_warm_rows.is_empty());
     }
 
     #[test]

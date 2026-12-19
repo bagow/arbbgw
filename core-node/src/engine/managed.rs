@@ -2414,13 +2414,18 @@ mod transport_tests {
         assert!(kucoin_depth_needs_prewarm(&ctx, k, 10_000));
         ctx.l2_books.insert(k.into(), crate::state::L2Snapshot {
             kucoin_pro: true,
+            kucoin_pro_sequence: 1,
             bids: vec![(1.0, 100.0)],
             asks: vec![(1.1, 100.0)],
             updated_ms: 9_250, received_ms: 9_300,
         });
         assert!(!kucoin_depth_needs_prewarm(&ctx, k, 10_000));
         assert!(kucoin_depth_needs_prewarm(&ctx, k, 10_001));
-        ctx.l2_books.get_mut(k).unwrap().kucoin_pro = false;
+        {
+            let mut fallback = ctx.l2_books.get_mut(k).unwrap();
+            fallback.kucoin_pro = false;
+            fallback.kucoin_pro_sequence = 0;
+        }
         assert!(kucoin_depth_needs_prewarm(&ctx, k, 10_000));
         assert!(!kucoin_depth_needs_prewarm(&ctx, k, 9_750));
     }

@@ -167,6 +167,7 @@ mod tests {
         let ctx = EngineContext::default();
         let book = |bid, ask| L2Snapshot {
             kucoin_pro: false,
+            kucoin_pro_sequence: 0,
             bids: vec![(bid, 10.0)],
             asks: vec![(ask, 10.0)],
             updated_ms: 10_000,

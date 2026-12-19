@@ -21,7 +21,14 @@ use crate::state::{L2OrderbookMap, L2Snapshot, PriceMap, TickerData, UpdateSigna
 
 // Shared by Classic L1/depth, Pro depth and REST prewarm. A per-connection
 // timestamp cannot order updates from the other publishers or survive reconnects.
-static TICKER_SOURCES: OnceLock<dashmap::DashMap<String, (i64, bool)>> = OnceLock::new();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TickerSource {
+    L1,
+    Depth,
+    Pro(i64),
+}
+
+static TICKER_SOURCES: OnceLock<dashmap::DashMap<String, (i64, TickerSource)>> = OnceLock::new();
 static PRO_DEPTH_SNAPSHOTS_ACCEPTED: AtomicU64 = AtomicU64::new(0);
 static PRO_DEPTH_SNAPSHOTS_WITH_OLD_MATCHING_TIME: AtomicU64 = AtomicU64::new(0);
 static PRO_DEPTH_LAST_SNAPSHOT_LATENCY_MS: AtomicU64 = AtomicU64::new(0);
@@ -54,7 +61,7 @@ fn is_classic_depth_baseline(symbol: &str) -> bool {
     symbol == CLASSIC_DEPTH_BASELINE_SYMBOL
 }
 
-fn ticker_source_map() -> &'static dashmap::DashMap<String, (i64, bool)> {
+fn ticker_source_map() -> &'static dashmap::DashMap<String, (i64, TickerSource)> {
     TICKER_SOURCES.get_or_init(dashmap::DashMap::new)
 }
 
@@ -438,7 +445,12 @@ fn apply_pro_book_message(book: &mut ProBook, message: &Value) -> Result<bool> {
     Ok(true)
 }
 
-fn pro_book_snapshot(book: &ProBook, multiplier: f64) -> Option<(Vec<(f64, f64)>, Vec<(f64, f64)>)> {
+fn pro_book_snapshot(
+    book: &ProBook,
+    multiplier: f64,
+    updated_ms: i64,
+    received_ms: i64,
+) -> Option<L2Snapshot> {
     if !multiplier.is_finite() || multiplier <= 0.0 {
         return None;
     }
@@ -465,7 +477,14 @@ fn pro_book_snapshot(book: &ProBook, multiplier: f64) -> Option<(Vec<(f64, f64)>
     {
         return None;
     }
-    Some((bids, asks))
+    Some(L2Snapshot {
+        bids,
+        asks,
+        updated_ms,
+        received_ms,
+        kucoin_pro: true,
+        kucoin_pro_sequence: book.sequence,
+    })
 }
 
 fn pro_depth_subscription(raw_symbol: &str, subscribe: bool) -> Value {
@@ -750,16 +769,10 @@ async fn run_pro_depth(
                         continue;
                     };
                     let is_snapshot = value["t"].as_str() == Some("snapshot");
-                    let Some((bids, asks)) = pro_book_snapshot(book, multiplier) else {
+                    let Some(snapshot) = pro_book_snapshot(book, multiplier, source_ms, now_ms) else {
                         anyhow::bail!("KuCoin Pro L2 produced an invalid/crossed book for {raw}");
                     };
-                    if !publish_depth_book(
-                        l2_books, price_map, normalized,
-                        L2Snapshot {
-                            bids, asks, updated_ms: source_ms, received_ms: now_ms,
-                            kucoin_pro: true,
-                        },
-                    ) {
+                    if !publish_depth_book(l2_books, price_map, normalized, snapshot) {
                         continue;
                     }
                     if is_snapshot {
@@ -842,12 +855,19 @@ fn validated_depth_snapshot(
     Some((bids, asks))
 }
 
-fn price_update_is_newer(last: Option<(i64, bool)>, source_ms: i64, is_depth: bool) -> bool {
-    match last {
-        None => true,
-        Some((last_ms, last_was_depth)) => {
-            source_ms > last_ms || (source_ms == last_ms && is_depth && !last_was_depth)
-        }
+fn price_update_is_newer(
+    last: Option<(i64, TickerSource)>,
+    source_ms: i64,
+    source: TickerSource,
+) -> bool {
+    let Some((last_ms, previous)) = last else { return true; };
+    if source_ms != last_ms {
+        return source_ms > last_ms;
+    }
+    match (previous, source) {
+        (TickerSource::L1, TickerSource::Depth | TickerSource::Pro(_)) => true,
+        (TickerSource::Pro(old), TickerSource::Pro(new)) => old > 0 && new > old,
+        _ => false,
     }
 }
 
@@ -859,7 +879,7 @@ fn apply_price_update(
     symbol: &str,
     update: TickerData,
     source_ms: i64,
-    is_depth: bool,
+    source: TickerSource,
 ) -> bool {
     if source_ms <= 0
         || ![update.bid, update.ask, update.price, update.bid_size, update.ask_size]
@@ -870,11 +890,11 @@ fn apply_price_update(
         || update.price <= 0.0
         || update.bid_size < 0.0
         || update.ask_size < 0.0
-        || (is_depth && (update.bid_size == 0.0 || update.ask_size == 0.0))
+        || (source != TickerSource::L1 && (update.bid_size == 0.0 || update.ask_size == 0.0))
         || !price_update_is_newer(
             ticker_source_map().get(symbol).map(|source| *source),
             source_ms,
-            is_depth,
+            source,
         )
     {
         return false;
@@ -886,16 +906,28 @@ fn apply_price_update(
     entry.bid_size = update.bid_size;
     entry.ask_size = update.ask_size;
     entry.last_updated = (source_ms / 1000) as u64;
-    ticker_source_map().insert(symbol.to_string(), (source_ms, is_depth));
+    ticker_source_map().insert(symbol.to_string(), (source_ms, source));
     true
 }
 
+#[cfg(test)]
 pub(crate) fn apply_depth_ticker(
     venue: &mut std::collections::HashMap<String, TickerData>,
     symbol: &str,
     bids: &[(f64, f64)],
     asks: &[(f64, f64)],
     source_ms: i64,
+) -> bool {
+    apply_depth_ticker_from(venue, symbol, bids, asks, source_ms, TickerSource::Depth)
+}
+
+fn apply_depth_ticker_from(
+    venue: &mut std::collections::HashMap<String, TickerData>,
+    symbol: &str,
+    bids: &[(f64, f64)],
+    asks: &[(f64, f64)],
+    source_ms: i64,
+    source: TickerSource,
 ) -> bool {
     let (Some(&(bid, bid_quantity)), Some(&(ask, ask_quantity))) = (bids.first(), asks.first())
     else {
@@ -924,7 +956,7 @@ pub(crate) fn apply_depth_ticker(
             ..Default::default()
         },
         source_ms,
-        true,
+        source,
     )
 }
 
@@ -940,11 +972,18 @@ pub(crate) fn publish_depth_book(
         return false;
     };
     let source_ms = book.updated_ms;
+    let source = if book.kucoin_pro && book.kucoin_pro_sequence > 0 {
+        TickerSource::Pro(book.kucoin_pro_sequence)
+    } else {
+        TickerSource::Depth
+    };
     if !crate::state::store_newer_book(books, format!("kucoin:{pair}"), book) {
         return false;
     }
     if let Some(mut venue) = prices.get_mut("kucoin") {
-        apply_depth_ticker(&mut venue, pair, &[bid], &[ask], source_ms);
+        // The book lock has already been released. A later Pro delta may
+        // have published its ticker first, even when the timestamps match.
+        apply_depth_ticker_from(&mut venue, pair, &[bid], &[ask], source_ms, source);
     }
     true
 }
@@ -1128,6 +1167,7 @@ async fn run_ws(
                                                 updated_ms: source_ms,
                                                 received_ms: now_ms,
                                                 kucoin_pro: false,
+                                                kucoin_pro_sequence: 0,
                                             },
                                         ) {
                                             signal.notify_one();
@@ -1163,7 +1203,7 @@ async fn run_ws(
                                             sym,
                                             classic_ticker((bid, bid_qty), (ask, ask_qty), price, *mult),
                                             source_ms,
-                                            false,
+                                            TickerSource::L1,
                                         ) {
                                             continue;
                                         }
@@ -1376,11 +1416,17 @@ mod tests {
 
     #[test]
     fn newest_topic_wins_and_depth_wins_equal_timestamp() {
-        assert!(price_update_is_newer(None, 100, false));
-        assert!(price_update_is_newer(Some((100, false)), 100, true));
-        assert!(!price_update_is_newer(Some((100, true)), 100, false));
-        assert!(!price_update_is_newer(Some((101, true)), 100, true));
-        assert!(price_update_is_newer(Some((100, true)), 101, false));
+        use TickerSource::{Depth, L1, Pro};
+        assert!(price_update_is_newer(None, 100, L1));
+        assert!(price_update_is_newer(Some((100, L1)), 100, Depth));
+        assert!(!price_update_is_newer(Some((100, Depth)), 100, L1));
+        assert!(!price_update_is_newer(Some((101, Depth)), 100, Depth));
+        assert!(price_update_is_newer(Some((100, Depth)), 101, L1));
+        assert!(price_update_is_newer(Some((100, L1)), 100, Pro(1)));
+        assert!(!price_update_is_newer(Some((100, Pro(1))), 100, L1));
+        assert!(!price_update_is_newer(Some((100, Pro(1))), 100, Depth));
+        assert!(!price_update_is_newer(Some((100, Depth)), 100, Pro(1)));
+        assert!(!price_update_is_newer(Some((100, Pro(1))), 99, Pro(2)));
     }
 
     fn test_price(bid: f64) -> TickerData {
@@ -1398,7 +1444,7 @@ mod tests {
     fn delayed_depth_cannot_rewind_a_newer_l1_price_or_its_source() {
         let symbol = "KUCOIN_DEPTH_HANDOFF_TEST";
         let mut venue = HashMap::new();
-        assert!(apply_price_update(&mut venue, symbol, test_price(110.0), 1_000_900, false));
+        assert!(apply_price_update(&mut venue, symbol, test_price(110.0), 1_000_900, TickerSource::L1));
         assert!(!apply_depth_ticker(
             &mut venue, symbol, &[(100.0, 2.0)], &[(101.0, 4.0)], 1_000_800,
         ));
@@ -1425,11 +1471,11 @@ mod tests {
         // A fresh Classic connection has no local watermark. The shared price
         // source still rejects its delayed/equal-time L1 after a Pro/REST top.
         for source_ms in [2_000_800, 2_000_900] {
-            assert!(!apply_price_update(&mut venue, symbol, test_price(100.0), source_ms, false));
+            assert!(!apply_price_update(&mut venue, symbol, test_price(100.0), source_ms, TickerSource::L1));
             assert_eq!(venue[symbol].bid, 110.0);
             assert_eq!(ticker_source_ms(symbol), Some(2_000_900));
         }
-        assert!(apply_price_update(&mut venue, symbol, test_price(112.0), 2_000_950, false));
+        assert!(apply_price_update(&mut venue, symbol, test_price(112.0), 2_000_950, TickerSource::L1));
         assert_eq!(venue[symbol].bid, 112.0);
         assert_eq!(ticker_source_ms(symbol), Some(2_000_950));
     }
@@ -1440,12 +1486,12 @@ mod tests {
             let symbol = format!("KUCOIN_EQUAL_TIME_TEST_{index}");
             let mut venue = HashMap::new();
             if !depth_first {
-                assert!(apply_price_update(&mut venue, &symbol, test_price(100.0), 3_000_100, false));
+                assert!(apply_price_update(&mut venue, &symbol, test_price(100.0), 3_000_100, TickerSource::L1));
             }
             assert!(apply_depth_ticker(
                 &mut venue, &symbol, &[(110.0, 2.0)], &[(111.0, 4.0)], 3_000_100,
             ));
-            assert!(!apply_price_update(&mut venue, &symbol, test_price(100.0), 3_000_100, false));
+            assert!(!apply_price_update(&mut venue, &symbol, test_price(100.0), 3_000_100, TickerSource::L1));
             assert_eq!(venue[&symbol].bid, 110.0);
             assert_eq!(ticker_source_ms(&symbol), Some(3_000_100));
         }
@@ -1455,13 +1501,13 @@ mod tests {
     fn rejected_price_does_not_poison_the_shared_source() {
         let symbol = "KUCOIN_INVALID_HANDOFF_TEST";
         let mut venue = HashMap::new();
-        assert!(!apply_price_update(&mut venue, symbol, test_price(f64::NAN), 4_000_900, false));
+        assert!(!apply_price_update(&mut venue, symbol, test_price(f64::NAN), 4_000_900, TickerSource::L1));
         assert!(!apply_depth_ticker(
             &mut venue, symbol, &[(100.0, f64::MAX)], &[(101.0, 4.0)], 4_000_900,
         ));
         assert!(ticker_source_ms(symbol).is_none());
         assert!(!venue.contains_key(symbol));
-        assert!(apply_price_update(&mut venue, symbol, test_price(100.0), 4_000_800, false));
+        assert!(apply_price_update(&mut venue, symbol, test_price(100.0), 4_000_800, TickerSource::L1));
         assert_eq!(ticker_source_ms(symbol), Some(4_000_800));
     }
 
@@ -1475,6 +1521,7 @@ mod tests {
             bids: vec![(bid, 2.0)], asks: vec![(bid + 1.0, 3.0)],
             updated_ms: source_ms, received_ms: 10_000,
             kucoin_pro: false,
+            kucoin_pro_sequence: 0,
         });
         assert!(publish(9_900, 100.0));
         assert!(!publish(9_800, 95.0));
@@ -1483,6 +1530,61 @@ mod tests {
         assert_eq!(prices.get("kucoin").unwrap()[pair].bid, 100.0);
         assert_eq!(ticker_source_ms(pair), Some(9_900));
         assert!(!pro_depth_is_fresh(&books, pair, 10_000));
+    }
+
+    #[test]
+    fn same_ms_pro_deltas_publish_the_last_sequence_to_book_and_ticker() {
+        let pair = "PROSEQUENCEUSDT";
+        let prices = PriceMap::default();
+        prices.insert("kucoin".into(), HashMap::new());
+        let books = L2OrderbookMap::default();
+        let mut book = ProBook::default();
+        // Observed XANUSDTM push times and end sequences, synthetic levels.
+        let ms = 1_797_697_046_073i64;
+        let seq = 1_760_914_833_204i64;
+        let initial = json!({
+            "t": "snapshot", "d": {"O": seq - 1, "C": seq - 1,
+            "b": [[99, 1]], "a": [[102, 3]]}
+        });
+        assert!(apply_pro_book_message(&mut book, &initial).unwrap());
+        for (push, end, bid) in [
+            (1_797_697_046_073_681_379i64, seq, 100),
+            (1_797_697_046_073_865_440i64, seq + 1, 101),
+        ] {
+            let delta = json!({
+                "t": "delta", "P": push,
+                "d": {"O": end, "C": end, "M": (ms - 6) * 1_000_000, "b": [[bid, 2]], "a": []}
+            });
+            let received = ms + 136;
+            let (updated, _) = advance_pro_book(&mut book, &delta, received).unwrap().unwrap();
+            let snapshot = pro_book_snapshot(&book, 1.0, updated, received).unwrap();
+            assert!(publish_depth_book(&books, &prices, pair, snapshot));
+        }
+        {
+            let stored = books.get("kucoin:PROSEQUENCEUSDT").unwrap();
+            assert_eq!(stored.kucoin_pro_sequence, seq + 1);
+            assert_eq!((stored.updated_ms, stored.received_ms), (ms, ms + 136));
+            assert_eq!(stored.bids[0], (101.0, 2.0));
+        }
+        assert!(pro_depth_is_fresh(&books, pair, ms + 750));
+        assert!(!pro_depth_is_fresh(&books, pair, ms + 751));
+        let mut venue = prices.get_mut("kucoin").unwrap();
+        // Simulate a delayed ticker write after the book lock was released.
+        for late in [TickerSource::Pro(seq), TickerSource::Pro(seq + 1), TickerSource::Depth] {
+            assert!(!apply_depth_ticker_from(
+                &mut venue, pair, &[(100.0, 4.0)], &[(102.0, 1.0)], ms, late,
+            ));
+        }
+        assert_eq!(venue[pair].bid, 101.0);
+        assert_eq!(venue[pair].bid_size, 202.0);
+        assert_eq!(venue[pair].ask, 102.0);
+        assert_eq!(ticker_source_ms(pair), Some(ms));
+        assert!(apply_price_update(&mut venue, pair, test_price(105.0), ms + 1, TickerSource::L1));
+        assert!(!apply_depth_ticker_from(
+            &mut venue, pair, &[(101.0, 2.0)], &[(102.0, 3.0)], ms, TickerSource::Pro(seq + 2),
+        ));
+        assert_eq!(venue[pair].bid, 105.0);
+        assert_eq!(ticker_source_ms(pair), Some(ms + 1));
     }
 
     #[test]
@@ -1508,7 +1610,7 @@ mod tests {
             }
         });
         assert!(apply_pro_book_message(&mut book, &delta).unwrap());
-        let (bids, asks) = pro_book_snapshot(&book, 0.1).unwrap();
+        let L2Snapshot { bids, asks, .. } = pro_book_snapshot(&book, 0.1, 10_000, 10_100).unwrap();
         assert_eq!(book.sequence, 12);
         assert_eq!(bids.iter().map(|level| level.0).collect::<Vec<_>>(), vec![100.5, 99.0]);
         assert_eq!(asks.iter().map(|level| level.0).collect::<Vec<_>>(), vec![101.0, 102.0]);
@@ -1535,7 +1637,9 @@ mod tests {
         assert_eq!(book.sequence, 11);
         let fresh = event("delta", 12, 10001, 10000, json!([]), json!([["101","7"]]));
         assert_eq!(advance_pro_book(&mut book, &fresh, 10010).unwrap(), Some((10001, false)));
-        assert_eq!(pro_book_snapshot(&book, 1.0).unwrap(), (vec![(99.0, 2.0)], vec![(101.0, 7.0)]));
+        let snapshot = pro_book_snapshot(&book, 1.0, 10001, 10010).unwrap();
+        assert_eq!(snapshot.bids, vec![(99.0, 2.0)]);
+        assert_eq!(snapshot.asks, vec![(101.0, 7.0)]);
         assert_eq!(advance_pro_book(&mut book, &delayed_snapshot, 10010).unwrap(), None);
         assert_eq!(book.sequence, 12);
         let invalid = event("delta", 13, 0, 10010, json!([["99","0"]]), json!([]));
@@ -1572,7 +1676,7 @@ mod tests {
             }),
         )
         .unwrap();
-        assert!(pro_book_snapshot(&book, 1.0).is_none());
+        assert!(pro_book_snapshot(&book, 1.0, 10_000, 10_100).is_none());
     }
 
     #[test]

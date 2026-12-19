@@ -578,6 +578,7 @@ mod tests {
                 format!("{venue}:{pair}"),
                 L2Snapshot {
                     kucoin_pro: false,
+                    kucoin_pro_sequence: 0,
                     bids: vec![(bid, 10.0)],
                     asks: vec![(bid + 0.001, 10.0)],
                     updated_ms: now - 7,
@@ -789,6 +790,7 @@ mod tests {
                 format!("{exchange}:ZROUSDT"),
                 L2Snapshot {
                     kucoin_pro: exchange == "kucoin",
+                    kucoin_pro_sequence: if exchange == "kucoin" { 1 } else { 0 },
                     bids: vec![(1.0, 10.0)],
                     asks: vec![(1.001, 10.0)],
                     updated_ms: 1_005,
@@ -834,6 +836,7 @@ mod tests {
                         format!("{exchange}:{}", row.pair),
                         L2Snapshot {
                             kucoin_pro: false,
+                            kucoin_pro_sequence: 0,
                             bids: vec![(1.0, 10.0)],
                             asks: vec![(1.001, 10.0)],
                             updated_ms: 1_005,

@@ -306,6 +306,55 @@ fn funding_capture_context(
     Some(((info_a.rate, info_b.rate), settlement, exit))
 }
 
+struct ScanLeg {
+    key: String,
+    spec: super::specification::Specification,
+    step: f64,
+    tick: f64,
+}
+
+/// Filter known impossible instruments before spending the scanner's limited
+/// per-cycle slots. Venue minima still have to pass at the actual VWAP and
+/// again at the final IOC limits. Do not infer VWAP from a ticker price.
+fn scan_grids(
+    row: &SpreadRow,
+    profiles: &[TradingSettings],
+    ctx: &EngineContext,
+    ts: &TechnicalSettings,
+    now: i64,
+) -> Option<[ScanLeg; 2]> {
+    let leg = |venue: &str| {
+        let key = format!("{venue}:{}", row.pair);
+        let (spec, step, tick) = super::specification::current_grid(ctx, &key, now)?;
+        Some(ScanLeg { key, spec, step, tick })
+    };
+    let a = leg(&row.exchange_a)?;
+    let b = leg(&row.exchange_b)?;
+    let floor = a.spec.min_notional.max(b.spec.min_notional).max(ts.binance_min_notional);
+    profiles.iter().any(|p| {
+        p.is_active && !p.disabled_exchanges.contains(&row.exchange_a)
+            && !p.disabled_exchanges.contains(&row.exchange_b)
+            && super::scanner_common::max_entry_notional(p.trade_volume, ts.vol_tolerance_pct) >= floor
+    }).then_some([a, b])
+}
+
+fn scannable_routes<'a>(
+    spreads: &'a [SpreadRow],
+    profiles: &'a [TradingSettings],
+    ctx: &'a EngineContext,
+    ts: &'a TechnicalSettings,
+    now: i64,
+    skipped: &'a mut u64,
+) -> impl Iterator<Item = (&'a SpreadRow, [ScanLeg; 2])> + 'a {
+    spreads.iter().filter_map(move |row| {
+        let Some(grids) = scan_grids(row, profiles, ctx, ts, now) else {
+            *skipped += 1;
+            return None;
+        };
+        Some((row, grids))
+    }).take(ts.max_spreads_per_cycle.max(0) as usize)
+}
+
 /// Core logic of token analysis: translates bare `SpreadRow` into ready-to-execute `TradeSignal`.
 pub fn generate_signals(
     spreads: &[SpreadRow],
@@ -341,10 +390,16 @@ pub fn generate_signals(
         LAST_DIAG_LOG.store(now, Ordering::Relaxed);
     }
 
-    let considered = spreads.len().min(ts.max_spreads_per_cycle.max(0) as usize);
+    let mut considered = 0usize;
+    let mut specification_skips = 0u64;
+    let mut specification_rejections = 0u64;
     let mut profile_window_rows = 0u64;
     let mut funding_watch_rows = 0u64;
-    for row in spreads.iter().take(considered) {
+    for (row, [
+        ScanLeg { key: key_a, spec: spec_a, step: mult_a, tick: tick_a },
+        ScanLeg { key: key_b, spec: spec_b, step: mult_b, tick: tick_b },
+    ]) in scannable_routes(spreads, profiles, e_ctx, ts, now, &mut specification_skips) {
+        considered += 1;
         // Funnel counters are accumulated in this single main pass instead of
         // re-scanning the whole spread list with duplicated predicates.
         let public_funding_edge = crate::engine::scanner_common::directional_funding_edge_pct(
@@ -414,10 +469,6 @@ pub fn generate_signals(
             }
             continue;
         }
-
-        // ── PRE-FORMAT CACHE KEYS (Optimization) ──
-        let key_a = format!("{}:{}", row.exchange_a, row.pair);
-        let key_b = format!("{}:{}", row.exchange_b, row.pair);
 
         let is_a_higher =
             crate::engine::scanner_common::direction_starts_at(&row.direction, &row.exchange_a);
@@ -560,55 +611,6 @@ pub fn generate_signals(
                 continue;
             }
         }
-
-        // ── BASE MODIFIERS ──
-        let map = &e_ctx.multipliers;
-        let mult_a = match map.get(&key_a) {
-            Some(v) => *v,
-            None => {
-                if worth_diag {
-                    tracing::debug!(
-                        "[scanner] REJECT {} spread={:.4}% -> no multiplier for {}",
-                        row.pair,
-                        row.spread,
-                        key_a
-                    );
-                }
-                continue;
-            }
-        };
-        let mult_b = match map.get(&key_b) {
-            Some(v) => *v,
-            None => {
-                if worth_diag {
-                    tracing::debug!(
-                        "[scanner] REJECT {} spread={:.4}% -> no multiplier for {}",
-                        row.pair,
-                        row.spread,
-                        key_b
-                    );
-                }
-                continue;
-            }
-        };
-
-        let has_tick_a = e_ctx.tick_sizes.contains_key(&key_a);
-        let has_tick_b = e_ctx.tick_sizes.contains_key(&key_b);
-        if !has_tick_a || !has_tick_b {
-            if worth_diag {
-                tracing::debug!(
-                    "[scanner] REJECT {} spread={:.4}% -> missing tick_size (a={} b={})",
-                    row.pair,
-                    row.spread,
-                    has_tick_a,
-                    has_tick_b
-                );
-            }
-            continue;
-        }
-
-        let tick_a = e_ctx.tick_sizes.get(&key_a).map(|v| *v).unwrap_or(0.000001);
-        let tick_b = e_ctx.tick_sizes.get(&key_b).map(|v| *v).unwrap_or(0.000001);
 
         let min_age_secs = ts.min_listing_age_days * 24 * 3600;
         let final_oldest_elapsed = crate::engine::scanner_common::check_listing_age(
@@ -843,6 +845,15 @@ pub fn generate_signals(
                 continue;
             }
 
+            // An untradable symbol must not displace a confirmed signal
+            // in the managed execution queue, even if its spread is larger.
+            if !spec_a.permits(now, phys_qty, entry_a, mult_a, tick_a)
+                || !spec_b.permits(now, phys_qty, entry_b, mult_b, tick_b)
+            {
+                specification_rejections += 1;
+                continue;
+            }
+
             // Universal minimum notional check — all major CEXes reject orders below ~$5
             let min_notional = ts.binance_min_notional; // reuse setting as universal floor
             if actual_vol_a < min_notional || actual_vol_b < min_notional {
@@ -1011,6 +1022,8 @@ pub fn generate_signals(
             hard_stop_compatibility_rejections,
         ),
         ("volume_rejections", volume_rejections),
+        ("specification_skips", specification_skips),
+        ("specification_rejections", specification_rejections),
     ];
     for (key, value) in cycle_metrics {
         e_ctx.scanner_status.insert(key.to_string(), value);
@@ -1033,6 +1046,8 @@ pub fn generate_signals(
             hard_stop_compatibility_rejections,
         ),
         ("volume_rejections", volume_rejections),
+        ("specification_skips", specification_skips),
+        ("specification_rejections", specification_rejections),
         ("l2_pending_rows", l2_pending_rows),
         ("signals_before_pair_dedupe", signals_before_pair_dedupe),
         ("signals_awaiting_confirmation", signals_awaiting_confirmation),
@@ -1070,6 +1085,7 @@ mod l2_gate_tests {
     fn book(updated_ms: i64) -> L2Snapshot {
         L2Snapshot {
             kucoin_pro: false,
+            kucoin_pro_sequence: 0,
             bids: vec![(100.0, 1.0)],
             asks: vec![(101.0, 1.0)],
             updated_ms,
@@ -1114,24 +1130,8 @@ mod l2_gate_tests {
         assert!(should_log_l2_pending(route, 20_000));
     }
 
-    #[test]
-    fn funding_capture_context_requires_fresh_rates_and_bounded_basis() {
-        let ctx = EngineContext::default();
-        let now = now_ms();
-        for (exchange, rate) in [("binance", 0.005), ("kucoin", 0.0)] {
-            ctx.funding_rates.insert(
-                format!("{exchange}:TESTUSDT"),
-                FundingInfo {
-                    rate,
-                    next_ts: now + 300_000,
-                    fetched_at: now,
-                },
-            );
-        }
-        let mut profile = TradingSettings::default();
-        profile.max_holding_time_ms = 600_000;
-        profile.max_entry_spread = 5.0;
-        let mut row = SpreadRow {
+    fn test_route(now: i64) -> SpreadRow {
+        SpreadRow {
             pair: "TESTUSDT".into(),
             exchange_a: "binance".into(),
             exchange_b: "kucoin".into(),
@@ -1159,7 +1159,69 @@ mod l2_gate_tests {
             has_structural_spread: false,
             structural_verified: false,
             spread_sigma_pct: 0.0,
+        }
+    }
+
+    #[test]
+    fn missing_expired_or_unaffordable_instruments_do_not_consume_the_scan_limit() {
+        use crate::engine::specification::Specification;
+        let ctx = EngineContext::default();
+        let now = 900_000;
+        let profile = TradingSettings {
+            is_active: true, trade_volume: 6.0, ..Default::default()
         };
+        let mut ts = TechnicalSettings {
+            max_spreads_per_cycle: 1, vol_tolerance_pct: 15.0, ..Default::default()
+        };
+        let rows = ["MISSING", "STALE", "MIXED", "EXPENSIVE", "FIRST", "SECOND"]
+            .map(|pair| SpreadRow { pair: pair.to_owned(), ..test_route(now) });
+        for row in &rows {
+            for venue in ["binance", "kucoin"] {
+                let key = format!("{venue}:{}", row.pair);
+                let first = venue == "binance";
+                ctx.multipliers.insert(key.clone(), 0.001);
+                ctx.tick_sizes.insert(key.clone(), 0.01);
+                if first && row.pair == "MISSING" {
+                    continue;
+                }
+                ctx.specifications.insert(key, Specification {
+                    fetched_ms: if !first && row.pair == "STALE" { now - 600_001 } else { now },
+                    quantity_step: 0.001,
+                    price_tick: if first && row.pair == "MIXED" { 0.1 } else { 0.01 },
+                    min_quantity: 0.001, max_quantity: 1.0,
+                    min_notional: if first && row.pair == "EXPENSIVE" { 100.0 } else { 5.0 },
+                });
+            }
+        }
+        let profiles = [profile];
+        let mut skipped = 0;
+        let names = scannable_routes(&rows, &profiles, &ctx, &ts, now, &mut skipped)
+            .map(|(r, _)| r.pair.clone()).collect::<Vec<_>>();
+        assert_eq!(names, vec!["FIRST"]);
+        assert_eq!(skipped, 4);
+        ts.max_spreads_per_cycle = 0;
+        assert_eq!(scannable_routes(&rows, &profiles, &ctx, &ts, now, &mut skipped).count(), 0);
+        assert_eq!(skipped, 4);
+    }
+
+    #[test]
+    fn funding_capture_context_requires_fresh_rates_and_bounded_basis() {
+        let ctx = EngineContext::default();
+        let now = now_ms();
+        for (exchange, rate) in [("binance", 0.005), ("kucoin", 0.0)] {
+            ctx.funding_rates.insert(
+                format!("{exchange}:TESTUSDT"),
+                FundingInfo {
+                    rate,
+                    next_ts: now + 300_000,
+                    fetched_at: now,
+                },
+            );
+        }
+        let mut profile = TradingSettings::default();
+        profile.max_holding_time_ms = 600_000;
+        profile.max_entry_spread = 5.0;
+        let mut row = test_route(now);
         let (rates, settlement, exit) =
             funding_capture_context(&row, &profile, &ctx, now).unwrap();
         assert_eq!(rates, (0.005, 0.0));
@@ -1344,6 +1406,7 @@ mod l2_gate_tests {
         ctx.l2_books.insert(a.into(), book(now - 200));
         let mut pro = book(now - 200);
         pro.kucoin_pro = true;
+        pro.kucoin_pro_sequence = 1;
         ctx.l2_books.insert(b.into(), pro);
         assert!(entry_books(&ctx, a, b, true, 1.0, now).is_some());
         assert!(entry_books(&ctx, b, a, false, 1.0, now).is_some());
@@ -1362,6 +1425,7 @@ mod l2_gate_tests {
             "binance:TESTUSDT".into(),
             L2Snapshot {
                 kucoin_pro: false,
+                kucoin_pro_sequence: 0,
                 bids: vec![(110.0, 0.02), (99.0, 1.0)],
                 asks: vec![(111.0, 1.0)],
                 updated_ms: now,
@@ -1372,6 +1436,7 @@ mod l2_gate_tests {
             "kucoin:TESTUSDT".into(),
             L2Snapshot {
                 kucoin_pro: true,
+                kucoin_pro_sequence: 1,
                 bids: vec![(98.0, 1.0)],
                 asks: vec![(100.0, 0.02), (101.0, 1.0)],
                 updated_ms: now,
@@ -1412,6 +1477,7 @@ mod l2_gate_tests {
         ] {
             ctx.l2_books.insert(key.into(), L2Snapshot {
                 kucoin_pro: false,
+                kucoin_pro_sequence: 0,
                 bids, asks, updated_ms: 10_000, received_ms: 10_000,
             });
         }
@@ -1440,6 +1506,7 @@ mod l2_gate_tests {
         ] {
             ctx.l2_books.insert(key.into(), L2Snapshot {
                 kucoin_pro: false,
+                kucoin_pro_sequence: 0,
                 bids, asks, updated_ms: 10_000, received_ms: 10_000,
             });
         }
@@ -1460,6 +1527,7 @@ mod l2_gate_tests {
             "binance:TESTUSDT".into(),
             L2Snapshot {
                 kucoin_pro: false,
+                kucoin_pro_sequence: 0,
                 bids: vec![(101.0, 2.0)],
                 asks: vec![(101.2, 2.0)],
                 updated_ms: now,
@@ -1470,6 +1538,7 @@ mod l2_gate_tests {
             "kucoin:TESTUSDT".into(),
             L2Snapshot {
                 kucoin_pro: true,
+                kucoin_pro_sequence: 1,
                 bids: vec![(99.8, 2.0)],
                 asks: vec![(100.0, 2.0)],
                 updated_ms: now,
@@ -1491,6 +1560,7 @@ mod l2_gate_tests {
             "binance:TESTUSDT".into(),
             L2Snapshot {
                 kucoin_pro: false,
+                kucoin_pro_sequence: 0,
                 bids: vec![(101.0, 2.0)],
                 asks: vec![(101.02, 2.0)],
                 updated_ms: now,
@@ -1501,6 +1571,7 @@ mod l2_gate_tests {
             "kucoin:TESTUSDT".into(),
             L2Snapshot {
                 kucoin_pro: true,
+                kucoin_pro_sequence: 1,
                 bids: vec![(99.98, 2.0)],
                 asks: vec![(100.0, 2.0)],
                 updated_ms: now,

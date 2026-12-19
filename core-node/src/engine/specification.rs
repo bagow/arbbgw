@@ -91,19 +91,44 @@ impl Specification {
             min_notional: notional,
         })
     }
-    pub fn permits(&self, now: i64, quantity: f64, price: f64, step: f64, tick: f64) -> bool {
+    fn current(&self, now: i64, step: f64, tick: f64) -> bool {
         super::utils::local_timestamp_is_fresh(now, self.fetched_ms, 600_000)
-            && quantity.is_finite()
-            && price.is_finite()
-            && price > 0.0
-            && quantity >= self.min_quantity
-            && quantity <= self.max_quantity
-            && quantity * price >= self.min_notional
+            && step.is_finite() && step > 0.0 && tick.is_finite() && tick > 0.0
             && (step - self.quantity_step).abs() <= self.quantity_step * 1e-9
             && (tick - self.price_tick).abs() <= self.price_tick * 1e-9
+    }
+
+    /// Before VWAP is available, only reject a minimum notional that fails
+    /// even at the profile ceiling. Quantity already refers to the common lot.
+    pub fn permits_lot(
+        &self, now: i64, quantity: f64, max_notional: f64, step: f64, tick: f64,
+    ) -> bool {
+        self.current(now, step, tick)
+            && quantity.is_finite()
+            && quantity >= self.min_quantity
+            && quantity <= self.max_quantity
+            && max_notional.is_finite()
+            && max_notional >= self.min_notional
             && super::orders::contract_count_is_integral(quantity / self.quantity_step)
     }
+
+    pub fn permits(&self, now: i64, quantity: f64, price: f64, step: f64, tick: f64) -> bool {
+        price.is_finite() && price > 0.0
+            && self.permits_lot(now, quantity, quantity * price, step, tick)
+    }
 }
+
+/// Release each map guard before looking in another cache. A metadata
+/// refresh in progress can expose mixed versions. Reject mismatched grids.
+pub fn current_grid(
+    ctx: &crate::state::EngineContext, key: &str, now: i64,
+) -> Option<(Specification, f64, f64)> {
+    let spec = ctx.specifications.get(key)?.value().clone();
+    let step = *ctx.multipliers.get(key)?;
+    let tick = *ctx.tick_sizes.get(key)?;
+    spec.current(now, step, tick).then_some((spec, step, tick))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +143,23 @@ mod tests {
         assert!(!s.permits(601_001, 0.002, 60_000.0, 0.001, 0.1));
         assert!(!s.permits(1_001, 0.002, 60_000.0, 0.001, 0.01));
         assert!(!s.permits(1_001, 101.0, 60_000.0, 0.001, 0.1));
+    }
+
+    #[test]
+    fn preflight_uses_the_profile_ceiling_until_actual_prices_are_available() {
+        let cap = crate::engine::scanner_common::max_entry_notional(6.0, 15.0);
+        let mut s = Specification {
+            fetched_ms: 1_000, quantity_step: 0.001, price_tick: 0.01,
+            min_quantity: 0.002, max_quantity: 1.0, min_notional: 100.0,
+        };
+        assert!(!s.permits_lot(1_001, 0.006, cap, 0.001, 0.01));
+        s.min_notional = 6.90;
+        assert!(s.permits_lot(1_001, 0.006, cap, 0.001, 0.01));
+        assert!(!s.permits(1_001, 0.006, 1_000.0, 0.001, 0.01));
+        assert!(!s.permits_lot(1_001, 0.001, cap, 0.001, 0.01));
+        assert!(!s.permits_lot(1_001, 0.0065, cap, 0.001, 0.01));
+        assert!(!s.permits_lot(1_001, 1.001, cap, 0.001, 0.01));
+        assert!(!s.permits_lot(1_001, 0.006, f64::INFINITY, 0.001, 0.01));
     }
 
     #[test]

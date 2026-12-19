@@ -92,6 +92,7 @@ fn parse_public_depth_snapshot(
         updated_ms,
         received_ms,
         kucoin_pro: false,
+        kucoin_pro_sequence: 0,
     })
 }
 
@@ -640,6 +641,7 @@ mod public_depth_tests {
             assert!(!pro_depth_is_fresh(&books, pair, 10_000));
             let mut pro = snapshot(updated, received);
             pro.kucoin_pro = true;
+            pro.kucoin_pro_sequence = 1;
             assert!(publish_depth_book(&books, &prices, pair, pro));
             assert!(pro_depth_is_fresh(&books, pair, 10_550));
             assert!(!pro_depth_is_fresh(&books, pair, 10_551));
