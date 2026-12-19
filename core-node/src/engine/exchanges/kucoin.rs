@@ -288,6 +288,7 @@ impl ExchangeConnector for KucoinConnector {
             ));
         }
         let order_id = crate::engine::orders::identity(&v["data"], "orderId")
+            .filter(|id| !id.trim().is_empty())
             .ok_or("KuCoin accepted managed order without order id")?;
         if let Some(state) = super::ws_kucoin_private::wait_for_order(&order_id).await {
             return Ok(managed_kucoin_ws_observation(&order_id, &state, r));
@@ -303,59 +304,27 @@ impl ExchangeConnector for KucoinConnector {
         r: &crate::engine::orders::OrderRequest,
         oid: Option<&str>,
     ) -> Result<crate::engine::orders::OrderObservation, String> {
-        let path = match oid {
-            Some(id) => format!("/api/v1/orders/{}", id),
-            None => format!("/api/v1/orders/byClientOid?clientOid={}", r.client_id),
-        };
-        let v = super::ws_kucoin::send_kucoin_request(
-            &keys.kucoin_key,
-            &keys.kucoin_secret,
-            &keys.kucoin_passphrase,
-            "GET",
-            &path,
-            "",
-            3000,
-        )
-        .await?;
-        if v["code"].as_str() != Some("200000") {
-            return Err("KuCoin order lookup unresolved".into());
-        }
         // Do not block the hedge-critical path on a second fill-history request.
         // A missing fee remains None (and therefore reserved conservatively) until
         // the background exchange-ledger reconciliation verifies final accounting.
-        parse_managed_kucoin(&v["data"], r)
+        let (observation, _) = lookup_managed_kucoin(keys, r, oid).await?;
+        Ok(observation)
     }
     async fn reconcile_managed(
         &self,
-        http: &Client,
+        _http: &Client,
         keys: &ExchangeKeys,
         r: &crate::engine::orders::OrderRequest,
         oid: Option<&str>,
     ) -> Result<crate::engine::orders::OrderObservation, String> {
-        let mut observation = self.query_managed(http, keys, r, oid).await?;
+        let (mut observation, order) = lookup_managed_kucoin(keys, r, oid).await?;
         if observation.filled_quantity > 0.0 && observation.fee.is_none() {
             let order_id = observation
                 .order_id
                 .as_deref()
                 .ok_or("KuCoin filled order has no exchange id")?;
-            let path = match oid {
-                Some(id) => format!("/api/v1/orders/{id}"),
-                None => format!("/api/v1/orders/byClientOid?clientOid={}", r.client_id),
-            };
-            let order = super::ws_kucoin::send_kucoin_request(
-                &keys.kucoin_key,
-                &keys.kucoin_secret,
-                &keys.kucoin_passphrase,
-                "GET",
-                &path,
-                "",
-                3000,
-            )
-            .await?;
-            if order["code"].as_str() != Some("200000") {
-                return Err("KuCoin order lookup unresolved during fee reconciliation".into());
-            }
-            let created_ms = crate::engine::orders::number(&order["data"], "createdAt")? as i64;
+            // Anchor the history request to the same verified order snapshot.
+            let created_ms = crate::engine::orders::number(&order, "createdAt")? as i64;
             let path = kucoin_fill_history_path(order_id, created_ms, now_ms())?;
             let fills = super::ws_kucoin::send_kucoin_request(
                 &keys.kucoin_key,
@@ -367,12 +336,13 @@ impl ExchangeConnector for KucoinConnector {
                 3000,
             )
             .await?;
-            observation.fee = parse_kucoin_fill_fee(
+            observation.fee = Some(parse_kucoin_fill_fee(
                 &fills,
+                &r.pair,
                 order_id,
                 observation.filled_quantity,
                 r.multiplier,
-            )?;
+            )?);
         }
         Ok(observation)
     }
@@ -705,25 +675,54 @@ fn managed_kucoin_ws_observation(
     observation
 }
 
+async fn lookup_managed_kucoin(
+    keys: &ExchangeKeys,
+    r: &crate::engine::orders::OrderRequest,
+    oid: Option<&str>,
+) -> Result<(crate::engine::orders::OrderObservation, Value), String> {
+    let path = match oid {
+        Some(id) if id.trim().is_empty() => return Err("Missing KuCoin order id".into()),
+        Some(id) => format!("/api/v1/orders/{id}"),
+        None => format!("/api/v1/orders/byClientOid?clientOid={}", r.client_id),
+    };
+    let order = kucoin_managed_call(keys, "GET", &path, "").await?;
+    let observation = parse_managed_kucoin(&order, r, oid)?;
+    Ok((observation, order))
+}
+
 fn parse_managed_kucoin(
     v: &Value,
     r: &crate::engine::orders::OrderRequest,
+    expected_order_id: Option<&str>,
 ) -> Result<crate::engine::orders::OrderObservation, String> {
     use crate::engine::orders::{identity, number, OrderObservation, OrderState};
+    let id = identity(v, "id")
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("Missing KuCoin order id")?;
     if v["symbol"].as_str() != Some(managed_kucoin_symbol(&r.pair).as_str())
         || v["clientOid"].as_str() != Some(r.client_id.as_str())
+        || expected_order_id.is_some_and(|expected| expected != id.as_str())
     {
         return Err("KuCoin identity mismatch".into());
     }
-    let qty = number(v, "dealSize")? * r.multiplier;
+    let contracts = number(v, "dealSize")?;
+    let requested = r.quantity / r.multiplier;
+    if !crate::engine::orders::contract_count_is_integral(requested)
+        || requested.round() < 1.0
+        || contracts < 0.0
+        || contracts.fract() != 0.0
+        || contracts > requested.round()
+    {
+        return Err("Invalid KuCoin executed contract count".into());
+    }
+    let qty = contracts * r.multiplier;
+    let terminal = if contracts == requested.round() {
+        OrderState::Filled
+    } else {
+        OrderState::Cancelled
+    };
     let state = match v["isActive"].as_bool() {
-        Some(false) => {
-            if qty + 1e-10 >= r.quantity {
-                OrderState::Filled
-            } else {
-                OrderState::Cancelled
-            }
-        }
+        Some(false) => terminal,
         Some(true) => {
             if qty > 0.0 {
                 OrderState::PartiallyFilled
@@ -732,13 +731,7 @@ fn parse_managed_kucoin(
             }
         }
         None => match v["status"].as_str() {
-            Some("done") => {
-                if qty + 1e-10 >= r.quantity {
-                    OrderState::Filled
-                } else {
-                    OrderState::Cancelled
-                }
-            }
+            Some("done") => terminal,
             Some("open") => OrderState::Submitted,
             _ => return Err("Missing KuCoin order state".into()),
         },
@@ -746,12 +739,13 @@ fn parse_managed_kucoin(
     let fee = if qty == 0.0 && state.terminal() {
         Some(0.0)
     } else if v["feeCurrency"].as_str() == Some("USDT") {
-        Some(number(v, "fee")?)
+        // A currency label alone cannot confirm a fee, including zero.
+        number(v, "fee").ok()
     } else {
         None
     };
-    Ok(OrderObservation {
-        order_id: identity(v, "id"),
+    let observation = OrderObservation {
+        order_id: Some(id),
         state,
         filled_quantity: qty,
         average_price: if qty > 0.0 {
@@ -760,23 +754,32 @@ fn parse_managed_kucoin(
             None
         },
         fee,
-    })
+    };
+    observation.validate(r)?;
+    Ok(observation)
 }
 
 fn parse_kucoin_fill_fee(
     response: &Value,
+    pair: &str,
     expected_order_id: &str,
     expected_quantity: f64,
     multiplier: f64,
-) -> Result<Option<f64>, String> {
-    use crate::engine::orders::{identity, number};
+) -> Result<f64, String> {
+    use crate::engine::orders::{contract_count_is_integral, identity, number};
     if response["code"].as_str() != Some("200000") {
         return Err("KuCoin fills lookup rejected".into());
     }
+    if expected_order_id.trim().is_empty() || pair.trim().is_empty() {
+        return Err("Missing KuCoin fill attribution".into());
+    }
+    let expected_contracts = expected_quantity / multiplier;
     if !expected_quantity.is_finite()
         || expected_quantity <= 0.0
         || !multiplier.is_finite()
         || multiplier <= 0.0
+        || !contract_count_is_integral(expected_contracts)
+        || expected_contracts.round() < 1.0
     {
         return Err("Invalid KuCoin fee reconciliation quantity".into());
     }
@@ -788,40 +791,58 @@ fn parse_kucoin_fill_fee(
     if items.is_empty() {
         return Err("KuCoin fills response is empty".into());
     }
-    if data["totalNum"]
-        .as_u64()
-        .is_some_and(|total| total > items.len() as u64)
-    {
-        return Err("KuCoin fills response is paginated".into());
+    if data.get("totalNum").is_some() {
+        let total = identity(data, "totalNum")
+            .and_then(|n| n.parse::<u64>().ok())
+            .ok_or("Invalid KuCoin fill count")?;
+        if total > items.len() as u64 {
+            return Err("KuCoin fills response is paginated".into());
+        }
     }
-    let mut seen = std::collections::HashSet::new();
-    let mut filled_quantity = 0.0;
+    let symbol = managed_kucoin_symbol(pair);
+    let mut seen = std::collections::HashMap::new();
+    let mut contracts = 0.0;
     let mut fee = 0.0;
     for fill in items {
-        let order_id = identity(fill, "orderId").ok_or("KuCoin fill has no order id")?;
-        if order_id != expected_order_id {
+        if fill["symbol"].as_str() != Some(symbol.as_str())
+            || identity(fill, "orderId").as_deref() != Some(expected_order_id)
+        {
             return Err("KuCoin fill order identity mismatch".into());
         }
-        let trade_id = identity(fill, "tradeId").ok_or("KuCoin fill has no trade id")?;
-        if !seen.insert(trade_id) {
-            continue;
-        }
+        let trade_id = identity(fill, "tradeId")
+            .filter(|id| !id.trim().is_empty())
+            .ok_or("KuCoin fill has no trade id")?;
         if fill["feeCurrency"].as_str() != Some("USDT") {
             return Err("KuCoin fill fee is not denominated in USDT".into());
         }
         let size = number(fill, "size")?;
-        if size <= 0.0 {
-            return Err("KuCoin fill has non-positive size".into());
+        if size <= 0.0 || size.fract() != 0.0 {
+            return Err("Invalid KuCoin fill contract count".into());
         }
-        filled_quantity += size * multiplier;
-        fee += number(fill, "fee")?.abs();
+        // Compare signed costs before deduplicating. A rebate and a charge
+        // with the same magnitude are conflicting evidence for one trade.
+        let cost = number(fill, "fee")?;
+        if let Some(previous) = seen.insert(trade_id, (size, cost)) {
+            if previous != (size, cost) {
+                return Err("Conflicting KuCoin fill records".into());
+            }
+            continue;
+        }
+        contracts += size;
+        fee += cost;
     }
-    if (filled_quantity - expected_quantity).abs() > expected_quantity * 1e-8 + 1e-10 {
+    let filled_quantity = contracts * multiplier;
+    if !filled_quantity.is_finite() || !fee.is_finite() {
+        return Err("Nonfinite KuCoin fill totals".into());
+    }
+    if contracts != expected_contracts.round()
+        || (filled_quantity - expected_quantity).abs() > expected_quantity * 1e-8 + 1e-10
+    {
         return Err(format!(
             "KuCoin fills quantity mismatch: expected={expected_quantity} observed={filled_quantity}"
         ));
     }
-    Ok(Some(fee))
+    Ok(fee)
 }
 
 fn kucoin_fill_history_path(
@@ -972,11 +993,52 @@ mod managed_ws_tests {
                     "isActive":false, "dealSize":qty, "dealValue":qty as f64 * 0.12
                 }),
                 &request(),
+                Some("order-1"),
             )
             .unwrap();
             assert_eq!(o.state, OrderState::Cancelled);
             assert_eq!(o.filled_quantity, qty as f64);
             assert_eq!(o.fee, (qty == 0).then_some(0.0));
+        }
+    }
+
+    #[test]
+    fn status_without_a_usable_fee_keeps_execution_and_reserve_until_fills() {
+        let mut r = request();
+        r.reduce_only = true;
+        let mut order = json!({
+            "symbol":"NILUSDTM", "id":"order-1", "clientOid":"managed-test",
+            "isActive":false, "dealSize":47, "dealValue":"5.64", "feeCurrency":"USDT"
+        });
+        for fee in [None, Some(Value::Null), Some(json!("NaN"))] {
+            if let Some(value) = fee {
+                order["fee"] = value;
+            }
+            let o = parse_managed_kucoin(&order, &r, Some("order-1")).unwrap();
+            assert_eq!(o.state, OrderState::Filled);
+            assert_eq!(o.filled_quantity, 47.0);
+            assert!((o.average_price.unwrap() - 0.12).abs() < 1e-12);
+            assert_eq!(o.fee, None);
+            assert!((o.fee_with_reserve(0.0006) - 0.003384).abs() < 1e-12);
+        }
+        order["fee"] = json!("0");
+        let free = parse_managed_kucoin(&order, &r, None).unwrap();
+        assert_eq!(free.fee, Some(0.0));
+        order["feeCurrency"] = json!("KCS");
+        assert_eq!(parse_managed_kucoin(&order, &r, None).unwrap().fee, None);
+        assert!(parse_managed_kucoin(&order, &r, Some("other")).is_err());
+        for (field, invalid) in [
+            ("id", json!("")),
+            ("id", Value::Null),
+            ("clientOid", json!("other")),
+            ("symbol", json!("OTHERUSDTM")),
+            ("dealSize", json!(48)),
+            ("dealSize", json!(1.5)),
+            ("dealValue", json!("0")),
+        ] {
+            let mut bad = order.clone();
+            bad[field] = invalid;
+            assert!(parse_managed_kucoin(&bad, &r, None).is_err());
         }
     }
 
@@ -997,6 +1059,7 @@ mod managed_ws_tests {
                 "feeCurrency": "USDT", "fee": "0.0000144"
             }),
             &r,
+            Some("order-1"),
         )
         .unwrap();
         assert_ne!(r.quantity, rest.filled_quantity);
@@ -1082,47 +1145,72 @@ mod cross_leverage_tests {
         ));
     }
 
-    #[test]
-    fn fill_ledger_confirms_complete_usdt_fee() {
-        let response = json!({
-            "code": "200000",
-            "data": {
-                "totalNum": 2,
-                "items": [
-                    {"tradeId":"t1","orderId":"o1","size":"12","fee":"0.0012","feeCurrency":"USDT"},
-                    {"tradeId":"t2","orderId":"o1","size":"12","fee":"0.0013","feeCurrency":"USDT"}
-                ]
-            }
-        });
-        let fee = parse_kucoin_fill_fee(&response, "o1", 240.0, 10.0)
-            .unwrap()
-            .unwrap();
-        assert!((fee - 0.0025).abs() < 1e-12);
+    fn fill(id: &str, size: u64, fee: &str) -> Value {
+        json!({
+            "symbol":"XBTUSDTM", "tradeId":id, "orderId":"o1",
+            "size":size, "fee":fee, "feeCurrency":"USDT"
+        })
+    }
+
+    fn ledger(items: Vec<Value>) -> Value {
+        json!({"code":"200000", "data":{"totalNum":items.len(), "items":items}})
     }
 
     #[test]
-    fn fill_ledger_rejects_wrong_identity_currency_or_partial_coverage() {
-        let valid_fill = json!({
-            "code": "200000",
-            "data": {"items": [
-                {"tradeId":"t1","orderId":"o1","size":"24","fee":"0.0025","feeCurrency":"USDT"}
-            ]}
-        });
-        assert!(parse_kucoin_fill_fee(&valid_fill, "o1", 250.0, 10.0).is_err());
-        let wrong_order = json!({
-            "code": "200000",
-            "data": {"items": [
-                {"tradeId":"t1","orderId":"other","size":"24","fee":"0.0025","feeCurrency":"USDT"}
-            ]}
-        });
-        assert!(parse_kucoin_fill_fee(&wrong_order, "o1", 240.0, 10.0).is_err());
-        let wrong_currency = json!({
-            "code": "200000",
-            "data": {"items": [
-                {"tradeId":"t1","orderId":"o1","size":"24","fee":"0.0025","feeCurrency":"KCS"}
-            ]}
-        });
-        assert!(parse_kucoin_fill_fee(&wrong_currency, "o1", 240.0, 10.0).is_err());
+    fn fill_ledger_counts_unique_fills_and_preserves_signed_costs() {
+        let response = ledger(vec![
+            fill("t1", 12, "0.0012"),
+            fill("t1", 12, "0.0012"),
+            fill("t2", 12, "-0.0003"),
+        ]);
+        let fee = parse_kucoin_fill_fee(&response, "BTCUSDT", "o1", 240.0, 10.0).unwrap();
+        assert!((fee - 0.0009).abs() < 1e-12);
+        let free = ledger(vec![fill("t1", 24, "0")]);
+        assert_eq!(
+            parse_kucoin_fill_fee(&free, "BTCUSDT", "o1", 240.0, 10.0),
+            Ok(0.0)
+        );
+    }
+
+    #[test]
+    fn fill_ledger_rejects_unattributed_or_conflicting_rows_even_on_duplicates() {
+        let original = fill("t1", 24, "0.0025");
+        for (field, invalid) in [
+            ("symbol", json!("ETHUSDTM")),
+            ("symbol", Value::Null),
+            ("orderId", json!("other")),
+            ("orderId", Value::Null),
+            ("tradeId", json!(" ")),
+            ("tradeId", Value::Null),
+            ("feeCurrency", json!("KCS")),
+            ("feeCurrency", Value::Null),
+            ("size", json!(23)),
+            ("size", json!(0.5)),
+            ("fee", json!("-0.0025")),
+            ("fee", json!("0")),
+            ("fee", Value::Null),
+            ("fee", json!("NaN")),
+        ] {
+            let mut other = original.clone();
+            other[field] = invalid;
+            let response = ledger(vec![original.clone(), other]);
+            assert!(parse_kucoin_fill_fee(&response, "BTCUSDT", "o1", 240.0, 10.0).is_err());
+        }
+    }
+
+    #[test]
+    fn fill_ledger_rejects_missing_contracts_pagination_and_overflow() {
+        let mut rows = ledger(vec![fill("t1", 24, "0.0025")]);
+        let parse = |v: &Value, qty| parse_kucoin_fill_fee(v, "BTCUSDT", "o1", qty, 10.0);
+        let blank_id = ledger(vec![fill("", 24, "0.0025")]);
+        assert!(parse(&blank_id, 240.0).is_err());
+        assert!(parse(&rows, 250.0).is_err());
+        rows["data"]["totalNum"] = json!("2");
+        assert!(parse(&rows, 240.0).is_err());
+        let short = ledger(vec![fill("t1", 999_999_999, "1")]);
+        assert!(parse(&short, 10_000_000_000.0).is_err());
+        let overflow = ledger(vec![fill("t1", 12, "1e308"), fill("t2", 12, "1e308")]);
+        assert!(parse(&overflow, 240.0).is_err());
     }
 
     #[test]
