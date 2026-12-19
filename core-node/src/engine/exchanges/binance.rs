@@ -635,53 +635,33 @@ impl ExchangeConnector for BinanceConnector {
         };
         let qs = format!("symbol={}&{}&timestamp={}", r.pair, selector, now_ms());
         let v = managed_binance_get(http, keys, "/fapi/v1/order", &qs).await?;
-        let mut o = parse_managed_binance(&v, r)?;
-        if o.filled_quantity > 0.0 {
-            let accounting: Result<Option<f64>, String> = async {
-                let id = o.order_id.as_deref().ok_or("Missing exchange order id")?;
-                let qs = format!(
-                    "symbol={}&orderId={}&limit=1000&timestamp={}",
-                    r.pair,
-                    id,
-                    now_ms()
-                );
-                if let Ok(fills) = managed_binance_get(http, keys, "/fapi/v1/userTrades", &qs).await
-                {
-                    if let Some(arr) = fills.as_array() {
-                        let mut fee = 0.0;
-                        let mut qty = 0.0;
-                        let mut seen = std::collections::HashSet::new();
-                        let mut valid = true;
-                        for f in arr {
-                            if crate::engine::orders::identity(f, "orderId").as_deref() != Some(id)
-                            {
-                                continue;
-                            }
-                            let fid =
-                                crate::engine::orders::identity(f, "id").ok_or("Fill has no id")?;
-                            if !seen.insert(fid) {
-                                continue;
-                            }
-                            if f["commissionAsset"].as_str() != Some("USDT") {
-                                valid = false;
-                                break;
-                            }
-                            qty += crate::engine::orders::number(f, "qty")?;
-                            fee += crate::engine::orders::number(f, "commission")?;
-                        }
-                        if valid && (qty - o.filled_quantity).abs() <= r.quantity * 1e-8 {
-                            return Ok(Some(fee));
-                        }
-                    }
-                }
-                Ok(None)
+        // Let the supervisor act on the fill immediately. Positive fills keep
+        // fee=None so risk valuation reserves the taker fee until settlement.
+        parse_managed_binance(&v, r)
+    }
+    async fn reconcile_managed(
+        &self,
+        http: &Client,
+        keys: &ExchangeKeys,
+        r: &crate::engine::orders::OrderRequest,
+        oid: Option<&str>,
+    ) -> Result<crate::engine::orders::OrderObservation, String> {
+        let mut o = self.query_managed(http, keys, r, oid).await?;
+        if o.filled_quantity > 0.0 && o.fee.is_none() {
+            let id = o
+                .order_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .ok_or("Binance filled order has no exchange id")?;
+            if oid.is_some_and(|expected| expected != id) {
+                return Err("Binance order identity changed during settlement".into());
             }
-            .await;
-            if let Ok(fee) = accounting {
-                o.fee = fee;
-            }
-        } else if o.state.terminal() {
-            o.fee = Some(0.0);
+            let qs = format!(
+                "symbol={}&orderId={}&limit=1000&timestamp={}",
+                r.pair, id, now_ms()
+            );
+            let fills = managed_binance_get(http, keys, "/fapi/v1/userTrades", &qs).await?;
+            o.fee = Some(parse_binance_fill_fee(&fills, &r.pair, id, o.filled_quantity)?);
         }
         Ok(o)
     }
@@ -955,6 +935,59 @@ fn parse_managed_binance(
     })
 }
 
+fn parse_binance_fill_fee(
+    fills: &Value,
+    pair: &str,
+    order_id: &str,
+    expected_quantity: f64,
+) -> Result<f64, String> {
+    use crate::engine::orders::{identity, number};
+    if !expected_quantity.is_finite() || expected_quantity <= 0.0 {
+        return Err("Invalid Binance fee reconciliation quantity".into());
+    }
+    let rows = fills.as_array().ok_or("Invalid Binance fill ledger")?;
+    let mut seen = std::collections::HashMap::new();
+    let mut quantity = 0.0;
+    let mut fee = 0.0;
+    for fill in rows {
+        if fill["symbol"].as_str() != Some(pair)
+            || identity(fill, "orderId").as_deref() != Some(order_id)
+        {
+            return Err("Binance fill order identity mismatch".into());
+        }
+        let id = identity(fill, "id")
+            .filter(|id| !id.is_empty())
+            .ok_or("Binance fill has no trade id")?;
+        if fill["commissionAsset"].as_str() != Some("USDT") {
+            return Err("Binance fill commission is not in USDT".into());
+        }
+        let qty = number(fill, "qty")?;
+        if qty <= 0.0 {
+            return Err("Non-positive Binance fill quantity".into());
+        }
+        // Commission is a signed cost. A real zero or rebate requires the
+        // same complete fill evidence as a positive charge.
+        let cost = number(fill, "commission")?;
+        if let Some(previous) = seen.insert(id, (qty, cost)) {
+            if previous != (qty, cost) {
+                return Err("Conflicting Binance fill records".into());
+            }
+            continue;
+        }
+        quantity += qty;
+        fee += cost;
+    }
+    // Compare against the actual executed size, including a partial IOC
+    // that expired. Truncated or delayed history must remain unverified.
+    if seen.is_empty() || (quantity - expected_quantity).abs() > expected_quantity * 1e-8 {
+        return Err("Incomplete Binance fill quantity".into());
+    }
+    if !fee.is_finite() {
+        return Err("Nonfinite Binance order commission".into());
+    }
+    Ok(fee)
+}
+
 fn filled_order_missing_average(v: &Value, parse_error: &str) -> Option<String> {
     if parse_error != "Missing numeric field cumQuote"
         || v["status"].as_str() != Some("FILLED")
@@ -1007,6 +1040,79 @@ fn parse_binance_taker_fee(value: &Value) -> Result<f64, String> {
 #[cfg(test)]
 mod fee_tests {
     use super::*;
+
+    #[test]
+    fn order_lookup_reserves_unverified_fees_for_entry_and_all_exit_types() {
+        for (reduce_only, limit_price) in [(false, 10.0), (true, 10.0), (true, 0.0)] {
+            let request = crate::engine::orders::OrderRequest {
+                client_id: "managed-test".into(),
+                pair: "TESTUSDT".into(),
+                is_buy: !reduce_only,
+                quantity: 3.0,
+                limit_price,
+                reduce_only,
+                multiplier: 1.0,
+                tick_size: 0.01,
+                leverage: 1.0,
+            };
+            let lookup = |status: &str, qty: f64| {
+                parse_managed_binance(
+                    &json!({
+                        "symbol": "TESTUSDT", "clientOrderId": "managed-test",
+                        "orderId": 42, "status": status, "executedQty": qty, "avgPrice": "10"
+                    }),
+                    &request,
+                )
+                .unwrap()
+            };
+            for (status, qty) in [("FILLED", 3.0), ("EXPIRED", 2.0), ("PARTIALLY_FILLED", 1.0)] {
+                let observation = lookup(status, qty);
+                observation.validate(&request).unwrap();
+                assert_eq!(observation.fee, None);
+                assert!((observation.fee_with_reserve(0.0005) - qty * 0.005).abs() < 1e-12);
+            }
+            assert_eq!(lookup("NEW", 0.0).fee, None);
+            assert_eq!(lookup("EXPIRED", 0.0).fee, Some(0.0));
+        }
+    }
+
+    fn fill(id: u64, qty: f64, commission: &str) -> Value {
+        json!({
+            "symbol": "TESTUSDT", "orderId": 42, "id": id, "qty": qty,
+            "commissionAsset": "USDT", "commission": commission
+        })
+    }
+
+    #[test]
+    fn settlement_counts_unique_fills_once_and_preserves_signed_fees() {
+        let rows = json!([fill(1, 1.0, "0.005"), fill(1, 1.0, "0.005"), fill(2, 2.0, "-0.001")]);
+        let fee = parse_binance_fill_fee(&rows, "TESTUSDT", "42", 3.0).unwrap();
+        assert!((fee - 0.004).abs() < 1e-12);
+        assert!(parse_binance_fill_fee(&rows, "TESTUSDT", "42", 4.0).is_err());
+        let free = json!([fill(3, 2.0, "0")]);
+        assert_eq!(parse_binance_fill_fee(&free, "TESTUSDT", "42", 2.0), Ok(0.0));
+    }
+
+    #[test]
+    fn settlement_rejects_incomplete_conflicting_or_unattributed_fees() {
+        let parse = |rows: &Value| parse_binance_fill_fee(rows, "TESTUSDT", "42", 2.0);
+        assert!(parse(&json!([])).is_err());
+        assert!(parse(&json!([fill(1, 1.0, "0.005")])).is_err());
+        assert!(parse(&json!([fill(1, 2.0, "0.01"), fill(1, 2.0, "0")])).is_err());
+        for (field, invalid) in [
+            ("symbol", json!("OTHERUSDT")),
+            ("orderId", json!(43)),
+            ("id", Value::Null),
+            ("qty", json!(0)),
+            ("commissionAsset", json!("BNB")),
+            ("commission", Value::Null),
+            ("commission", json!("NaN")),
+        ] {
+            let mut row = fill(1, 2.0, "0.01");
+            row[field] = invalid;
+            assert!(parse(&json!([row])).is_err(), "accepted invalid {field}");
+        }
+    }
 
     #[test]
     fn parses_documented_rest_commission_response() {

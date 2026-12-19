@@ -314,6 +314,7 @@ impl Journal {
         }).await?)
     }
 
+    #[cfg(test)]
     pub async fn prepare(&self, o: &JournalOrder) -> anyhow::Result<()> {
         o.request.validate().map_err(anyhow::Error::msg)?;
         let o = o.clone();
@@ -324,11 +325,13 @@ impl Journal {
         Ok(())
     }
     /// Durably reserve every order identity and its send intent in one FULL
-    /// synchronous transaction. Dual-leg entry uses this immediately before
-    /// dispatch so neither leg can exist without the other after a crash, while
-    /// avoiding four separate SQLite round trips on the latency-critical path.
-    #[cfg(test)]
-    pub async fn prepare_batch_for_send(&self, orders: &[JournalOrder]) -> anyhow::Result<()> {
+    /// synchronous transaction before dispatching either exit. A crash or
+    /// duplicate identity must never leave a partially prepared batch.
+    pub async fn prepare_batch_for_send(
+        &self,
+        orders: &[JournalOrder],
+        detail: Option<String>,
+    ) -> anyhow::Result<()> {
         if orders.is_empty() {
             anyhow::bail!("Cannot prepare an empty order batch");
         }
@@ -354,8 +357,8 @@ impl Journal {
                         params![client_id,trade_id,leg,exchange,request,observation,now,now],
                     )?;
                     transaction.execute(
-                        "INSERT INTO execution_events(client_id,trade_id,event,at_ms,detail) VALUES(?,?,'SEND_STARTED',?,NULL)",
-                        params![client_id,trade_id,now],
+                        "INSERT INTO execution_events(client_id,trade_id,event,at_ms,detail) VALUES(?,?,'SEND_STARTED',?,?)",
+                        params![client_id,trade_id,now,detail],
                     )?;
                 }
                 transaction.commit()?;
@@ -945,15 +948,16 @@ mod tests {
         assert_eq!(aggregate(&persisted, "A").fee, 0.01);
     }
     #[tokio::test]
-    async fn dual_send_preparation_is_atomic_and_records_both_intents() {
+    async fn dual_exit_preparation_is_atomic_and_records_both_intents() {
         let j = setup().await;
         let id = j.reserve(plan()).await.unwrap().unwrap();
-        let first = order(id);
+        let mut first = order(id);
+        first.request.reduce_only = true;
         let mut second = first.clone();
         second.leg = "B".into();
         second.exchange = "kucoin".into();
         second.request.client_id = "stable-client-id-b".into();
-        j.prepare_batch_for_send(&[first.clone(), second.clone()])
+        j.prepare_batch_for_send(&[first.clone(), second.clone()], Some("risk-quote".into()))
             .await
             .unwrap();
         let (orders, intents): (i64, i64) = j
@@ -966,7 +970,7 @@ mod tests {
                         |row| row.get(0),
                     )?,
                     connection.query_row(
-                        "SELECT COUNT(*) FROM execution_events WHERE trade_id=? AND event='SEND_STARTED'",
+                        "SELECT COUNT(*) FROM execution_events WHERE trade_id=? AND event='SEND_STARTED' AND detail='risk-quote'",
                         [id],
                         |row| row.get(0),
                     )?,
@@ -979,7 +983,7 @@ mod tests {
         let mut third = first.clone();
         third.request.client_id = "must-roll-back".into();
         assert!(j
-            .prepare_batch_for_send(&[third, first])
+            .prepare_batch_for_send(&[third, first], None)
             .await
             .is_err());
         let rolled_back: i64 = j
@@ -987,7 +991,8 @@ mod tests {
             .call(|connection| {
                 connection
                     .query_row(
-                        "SELECT COUNT(*) FROM execution_orders WHERE client_id='must-roll-back'",
+                        "SELECT (SELECT COUNT(*) FROM execution_orders WHERE client_id='must-roll-back')
+                              + (SELECT COUNT(*) FROM execution_events WHERE client_id='must-roll-back')",
                         [],
                         |row| row.get(0),
                     )

@@ -728,21 +728,38 @@ impl OrderTransport for ConnectorTransport<'_> {
         self.connector.submit_managed(self.http, self.keys, r).await
     }
 }
-async fn submit(
+async fn dispatch_exit_batch<'a, F, Fut>(
     j: &Journal,
-    o: &JournalOrder,
-    http: &Client,
-    keys: &ExchangeKeys,
-) -> anyhow::Result<OrderObservation> {
-    prepare_submission(j, o).await?;
-    dispatch_prepared(j, o, http, keys).await
-}
-
-async fn prepare_submission(j: &Journal, o: &JournalOrder) -> anyhow::Result<()> {
-    o.request.validate().map_err(anyhow::Error::msg)?;
-    j.prepare(o).await?;
-    j.execution_event(o.trade_id, &o.request.client_id, "SEND_STARTED", None)
-        .await?;
+    orders: &'a [JournalOrder],
+    detail: Option<String>,
+    dispatch: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(&'a JournalOrder) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<OrderObservation>>,
+{
+    let Some((first, rest)) = orders.split_first() else {
+        return Ok(()); // Already flat. The caller still projects the final state.
+    };
+    anyhow::ensure!(
+        orders.iter().all(|o| o.request.reduce_only)
+            && rest.len() <= 1
+            && rest
+                .iter()
+                .all(|o| o.trade_id == first.trade_id && o.leg != first.leg),
+        "Invalid exit batch"
+    );
+    // Both intents must be durable before either connector sees a request.
+    // Cancellation after commit leaves Unknown records for reconciliation.
+    j.prepare_batch_for_send(orders, detail).await?;
+    if let Some(second) = rest.first() {
+        // Even a local error on one leg must not cancel the other submission.
+        let (a, b) = tokio::join!(dispatch(first), dispatch(second));
+        a?;
+        b?;
+    } else {
+        dispatch(first).await?;
+    }
     Ok(())
 }
 
@@ -770,7 +787,7 @@ async fn submit_using(
     o: &JournalOrder,
     transport: &dyn OrderTransport,
 ) -> anyhow::Result<OrderObservation> {
-    prepare_submission(j, o).await?;
+    j.prepare_batch_for_send(std::slice::from_ref(o), None).await?;
     dispatch_using(j, o, transport).await
 }
 
@@ -1503,25 +1520,24 @@ async fn manage(
     let timed =
         t.plan.settings.max_holding_time_ms > 0 && elapsed > t.plan.settings.max_holding_time_ms;
     let quote_ms = now_ms();
-    let quotes = if ticker_is_fresh(prices, &s.exchange_a, &s.pair, quote_ms)
-        && ticker_is_fresh(prices, &s.exchange_b, &s.pair, quote_ms)
-    {
-        super::scanner::exit_quotes(
-            ctx,
-            &format!("{}:{}", s.exchange_a, s.pair),
-            &format!("{}:{}", s.exchange_b, s.pair),
-            s.is_a_higher,
-            a.remaining(),
-            b.remaining(),
-            quote_ms,
-        )
-    } else {
-        None
-    };
+    // The full-size exit quote validates both exchange and local receipt
+    // clocks on both books. A separate, slower discovery ticker must not
+    // suppress a fresh stop, TP or trailing evaluation on the owned position.
+    let quotes = super::scanner::exit_quotes(
+        ctx,
+        &format!("{}:{}", s.exchange_a, s.pair),
+        &format!("{}:{}", s.exchange_b, s.pair),
+        s.is_a_higher,
+        a.remaining(),
+        b.remaining(),
+        quote_ms,
+    );
     let mut profit = false;
     let mut hard_stop = false;
     let mut trailing_stop = false;
     let mut exit_net_pct: Option<f64> = None;
+    let mut worst_exit_net_pct = None;
+    let mut exit_prices = quotes.map(|(qa, qb)| (qa.vwap, qb.vwap));
     // Both legs must have real notional: `percent` divides by leg A's entry
     // value, so a dust/partial hedge would amplify it to ~1e12.
     let balanced = a.entry_value > 1e-6 && b.entry_value > 1e-6;
@@ -1568,6 +1584,7 @@ async fn manage(
             // their average prices. Otherwise a multi-level book creates partial
             // closes followed by an avoidable emergency market exit.
             let (_, worst_percent) = net_at(qa.worst_price, qb.worst_price);
+            worst_exit_net_pct = Some(worst_percent);
             profit = worst_percent >= t.plan.settings.take_profit_percent.max(0.05);
             hard_stop = t.plan.settings.hard_stop_percent > 0.0
                 && worst_percent <= -t.plan.settings.hard_stop_percent;
@@ -1600,6 +1617,7 @@ async fn manage(
             fallback(&s.exchange_b, !s.is_a_higher),
         ) {
             let (_, percent) = net_at(pa, pb);
+            exit_prices = Some((pa, pb));
             exit_net_pct = Some(percent);
             hard_stop = t.plan.settings.hard_stop_percent > 0.0
                 && percent <= -t.plan.settings.hard_stop_percent;
@@ -1643,6 +1661,26 @@ async fn manage(
         || trailing_stop
         || funding_due
         || (timed && !(profitable_timeout && have_exit_quotes));
+    // Persist the triggering quote alongside the existing send intent.
+    // Logs and the rolling shadow database may expire before later review.
+    let source = if have_exit_quotes {
+        "L2"
+    } else if exit_prices.is_some() {
+        "L1"
+    } else {
+        "unavailable"
+    };
+    let decision = serde_json::json!({
+        "reason": reason, "source": source, "quote_ms": quote_ms,
+        "net_pct": exit_net_pct, "worst_pct": worst_exit_net_pct,
+        "price_a": exit_prices.map(|(a, _)| a), "price_b": exit_prices.map(|(_, b)| b),
+        "worst_a": quotes.map(|(a, _)| a.worst_price),
+        "worst_b": quotes.map(|(_, b)| b.worst_price),
+        "hard_stop_pct": t.plan.settings.hard_stop_percent, "emergency": emergency,
+    }).to_string();
+    if t.state == "OPEN" {
+        tracing::info!(id = t.id, decision = %decision, "[managed] exit_decision");
+    }
     let mut legs = vec![
         ("A", a.remaining(), quotes.map(|(qa, _)| qa.worst_price)),
         ("B", b.remaining(), quotes.map(|(_, qb)| qb.worst_price)),
@@ -1676,16 +1714,10 @@ async fn manage(
         }
         close_orders.push(request(&t, leg, qty, limit, true));
     }
-    // Both requests are reduce-only and independently bounded. Dispatch them
-    // concurrently so a profitable exit is not exposed to the first venue's
-    // acknowledgement latency before the second request even leaves the VPS.
-    let close_results = futures_util::future::join_all(
-        close_orders.iter().map(|order| submit(j, order, http, keys)),
-    )
-    .await;
-    for result in close_results {
-        let _ = result?;
-    }
+    dispatch_exit_batch(j, &close_orders, Some(decision), |order| {
+        dispatch_prepared(j, order, http, keys)
+    })
+    .await?;
     let updated = j.orders(t.id).await?;
     j.project(&t, &updated, true).await?;
     let flat = aggregate(&updated, "A").remaining() <= 1e-9
@@ -2002,6 +2034,125 @@ mod transport_tests {
             },
         }
     }
+    fn exit_orders() -> [JournalOrder; 2] {
+        let mut a = order();
+        a.request.reduce_only = true;
+        let mut b = a.clone();
+        b.leg = "B".into();
+        b.exchange = "kucoin".into();
+        b.request.client_id = "other-exit".into();
+        b.request.is_buy = false;
+        [a, b]
+    }
+
+    #[tokio::test]
+    async fn both_exit_intents_precede_dispatch_and_lost_acks_are_not_replayed() {
+        let j = journal().await;
+        let orders = exit_orders();
+        let fake = LostAck {
+            submits: std::sync::atomic::AtomicU32::new(0),
+        };
+        dispatch_exit_batch(&j, &orders, None, |o| {
+            let (j, fake) = (&j, &fake);
+            async move {
+                assert_eq!(j.orders(42).await.unwrap().len(), 2);
+                let intents: i64 = j
+                    .db
+                    .call(|c| {
+                        c.query_row(
+                            "SELECT COUNT(*) FROM execution_events WHERE trade_id=42 AND event='SEND_STARTED'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .map_err(Into::into)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(intents, 2);
+                dispatch_using(j, o, fake).await
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fake.submits.load(Ordering::Relaxed), 2);
+        assert!(j.orders(42).await.unwrap().iter().all(|o| {
+            o.request.reduce_only && o.observation.state == OrderState::Unknown
+        }));
+        assert!(dispatch_exit_batch(&j, &orders, None, |o| dispatch_using(&j, o, &fake))
+            .await
+            .is_err());
+        assert_eq!(fake.submits.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn local_dispatch_error_does_not_drop_the_other_exit() {
+        let j = journal().await;
+        let fake = LostAck {
+            submits: std::sync::atomic::AtomicU32::new(0),
+        };
+        let orders = exit_orders();
+        let result = dispatch_exit_batch(&j, &orders, None, |o| {
+            let (j, fake) = (&j, &fake);
+            async move {
+                if o.leg == "A" {
+                    anyhow::bail!("connector unavailable");
+                }
+                dispatch_using(j, o, fake).await
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(fake.submits.load(Ordering::Relaxed), 1);
+        let pending = j.orders(42).await.unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|o| !o.observation.state.terminal()));
+    }
+
+    #[tokio::test]
+    async fn invalid_second_exit_prevents_both_submissions() {
+        let j = journal().await;
+        let fake = LostAck {
+            submits: std::sync::atomic::AtomicU32::new(0),
+        };
+        let mut orders = exit_orders();
+        orders[1].request.quantity = 0.0;
+        assert!(dispatch_exit_batch(&j, &orders, None, |o| dispatch_using(&j, o, &fake))
+            .await
+            .is_err());
+        orders[1].request.quantity = 10.0;
+        orders[1].request.reduce_only = false;
+        assert!(dispatch_exit_batch(&j, &orders, None, |o| dispatch_using(&j, o, &fake))
+            .await
+            .is_err());
+        assert!(j.orders(42).await.unwrap().is_empty());
+        assert_eq!(fake.submits.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn flat_exit_is_a_noop_and_manual_market_exit_can_close_one_residual() {
+        let j = journal().await;
+        let fake = LostAck {
+            submits: std::sync::atomic::AtomicU32::new(0),
+        };
+        dispatch_exit_batch(&j, &[], None, |o| dispatch_using(&j, o, &fake))
+            .await
+            .unwrap();
+        assert!(j.orders(42).await.unwrap().is_empty());
+        let [_, mut b] = exit_orders();
+        b.request.quantity = 3.0;
+        b.request.limit_price = 0.0;
+        dispatch_exit_batch(&j, &[b], None, |o| dispatch_using(&j, o, &fake))
+            .await
+            .unwrap();
+        assert_eq!(fake.submits.load(Ordering::Relaxed), 1);
+        let persisted = j.orders(42).await.unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].leg, "B");
+        assert_eq!(persisted[0].request.quantity, 3.0);
+        assert_eq!(persisted[0].request.limit_price, 0.0);
+        assert!(persisted[0].request.reduce_only);
+    }
+
     #[tokio::test]
     async fn lost_ack_is_deferred_without_replay_or_hot_path_query() {
         let j = journal().await;
