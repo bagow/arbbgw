@@ -229,6 +229,11 @@ def render(s, now, offline=False):
         lines += [f"Для {counts['l1/unstable']} обычных снимков в диапазоне цен и объёма профиля "
                   "устойчивость направления спреда по истории не подтверждена. "
                   "Та же запись может одновременно не пройти проверку стаканов.", ""]
+        if any(k.startswith("history/") for k in counts):
+            lines += [f"Базовую EMA подтвердить не удалось на {counts.get('history/unverified', 0)} снимках. "
+                      f"На {counts.get('history/direction', 0)} EMA подтверждена, но направление "
+                      "не прошло проверку за полное окно наблюдения. "
+                      f"Некорректный диапазон значений обнаружен на {counts.get('history/invalid_range', 0)} снимках.", ""]
     reached = counts.get("l1/reached", 0)
     if "l1/below" in counts or reached:
         lines += [f"Из {counts.get('l1/below', 0) + reached} обычных снимков с устойчивой EMA "
@@ -265,13 +270,21 @@ def render(s, now, offline=False):
         lines += ["| Первое условие при проверке профиля | Снимков |", "|---|---:|"]
         for reason, n in sorted(reasons, key=lambda x: -x[1]):
             lines.append(f"| {CHECKS.get(reason, reason)} | {n} |")
-    # The observer also records diagnostic follow-ups to earlier nominations.
-    # Their stored L1 spread and hypothetical checks do not describe a live entry.
-    routes = [r for r in analysis.get("reasons", []) if not r["reason"].startswith("diagnostic_")]
+    routes = analysis.get("profile_reasons")
+    total = sum(n for _, n in reasons)
+    if routes is None:
+        # Older snapshots ranked both kinds together. A missing pair cannot
+        # be inferred from aggregate profile counts or from a saved nomination.
+        routes = [r for r in analysis.get("reasons", []) if not r["reason"].startswith("diagnostic_")]
+        covered = sum(r["count"] for r in routes)
+        if covered < total:
+            lines += ["", "> В старом срезе сохранено до 16 самых частых результатов "
+                      "вместе с диагностическими. Разбивка по парам доступна для "
+                      f"{covered} из {total} обычных снимков. Общие счётчики приведены выше."]
     if routes:
-        lines += ["", "### Какие пары проверял бот", "",
-                  "Частые результаты проверки обычных снимков. Для одной пары могут встречаться разные "
-                  "причины. Повторные наблюдения за сохранёнными сигналами исключены.",
+        lines += ["", "### Какие пары проверял наблюдатель", "",
+                  "До 16 самых частых сочетаний пары и результата проверки обычных снимков. "
+                  "Повторные наблюдения за сохранёнными сигналами исключены.",
                   "", "| Пара | Условие профиля | Снимков |", "|---|---|---:|"]
         for r in routes:
             code = r["reason"]

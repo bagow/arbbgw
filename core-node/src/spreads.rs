@@ -1,6 +1,8 @@
 //! Spread computation — ported from rust-collector, runs in-process.
 //! No HTTP serialization overhead; reads PriceMap directly from memory.
 
+pub(crate) mod crossings;
+
 use crate::state::{EngineContext, PriceMap};
 use dashmap::{DashMap, DashSet};
 use shared::{SpreadRow, TechnicalSettings, TradingSettings};
@@ -409,6 +411,7 @@ pub fn compute_spreads(
     // EMA NaN; f64::max then launders it into a finite zero reserve. Treat it
     // as no structural evidence instead.
     let tau_valid = ts.ema_tau_secs.is_finite() && ts.ema_tau_secs > 0.0;
+    let crossings_ready = crossings::ready();
     let mut rows = Vec::with_capacity(512);
 
     for i in 0..snapshot.len() {
@@ -558,13 +561,13 @@ pub fn compute_spreads(
                     let mut entry = ema_map.get_mut(&ema_key).unwrap_or_else(|| {
                         ema_map
                             .entry(ema_key.clone())
-                            .or_insert_with(|| EmaEntry::new(now_f64, exec_12, exec_21))
+                            .or_insert_with(|| EmaEntry::new(now_f64, exec_12, exec_21).restart(&ema_key))
                     });
                     let gap = now_f64 - entry.last_ts;
                     if gap > 5.0 {
                         if gap > MAX_HISTORY_GAP_SECS {
                             historically_verified.remove(&ema_key);
-                            *entry = EmaEntry::new(now_f64, exec_12, exec_21);
+                            *entry = EmaEntry::new(now_f64, exec_12, exec_21).after_gap(*entry);
                         }
                         reset_live_verification_after_gap(
                             &ema_key,
@@ -615,7 +618,7 @@ pub fn compute_spreads(
                     };
                     let structural_spread = premium.ema.max(0.0) + close_cross_cost;
                     let has_structural_spread =
-                        tau_valid && premium.persistent(indicator.observed_since, now_f64);
+                        tau_valid && crossings_ready && premium.persistent(indicator.observed_since, now_f64);
                     let sigma_pct = sigma_for_horizon(
                         premium.var_rate,
                         premium.sigma_n,
@@ -773,7 +776,7 @@ pub fn warmup_ema_from_premiums(
         historical.premium_12.ema = warm_12;
         historical.premium_21.ema = warm_21;
 
-        let mut slot = ema_map.entry(key.clone()).or_insert(historical);
+        let mut slot = ema_map.entry(key.clone()).or_insert_with(|| historical.restart(&key));
         // The live feed may have restarted while this history was processed.
         if historically_verified.contains(&key)
             || slot.observed_since - historical.last_ts > MAX_HISTORY_GAP_SECS

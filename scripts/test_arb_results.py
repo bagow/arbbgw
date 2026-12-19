@@ -54,10 +54,34 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("shadow_dropped_batches_total", report)
         self.assertNotIn("XDUSDT", report)
         self.assertIn("CUSDT | стакан устарел или не прошёл проверку | 5", report)
+        self.assertNotIn("В старом срезе", report)
         self.assertIn("Фандинг проверен на 28 снимках", report)
         self.assertIn("время расчёта не подходит для входа | 24", report)
         self.assertIn("разница ставок в выбранном направлении ниже порога | 3", report)
         self.assertIn("время стаканов расходится | 1", report)
+
+    def test_profile_breakdown_survives_diagnostic_top_and_warns_for_old_snapshots(self):
+        analysis = self.state["analysis"]
+        analysis["counts"] = {"profile/book_freshness": 614, "profile/book_skew": 22,
+                              "profile/structural_regime": 230, "l1/unstable": 854, "l1/below": 12}
+        analysis["reasons"] = [
+            dict(pair=f"D{i}USDT", reason="diagnostic_entry_budget", count=1000) for i in range(16)]
+        ordinary = dict(pair="PUSDT", reason="structural_regime", count=230)
+        report = results.render(self.state, self.state["as_of_ms"])
+        self.assertIn("В старом срезе", report)
+        self.assertIn("0 из 866 обычных снимков", report)
+        self.assertIn("фильтр устойчивости спреда | 230", report)
+        self.assertNotIn("D0USDT", report)
+        analysis["reasons"][-1] = ordinary
+        report = results.render(self.state, self.state["as_of_ms"])
+        self.assertIn("230 из 866 обычных снимков", report)
+        self.assertIn("PUSDT | фильтр устойчивости спреда | 230", report)
+        analysis["reasons"][-1] = analysis["reasons"][0]
+        analysis["profile_reasons"] = [ordinary]
+        report = results.render(self.state, self.state["as_of_ms"])
+        self.assertNotIn("В старом срезе", report)
+        self.assertIn("PUSDT | фильтр устойчивости спреда | 230", report)
+        self.assertNotIn("D0USDT", report)
 
     def test_signed_convergence_for_balanced_verified_pairs_and_overlapping_rejections(self):
         row = dict(id=14, pair="EXAMPLEUSDT", entry_time=1700000000000, exit_time=1700000001000,

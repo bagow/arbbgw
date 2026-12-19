@@ -424,6 +424,13 @@ class Analysis:
         sp = row["spread"]
         if not replay.directional_structural_regime_is_stable(sp):
             self.counters["l1/unstable"] += 1
+            if sp.get("structural_verified") is not True:
+                reason = "unverified"
+            elif sp.get("has_structural_spread") is not True:
+                reason = "direction"
+            else:
+                reason = "invalid_range"
+            self.counters["history/" + reason] += 1
             return
         cost = replay.break_even_pct(*replay.sample_fees(row, config))
         if cost is None:
@@ -539,11 +546,17 @@ class Analysis:
         self.forward.consider("no_persistence", row, event, config)
 
     def snapshot(self):
+        # Keep the mixed ranking for existing readers. A busy diagnostic
+        # nomination can otherwise crowd every ordinary pair out of the top 16.
+        profile_pairs = Counter({key: n for key, n in self.pairs.items()
+                                 if not key[1].startswith("diagnostic_")})
         return dict(build=self.last_build, counts=dict(self.counters),
                     nearest=sorted(self.nearest.values(), key=lambda p: -p["delta_pct"])[:6],
                     execution=sorted(self.execution.values(), key=lambda p: -p["delta_pct"])[:6],
                     reasons=[dict(pair=pair, reason=why, count=n)
                              for (pair, why), n in self.pairs.most_common(16)],
+                    profile_reasons=[dict(pair=pair, reason=why, count=n)
+                                     for (pair, why), n in profile_pairs.most_common(16)],
                     history_checked=self.forward.history.checked,
                     history_passed=self.forward.history.passed,
                     paper_open=len(self.forward.open), paper_closed=self.forward.closed,
@@ -694,9 +707,22 @@ def render(state):
     for lane, results in state["analysis"]["paper_totals"].items():
         lines.append(f"- {lane} · positive {results['wins']} · negative {results['losses']} · "
                      f"incomplete {results['incomplete']} · modeled {results['net_usdt']:+.8f} USDT")
-    lines += ["", "| Pair | First failed check or eligibility | Observations |", "|---|---|---:|"]
-    for reason in state["analysis"]["reasons"]:
-        lines.append(f"| {reason['pair']} | {reason['reason']} | {reason['count']} |")
+    analysis = state["analysis"]
+    mixed = analysis["reasons"]
+    profile_rows = analysis.get("profile_reasons")
+    if profile_rows is None:
+        profile_rows = [r for r in mixed if not r["reason"].startswith("diagnostic_")]
+        if sum(r["count"] for r in profile_rows) < sum(
+                n for key, n in analysis["counts"].items() if key.startswith("profile/")):
+            lines += ["", "This older snapshot combined profile and diagnostic results in one "
+                      "list of up to 16 rows. Some profile observations have no pair breakdown."]
+    diagnostics = [r for r in mixed if r["reason"].startswith("diagnostic_")]
+    for title, rows in (("Profile checks", profile_rows), ("Diagnostic observations", diagnostics)):
+        if rows:
+            lines += ["", "### " + title, "", "| Pair | First failed check or eligibility | Observations |",
+                      "|---|---|---:|"]
+            for reason in rows:
+                lines.append(f"| {reason['pair']} | {reason['reason']} | {reason['count']} |")
     return "\n".join(lines) + "\n"
 
 

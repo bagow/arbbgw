@@ -1,0 +1,214 @@
+//! A candle close cannot refute a direction change between closes. Retain
+//! only vetoes across restarts. A cached row never seeds a price, grants
+//! history coverage or verifies a symbol.
+use super::{EmaEntry, STRUCTURAL_EMA, STRUCTURAL_WINDOW_SECS};
+use crate::engine::utils::now_ms;
+use rusqlite::OptionalExtension;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{collections::HashMap, sync::OnceLock, time::Duration};
+use tokio_rusqlite::Connection;
+
+const KEY: &str = "ema_crossings_v1";
+const WINDOW_MS: i64 = (STRUCTURAL_WINDOW_SECS * 1000.0) as i64;
+type Crossings = HashMap<String, [i64; 2]>;
+static RESTORED: OnceLock<Crossings> = OnceLock::new();
+static PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn ready() -> bool {
+    !PENDING.load(Ordering::Acquire)
+}
+
+impl EmaEntry {
+    fn crossings(&self) -> [i64; 2] {
+        [self.premium_12, self.premium_21]
+            .map(|p| (p.last_nonpositive.unwrap_or_default() * 1000.0).ceil() as i64)
+    }
+
+    fn keep_crossings(mut self, previous: [i64; 2]) -> Self {
+        for (premium, stamp) in [&mut self.premium_12, &mut self.premium_21]
+            .into_iter()
+            .zip(previous)
+        {
+            let at = stamp as f64 / 1000.0;
+            if stamp > 0 && at > premium.last_nonpositive.unwrap_or_default() {
+                premium.last_nonpositive = Some(at);
+            }
+        }
+        self
+    }
+
+    pub(super) fn restart(self, key: &str) -> Self {
+        let prior = RESTORED
+            .get()
+            .and_then(|rows| rows.get(key))
+            .copied()
+            .unwrap_or_default();
+        self.keep_crossings(prior)
+    }
+
+    pub(super) fn after_gap(self, previous: Self) -> Self {
+        self.keep_crossings(previous.crossings())
+    }
+}
+
+fn prune(rows: &mut Crossings, now: i64) {
+    rows.retain(|_, stamps| {
+        for t in stamps.iter_mut() {
+            if *t <= 0 || now.saturating_sub(*t) > WINDOW_MS {
+                *t = 0;
+            } else {
+                // A clock rollback or a corrupt future timestamp must not
+                // create a permanent veto. Preserve a full window from now.
+                *t = (*t).min(now.saturating_add(1));
+            }
+        }
+        *stamps != [0, 0]
+    });
+}
+
+async fn read(db: &Connection, now: i64) -> anyhow::Result<Crossings> {
+    let value: Option<String> = db
+        .call(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM server_cache WHERE key=? AND expires_at>=?",
+                    rusqlite::params![KEY, now],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+        .await?;
+    let mut rows: Crossings = match value {
+        Some(data) => serde_json::from_str(&data)?,
+        None => Crossings::default(),
+    };
+    prune(&mut rows, now);
+    Ok(rows)
+}
+
+async fn save(db: &Connection, rows: &Crossings, now: i64) -> anyhow::Result<()> {
+    let data = serde_json::to_string(rows)?;
+    db.call(move |conn| {
+        conn.execute(
+            "INSERT INTO server_cache(key,value,expires_at) VALUES(?,?,?)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires_at=excluded.expires_at",
+            rusqlite::params![KEY, data, now.saturating_add(WINDOW_MS)],
+        )?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+pub(crate) fn start(db: Connection) {
+    // Restore in the background. A read failure must never prevent exit
+    // supervision or let a new EMA position bypass an unknown direction.
+    PENDING.store(true, Ordering::Release);
+    tokio::spawn(async move {
+        let mut rows = loop {
+            match read(&db, now_ms()).await {
+                Ok(data) => break data,
+                Err(error) => {
+                    tracing::error!("EMA entries waiting for direction history: {error}");
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            }
+        };
+        let persisted = RESTORED.get_or_init(|| rows.clone());
+        // A live symbol can arrive while a database read is being retried.
+        // Set RESTORED first so later inserts pick up this same evidence.
+        if let Some(entries) = STRUCTURAL_EMA.get() {
+            for (key, &prior) in persisted {
+                if let Some(mut slot) = entries.get_mut(key) {
+                    *slot = slot.keep_crossings(prior);
+                }
+            }
+        }
+        tracing::info!("Restored EMA direction changes for {} routes", rows.len());
+        PENDING.store(false, Ordering::Release);
+        // Keep routes not yet loaded in this process, even if it restarts
+        // again during warmup. No SQLite work runs in the market data loop.
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let Some(entries) = STRUCTURAL_EMA.get() else {
+                continue;
+            };
+            for entry in entries.iter() {
+                let latest = entry.crossings();
+                let retained = rows.entry(entry.key().clone()).or_default();
+                for (stamp, new) in retained.iter_mut().zip(latest) {
+                    *stamp = (*stamp).max(new);
+                }
+            }
+            let now = now_ms();
+            prune(&mut rows, now);
+            if let Err(error) = save(&db, &rows, now).await {
+                tracing::warn!("Failed to checkpoint EMA direction changes: {error}");
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn intrabar_crossing_survives_restart_without_seeding_history() {
+        let db = Connection::open_in_memory().await.unwrap();
+        db.call(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE server_cache(key TEXT PRIMARY KEY, value TEXT, expires_at INTEGER)",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let now = 1_797_669_919_639;
+        assert!(read(&db, now).await.unwrap().is_empty());
+        let key = "TRUSTUSDT|binance|kucoin";
+        let reversed = EmaEntry::new(1_797_628_097.939, -0.097095, 0.09719);
+        let rows = Crossings::from([(key.to_owned(), reversed.crossings())]);
+        save(&db, &rows, now).await.unwrap();
+        let saved = read(&db, now).await.unwrap();
+        let t = now as f64 / 1000.0;
+        let history = EmaEntry::new(t - 86_400.0, 0.18, -0.18);
+        assert!(history.premium_12.persistent(history.observed_since, t));
+        let guarded = history.keep_crossings(saved[key]);
+        assert!(!guarded.premium_12.persistent(guarded.observed_since, t));
+        assert_eq!(guarded.observed_since, history.observed_since);
+        assert_eq!(guarded.premium_12.ema, history.premium_12.ema);
+        assert_eq!(
+            guarded.premium_21.last_nonpositive,
+            history.premium_21.last_nonpositive
+        );
+        let cold = EmaEntry::new(t, 0.18, -0.18).keep_crossings(saved[key]);
+        assert_eq!(cold.observed_since, t);
+        assert!(!cold.premium_12.persistent(cold.observed_since, t));
+        assert!(read(&db, now + WINDOW_MS + 1).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_bad_future_stamp_cannot_outlive_a_full_new_window() {
+        let mut rows = Crossings::from([("pair".to_owned(), [i64::MAX, 1_001])]);
+        prune(&mut rows, 1_000);
+        assert_eq!(rows["pair"], [1_001, 1_001]);
+        prune(&mut rows, 1_002 + WINDOW_MS);
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn refresh_preserves_latest_evidence_per_side_and_expires_at_strict_boundary() {
+        let mut old = EmaEntry::new(10_000.0, -0.5, 0.5);
+        old.observe(11_000.0, 0.5, -0.5, 86_400.0);
+        let reset = EmaEntry::new(19_000.0, -0.4, 0.4).after_gap(old);
+        assert_eq!(reset.crossings(), [19_000_000, 11_000_000]);
+        let mut rows = Crossings::from([("pair".to_owned(), reset.crossings())]);
+        prune(&mut rows, 11_000_000 + WINDOW_MS);
+        assert_eq!(rows["pair"], reset.crossings());
+        prune(&mut rows, 11_000_001 + WINDOW_MS);
+        assert_eq!(rows["pair"], [19_000_000, 0]);
+        prune(&mut rows, 19_000_001 + WINDOW_MS);
+        assert!(rows.is_empty());
+    }
+}

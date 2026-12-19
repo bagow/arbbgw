@@ -2,6 +2,7 @@
 //! explicitly admitted funding captures exit just after synchronized payments.
 use super::utils::now_ms;
 use crate::state::{EngineContext, FundingInfo};
+use dashmap::mapref::entry::Entry;
 use reqwest::Client;
 use serde_json::Value;
 
@@ -207,6 +208,7 @@ impl ScheduleProbes {
         let (pair, a, b) = (row.pair.clone(), row.exchange_a.clone(), row.exchange_b.clone());
         tokio::spawn(async move {
             let _slot = permit;
+            let started = std::time::Instant::now();
             let (left, right) = tokio::join!(
                 next(&http, &a, &pair, &ctx),
                 next(&http, &b, &pair, &ctx),
@@ -214,6 +216,16 @@ impl ScheduleProbes {
             let metric = if left.is_ok() && right.is_ok() {
                 "funding_probes_ready_total"
             } else {
+                tracing::warn!(
+                    pair = probe_pair(&pair),
+                    recheck,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    venue_a = probe_venue(&a),
+                    result_a = ?left.map(|_| ()),
+                    venue_b = probe_venue(&b),
+                    result_b = ?right.map(|_| ()),
+                    "Public funding probe failed"
+                );
                 "funding_probes_failed_total"
             };
             *ctx.scanner_status.entry(metric.to_string()).or_insert(0) += 1;
@@ -282,11 +294,73 @@ pub(crate) fn kucoin_current_cycle_rate(data: &Value) -> Option<f64> {
     }
 }
 
-async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> anyhow::Result<FundingInfo> {
-    anyhow::ensure!(
-        pair.ends_with("USDT") && pair.bytes().all(|b| b.is_ascii_alphanumeric()),
-        "Invalid funding symbol"
-    );
+fn probe_pair(pair: &str) -> &str {
+    if (5..=48).contains(&pair.len())
+        && pair.ends_with("USDT")
+        && pair.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        pair
+    } else {
+        "invalid"
+    }
+}
+
+fn probe_venue(exchange: &str) -> &str {
+    match exchange {
+        "binance" | "gate" | "kucoin" => exchange,
+        _ => "unknown",
+    }
+}
+
+// Both the public probe and candidate preflight log these errors. Never carry
+// a URL, response text, header or arbitrary error string across this boundary.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FundingError {
+    InvalidSymbol,
+    UnsupportedVenue,
+    LocalLimit,
+    HttpLimit(u16),
+    Http(u16),
+    Timeout,
+    Connect,
+    Decode,
+    Transport,
+    VenueRejected,
+    SymbolMismatch,
+    MissingSchedule,
+    MissingRate,
+    StaleSchedule,
+}
+
+impl FundingError {
+    fn http(status: u16) -> Self {
+        match status {
+            418 | 429 => Self::HttpLimit(status),
+            _ => Self::Http(status),
+        }
+    }
+}
+
+impl From<reqwest::Error> for FundingError {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else if let Some(status) = error.status() {
+            Self::http(status.as_u16())
+        } else if error.is_connect() {
+            Self::Connect
+        } else if error.is_decode() {
+            Self::Decode
+        } else {
+            Self::Transport
+        }
+    }
+}
+
+async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> Result<FundingInfo, FundingError> {
+    if !pair.ends_with("USDT") || !pair.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(FundingError::InvalidSymbol);
+    }
     let (url, symbol) = match exchange {
         "binance" => (
             format!("https://fapi.binance.com/fapi/v1/premiumIndex?symbol={pair}"),
@@ -306,10 +380,11 @@ async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> anyhow::Result
                 s,
             )
         }
-        _ => anyhow::bail!("Unsupported funding schedule"),
+        _ => return Err(FundingError::UnsupportedVenue),
     };
     if exchange == "binance" {
-        super::exchanges::binance::check_before_binance_rest().map_err(anyhow::Error::msg)?;
+        super::exchanges::binance::check_before_binance_rest()
+            .map_err(|_| FundingError::LocalLimit)?;
     }
     let response = http
         .get(url)
@@ -324,10 +399,9 @@ async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> anyhow::Result
     let v: Value = response.error_for_status()?.json().await?;
     let (timestamp, funding_rate) = match exchange {
         "binance" => {
-            anyhow::ensure!(
-                v["symbol"].as_str() == Some(&symbol),
-                "Funding symbol mismatch"
-            );
+            if v["symbol"].as_str() != Some(&symbol) {
+                return Err(FundingError::SymbolMismatch);
+            }
             // Verified against the live API (2026-12-15): `lastFundingRate`
             // tracks the current interval estimate and differs from the last
             // settled rate in /fapi/v1/fundingRate history. The name is
@@ -335,10 +409,9 @@ async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> anyhow::Result
             (v["nextFundingTime"].as_i64(), rate(&v, "lastFundingRate"))
         }
         "gate" => {
-            anyhow::ensure!(
-                v["name"].as_str() == Some(&symbol),
-                "Funding symbol mismatch"
-            );
+            if v["name"].as_str() != Some(&symbol) {
+                return Err(FundingError::SymbolMismatch);
+            }
             (
                 v["funding_next_apply"]
                     .as_i64()
@@ -347,11 +420,12 @@ async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> anyhow::Result
             )
         }
         "kucoin" => {
-            anyhow::ensure!(
-                v["code"].as_str() == Some("200000")
-                    && v["data"]["symbol"].as_str() == Some(&symbol),
-                "Funding symbol mismatch"
-            );
+            if v["code"].as_str() != Some("200000") {
+                return Err(FundingError::VenueRejected);
+            }
+            if v["data"]["symbol"].as_str() != Some(&symbol) {
+                return Err(FundingError::SymbolMismatch);
+            }
             // Absolute epoch milliseconds, not the countdown nextFundingRateTime.
             (
                 v["data"]["nextFundingRateDateTime"].as_i64(),
@@ -360,18 +434,41 @@ async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> anyhow::Result
         }
         _ => (None, None),
     };
-    let timestamp = timestamp
-        .ok_or_else(|| anyhow::anyhow!("Missing funding settlement timestamp"))?;
-    let funding_rate = funding_rate.ok_or_else(|| anyhow::anyhow!("Missing funding rate"))?;
-    anyhow::ensure!(
-        timestamp > now_ms() && timestamp <= now_ms() + 86_400_000,
-        "Stale funding schedule"
-    );
-    Ok(FundingInfo {
-        rate: funding_rate,
-        next_ts: timestamp,
-        fetched_at: now_ms(),
-    })
+    checked_funding(timestamp, funding_rate, now_ms())
+}
+
+fn checked_funding(
+    timestamp: Option<i64>,
+    funding_rate: Option<f64>,
+    fetched_at: i64,
+) -> Result<FundingInfo, FundingError> {
+    let next_ts = timestamp.ok_or(FundingError::MissingSchedule)?;
+    let rate = funding_rate.ok_or(FundingError::MissingRate)?;
+    if next_ts <= fetched_at || next_ts > fetched_at + 86_400_000 {
+        return Err(FundingError::StaleSchedule);
+    }
+    Ok(FundingInfo { rate, next_ts, fetched_at })
+}
+
+// A public probe and a candidate preflight can miss the same cache entry.
+// Compare and replace under one lock, returning the winning settlement.
+fn store_fetched(
+    entry: Entry<'_, String, FundingInfo>,
+    fetched: FundingInfo,
+    now: i64,
+) -> Result<i64, FundingError> {
+    let incoming = valid_cached_timestamp(&fetched, now);
+    if let Entry::Occupied(current) = &entry {
+        let cached = current.get();
+        if incoming.is_none() || cached.fetched_at >= fetched.fetched_at {
+            if let Some(timestamp) = valid_cached_timestamp(cached, now) {
+                return Ok(timestamp);
+            }
+        }
+    }
+    let timestamp = incoming.ok_or(FundingError::StaleSchedule)?;
+    entry.insert(fetched);
+    Ok(timestamp)
 }
 
 /// Return an authoritative recent funding boundary. Funding schedules are public
@@ -382,7 +479,7 @@ pub async fn next(
     exchange: &str,
     pair: &str,
     ctx: &EngineContext,
-) -> anyhow::Result<i64> {
+) -> Result<i64, FundingError> {
     let key = cache_key(exchange, pair);
     let now = now_ms();
     if let Some(timestamp) = ctx
@@ -393,13 +490,56 @@ pub async fn next(
         return Ok(timestamp);
     }
     let info = fetch_next(http, exchange, pair).await?;
-    let timestamp = info.next_ts;
-    ctx.funding_rates.insert(key, info);
-    Ok(timestamp)
+    let entry = ctx.funding_rates.entry(key);
+    store_fetched(entry, info, now_ms())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_diagnostics_keep_only_categories_and_safe_identifiers() {
+        assert_eq!(probe_pair("1000ABCUSDT"), "1000ABCUSDT");
+        assert_eq!(probe_pair("ABC\nheader=USDT"), "invalid");
+        assert_eq!(probe_venue("kucoin"), "kucoin");
+        assert_eq!(probe_venue("https://example.invalid"), "unknown");
+        assert_eq!(FundingError::http(429), FundingError::HttpLimit(429));
+        assert_eq!(FundingError::http(418), FundingError::HttpLimit(418));
+        assert_eq!(FundingError::http(503), FundingError::Http(503));
+        let failure = |ts, rate| checked_funding(ts, rate, 100).unwrap_err();
+        assert_eq!(failure(None, Some(0.0)), FundingError::MissingSchedule);
+        assert_eq!(failure(Some(101), None), FundingError::MissingRate);
+        assert_eq!(failure(Some(100), Some(0.0)), FundingError::StaleSchedule);
+        assert_eq!(failure(Some(86_400_101), Some(0.0)), FundingError::StaleSchedule);
+    }
+
+    #[test]
+    fn concurrent_probes_keep_and_return_the_newest_valid_observation() {
+        let ctx = EngineContext::default();
+        let key = cache_key("binance", "TUSDT");
+        let store = |at, next_ts, rate, now| {
+            let info = FundingInfo { fetched_at: at, next_ts, rate };
+            store_fetched(ctx.funding_rates.entry(key.clone()), info, now)
+        };
+        assert_eq!(store(101, 500, 0.001, 101), Ok(500));
+        // An older response finishing its write late must lose, even if its
+        // settlement is later. Keep the existing observation on a tie.
+        assert_eq!(store(100, 700, 0.002, 102), Ok(500));
+        assert_eq!(store(101, 700, 0.002, 102), Ok(500));
+        assert_eq!(ctx.funding_rates.get(&key).unwrap().rate, 0.001);
+        assert_eq!(store(102, 400, 0.003, 103), Ok(400));
+        assert_eq!(ctx.funding_rates.get(&key).unwrap().rate, 0.003);
+        // After a clock rollback the cache may be dated in the future.
+        assert_eq!(store(99, 600, 0.004, 99), Ok(600));
+        // A future-dated write must not displace a still-valid cache either.
+        assert_eq!(store(101, 800, 0.005, 100), Ok(600));
+        assert_eq!(ctx.funding_rates.get(&key).unwrap().fetched_at, 99);
+        // A rollback between receipt and insertion invalidates both here.
+        assert_eq!(store(98, 800, 0.005, 97), Err(FundingError::StaleSchedule));
+        assert_eq!(ctx.funding_rates.get(&key).unwrap().fetched_at, 99);
+    }
+
     #[test]
     fn earliest_venue_controls_deadline_and_near_settlement_blocks_entry() {
         assert_eq!(deadline(600_000, 900_000, 0, 300_000), Some(540_000));

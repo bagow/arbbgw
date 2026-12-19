@@ -311,6 +311,33 @@ class ReplayOpportunityTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "TIME_STOP")
         self.assertEqual(result["exit_ms"], 1_200)
 
+    def test_exit_gap_blocks_a_later_profit_and_time_stop_fallback(self):
+        profile = dict(max_holding_time_ms=60_000, max_book_skew_ms=400,
+                       take_profit_percent=0.1, hard_stop_percent=0.4,
+                       time_stop_is_exit=True)
+        first = self._exit_sample(1_100, 100.0, 100.01)
+        unrelated = self._exit_sample(1_400, 100.0, 100.5)
+        unrelated["spread"]["pair"] = "OTHERUSDT"
+        thin = self._exit_sample(1_600, 100.0, 100.5)
+        thin["book_b"]["bids"][0][1] = 0.1
+        stale = self._exit_sample(1_800, 100.0, 100.5)
+        stale["book_a"]["updated_ms"] = 1_000
+        for gap in (750, 751, 15_000):
+            with self.subTest(gap=gap):
+                last = self._exit_sample(1_100 + gap, 100.0, 100.5)
+                result = replay.simulate_exit([first, unrelated, thin, stale, last],
+                                              self._exit_entry(), profile)
+                self.assertEqual(result["max_gap_ms"], gap)
+                if gap == 750:
+                    self.assertEqual(result["outcome"], "TP")
+                else:
+                    self.assertEqual(result["outcome"], "UNRESOLVED")
+                    self.assertEqual(result["unresolved_reason"], "observation_gap")
+                    self.assertIsNone(result["exit_ms"])
+                    self.assertIsNone(result["net_usdt"])
+                    self.assertIsNone(result["net_pct"])
+                    self.assertAlmostEqual(result["best_pct"], 0.01)
+
     def test_take_profit_can_be_bounded_by_entry_headroom(self):
         entry = self._exit_entry()
         entry["headroom_pct"] = 0.1
@@ -698,6 +725,31 @@ class ReplayParityTests(unittest.TestCase):
             self.assertEqual(trade["outcome"], expected)
             if delayed:
                 self.assertIsNone(trade["net_usdt"])
+                self.assertEqual(trade["unresolved_reason"], "observation_gap")
+                self.assertEqual(trade["max_gap_ms"], 900)
+
+    def test_nomination_cannot_create_or_reset_ema_but_can_mark_an_exit(self):
+        rows = self._paper_samples()
+        for row in rows:
+            row["spread"]["has_structural_spread"] = True
+        # The prices would pass an ordinary entry, but these are saved nominations.
+        skipped = replay.summarize(rows, self.profile)
+        self.assertEqual(skipped["samples"], 8)
+        self.assertEqual(skipped["entry_check_samples"], 0)
+        self.assertEqual(skipped["eligible_samples"], 0)
+        self.assertEqual(skipped["reasons"], {"unstable_l1_nomination": 8})
+        self.assertEqual(skipped["confirmed_cycles"], [])
+        for i in (0, 1, 3, 4, 5):
+            rows[i].update(capture_reason="discovery", nomination_ms=None)
+        rows[2]["spread"]["has_structural_spread"] = False
+        rows[-1]["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+        report = replay.summarize(rows, self.profile)
+        self.assertEqual(report["entry_check_samples"], 5)
+        self.assertEqual(report["reasons"], {"eligible": 5, "unstable_l1_nomination": 3})
+        cycle, = report["confirmed_cycles"]
+        self.assertEqual(cycle["entry_ms"], 100_500)
+        self.assertEqual(cycle["exit_ms"], 100_700)
+        self.assertEqual(cycle["outcome"], "TP")
 
     def test_intersection_can_round_up_or_down_and_reject_empty_grids(self):
         self.assertEqual(replay.lot_size(6, 0.171, 10, 1, 15, 0.174), 30)
@@ -902,6 +954,19 @@ class ReplayParityTests(unittest.TestCase):
         for key in ("book_a", "book_b"):
             self.sample[key].update(updated_ms=640_000, received_ms=640_001)
         result = replay.simulate_exit([self.sample], entry, self.profile)
+        self.assertEqual(result["outcome"], "UNRESOLVED")
+        self.assertEqual(result["unresolved_reason"], "observation_gap")
+
+        def continuous_books():
+            for stamp in range(entry["recorded_ms"], entry["funding_deadline_ms"], 750):
+                row = copy.deepcopy(self.sample)
+                row["recorded_ms"] = stamp
+                for key in ("book_a", "book_b"):
+                    row[key].update(updated_ms=stamp, received_ms=stamp)
+                yield row
+            yield self.sample
+
+        result = replay.simulate_exit(continuous_books(), entry, self.profile)
         self.assertEqual(result["outcome"], "FUNDING_BOUNDARY")
 
     def funding_snapshot(self):
@@ -936,6 +1001,18 @@ class ReplayParityTests(unittest.TestCase):
         self.assertEqual(report["funding_capture"]["distinct_route_settlements"], 1)
         self.assertEqual(report["confirmed_cycles"], [])
         self.assertEqual(report["reasons"], {"funding_priority": 2})
+
+    def test_retained_and_unknown_captures_cannot_nominate_funding(self):
+        self.funding_snapshot()
+        rows = [dict(self.sample, capture_reason=kind, nomination_ms=99_950)
+                for kind in ("unstable_l1_nomination", "low_volume_l1_nomination",
+                             "outcome_followup", "unknown", None)]
+        report = replay.summarize(rows, self.profile)
+        self.assertEqual(report["entry_check_samples"], 0)
+        self.assertEqual(report["funding_capture"]["eligible_samples"], 0)
+        self.assertFalse(report["funding_capture"]["reasons"])
+        self.assertEqual(report["reasons"], dict(unstable_l1_nomination=1,
+                         low_volume_l1_nomination=1, outcome_followup=1, non_discovery=2))
 
     def test_funding_requires_both_schedules_correct_direction_and_sufficient_credit(self):
         self.funding_snapshot()

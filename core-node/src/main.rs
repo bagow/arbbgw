@@ -544,6 +544,52 @@ fn pair_quarantined(deadlines: &LossDeadlines, pair: &str, now: i64) -> bool {
     deadlines.get(pair).is_some_and(|&until| engine::utils::blocked_until_active(until, now))
 }
 
+fn pair_in_cooldown(ctx: &state::EngineContext, pair: &str, now: i64) -> bool {
+    ctx.pair_cooldown.get(pair)
+        .is_some_and(|until| engine::utils::blocked_until_active(*until, now))
+}
+
+enum PairBlock {
+    Quarantine,
+    Cooldown,
+}
+
+fn pair_block(
+    ctx: &state::EngineContext,
+    deadlines: &LossDeadlines,
+    pair: &str,
+    now: i64,
+) -> Option<PairBlock> {
+    // Attribute an overlap to the loss quarantine once. Both deadlines are absolute.
+    if pair_quarantined(deadlines, pair, now) {
+        Some(PairBlock::Quarantine)
+    } else if pair_in_cooldown(ctx, pair, now) {
+        Some(PairBlock::Cooldown)
+    } else {
+        None
+    }
+}
+
+/// Keep the relative rank of eligible routes before the scanner takes its
+/// bounded prefix. This runs after public snapshots and shadow recording.
+fn filter_entry_routes(
+    ranked: &mut Vec<(&shared::SpreadRow, FundingWatch, u8)>,
+    ctx: &state::EngineContext,
+    deadlines: &LossDeadlines,
+    now: i64,
+) -> (u64, u64) {
+    let (mut quarantine, mut cooldown) = (0, 0);
+    ranked.retain(|(row, _, _)| {
+        match pair_block(ctx, deadlines, &row.pair, now) {
+            Some(PairBlock::Quarantine) => quarantine += 1,
+            Some(PairBlock::Cooldown) => cooldown += 1,
+            None => return true,
+        }
+        false
+    });
+    (quarantine, cooldown)
+}
+
 /// Only public leases compete here. Owned, preflight and diagnostic routes
 /// already in `wanted` keep both books without consuming a second slot.
 fn refresh_public_warm_routes(
@@ -560,9 +606,11 @@ fn refresh_public_warm_routes(
         wanted.contains(&format!("{}:{}", row.exchange_a, row.pair))
             && wanted.contains(&format!("{}:{}", row.exchange_b, row.pair))
     };
+    let eligible = |row: &shared::SpreadRow| {
+        !covered(row) && pair_block(ctx, deadlines, &row.pair, now).is_none()
+    };
     leases.retain(|_, lease| {
-        lease.expires_ms > now && !covered(&lease.row)
-            && !pair_quarantined(deadlines, &lease.row.pair, now)
+        lease.expires_ms > now && eligible(&lease.row)
             && profiles.iter().any(|p| {
             p.is_active && p.strategy_type == "ema"
                 && !p.disabled_exchanges.contains(&lease.row.exchange_a)
@@ -592,6 +640,7 @@ fn refresh_public_warm_routes(
                 ranked.get(*worst).is_none_or(|(_, old)| {
                     *score > *old + PUBLIC_L2_REPLACEMENT_MARGIN_PCT
                 }) && !leases.contains_key(&format!("{}:{}:{}", row.exchange_a, row.exchange_b, row.pair))
+                    && eligible(row)
             });
             if let Some((row, _)) = challenger {
                 leases.remove(key);
@@ -603,7 +652,7 @@ fn refresh_public_warm_routes(
         if leases.len() >= limit {
             break;
         }
-        if !covered(row) {
+        if eligible(row) {
             retain_public_warm_route(ctx, row, now);
         }
     }
@@ -708,6 +757,7 @@ async fn main() -> Result<()> {
     };
     journal.init().await?;
     engine::managed::restore_pair_cooldowns(&journal, &engine_ctx).await?;
+    spreads::crossings::start(profiles_db.clone());
     let shadow_tx = engine::shadow::start(
         std::path::Path::new(&real_db_path).with_file_name("shadow-books.db"),
     )
@@ -948,7 +998,7 @@ async fn main() -> Result<()> {
                         let watch = funding_watch(
                             row, &real_profiles, &t_e_ctx, ts.default_fee_rate, watch_ms,
                         );
-                        if watch.probe && !pair_quarantined(&deadlines, &row.pair, watch_ms) {
+                        if watch.probe && pair_block(&t_e_ctx, &deadlines, &row.pair, watch_ms).is_none() {
                             probes.push((row, watch.score, watch.recheck));
                         }
                         if watch.near && !watch.prepare && !watch.check_fees_only {
@@ -1046,17 +1096,9 @@ async fn main() -> Result<()> {
                     }
 
 
-                    // Keep the public market view and passive recordings complete.
-                    // Exclude quarantined symbols before any scarce entry slots,
-                    // while preserving active positions and diagnostic followups.
-                    let before = ranked.len();
-                    ranked.retain(|(row, _, _)| !pair_quarantined(&deadlines, &row.pair, now_ms as i64));
-                    let removed = (before - ranked.len()) as u64;
-                    t_e_ctx.scanner_status.insert("pair_quarantine_rows".into(), removed);
-                    if removed > 0 {
-                        *t_e_ctx.scanner_status.entry("pair_quarantine_rows_total".into())
-                            .or_insert(0) += removed;
-                    }
+                    let (quarantine_rows, cooldown_rows) = filter_entry_routes(
+                        &mut ranked, &t_e_ctx, &deadlines, now_ms as i64,
+                    );
                     let spreads: Vec<_> = ranked.iter().map(|(row, _, _)| (*row).clone()).collect();
 
                     // ── UPDATE L2 WANTED SET (demand-driven subscriptions) ──
@@ -1105,12 +1147,7 @@ async fn main() -> Result<()> {
                             else {
                                 continue;
                             };
-                            let pair_cooldown = t_e_ctx
-                                .pair_cooldown
-                                .get(&row.pair)
-                                .map(|value| *value)
-                                .unwrap_or(0);
-                            if engine::utils::blocked_until_active(pair_cooldown, now_ms as i64) {
+                            if pair_in_cooldown(&t_e_ctx, &row.pair, now_ms as i64) {
                                 continue;
                             }
                             let mut fee_profile = None;
@@ -1220,23 +1257,15 @@ async fn main() -> Result<()> {
                                 let key_a = format!("{}:{}", row.exchange_a, row.pair);
                                 let key_b = format!("{}:{}", row.exchange_b, row.pair);
                                 if (wanted.contains(&key_a) && wanted.contains(&key_b))
-                                    || pair_quarantined(&deadlines, &row.pair, now_ms as i64)
+                                    || pair_block(&t_e_ctx, &deadlines, &row.pair, now_ms as i64).is_some()
                                 {
                                     return false;
                                 }
-                                let pair_cooldown = t_e_ctx
-                                    .pair_cooldown
-                                    .get(&row.pair)
-                                    .map(|value| *value)
-                                    .unwrap_or(0);
                                 [&key_a, &key_b].iter().all(|key| {
                                     t_e_ctx.specifications.contains_key(*key)
                                         && t_e_ctx.multipliers.contains_key(*key)
                                         && t_e_ctx.tick_sizes.contains_key(*key)
-                                }) && !engine::utils::blocked_until_active(
-                                    pair_cooldown,
-                                    now_ms as i64,
-                                )
+                                })
                             })
                             .filter_map(|row| {
                                 let key_a = format!("{}:{}", row.exchange_a, row.pair);
@@ -1322,12 +1351,7 @@ async fn main() -> Result<()> {
                             else {
                                 continue;
                             };
-                            let pair_cooldown = t_e_ctx
-                                .pair_cooldown
-                                .get(&row.pair)
-                                .map(|value| *value)
-                                .unwrap_or(0);
-                            if engine::utils::blocked_until_active(pair_cooldown, now_ms as i64) {
+                            if pair_in_cooldown(&t_e_ctx, &row.pair, now_ms as i64) {
                                 continue;
                             }
                             let fee_a = engine::utils::get_exchange_fee(
@@ -1504,6 +1528,16 @@ async fn main() -> Result<()> {
                         &t_e_ctx,
                         &ts,
                     );
+                    // generate_signals clears per-cycle metrics before publishing its own.
+                    for (metric, total, count) in [
+                        ("pair_quarantine_rows", "pair_quarantine_rows_total", quarantine_rows),
+                        ("pair_cooldown_rows", "pair_cooldown_rows_total", cooldown_rows),
+                    ] {
+                        t_e_ctx.scanner_status.insert(metric.into(), count);
+                        if count > 0 {
+                            *t_e_ctx.scanner_status.entry(total.into()).or_insert(0) += count;
+                        }
+                    }
                     t_e_ctx.scanner_status.insert("funding_public_probe_rows".into(), probes.len() as u64);
                     t_e_ctx.scanner_status.insert("funding_below_fee_floor_rows".into(), fee_filtered);
                     if fee_filtered > 0 {
@@ -2060,6 +2094,60 @@ mod diagnostic_l2_tests {
         assert_eq!(action(&row), Preparation::Full);
         row.spread = -0.5;
         assert_eq!(action(&row), Preparation::FeesOnly);
+    }
+
+    #[test]
+    fn cooldown_frees_the_scanner_prefix_without_reordering_or_double_counting() {
+        let ctx = state::EngineContext::default();
+        let route = |name: &str| shared::SpreadRow { pair: name.into(), ..unstable_row() };
+        let (both, cooling, next, tail) = (route("A"), route("B"), route("C"), route("D"));
+        let deadlines = LossDeadlines::from([(both.pair.clone(), 2_500)]);
+        ctx.pair_cooldown.insert(both.pair.clone(), 3_000);
+        ctx.pair_cooldown.insert(cooling.pair.clone(), 2_000);
+        let watch = FundingWatch::default();
+        let observed = vec![
+            (&both, watch, 2), (&cooling, watch, 2), (&next, watch, 1), (&tail, watch, 0),
+        ];
+        let select = |now, expected_counts| {
+            let mut ranked = observed.clone();
+            assert_eq!(filter_entry_routes(&mut ranked, &ctx, &deadlines, now), expected_counts);
+            ranked.into_iter().map(|(row, _, _)| row.pair.as_str()).collect::<Vec<_>>()
+        };
+        // A scanner limited to one row can still examine C on this tick.
+        assert_eq!(select(1_999, (1, 1)), ["C", "D"]);
+        assert_eq!(select(2_000, (1, 0)), ["B", "C", "D"]);
+        assert_eq!(select(2_500, (0, 1)), ["B", "C", "D"]);
+        assert_eq!(select(3_000, (0, 0)), ["A", "B", "C", "D"]);
+        assert_eq!(observed.len(), 4);
+    }
+
+    #[test]
+    fn cooldown_evicts_a_public_lease_but_keeps_mandatory_books() {
+        let ctx = state::EngineContext::default();
+        let held = unstable_row();
+        let next = shared::SpreadRow { pair: "NEXTUSDT".into(), ..unstable_row() };
+        let deadlines = LossDeadlines::new();
+        assert!(retain_public_warm_route(&ctx, &held, 1_000));
+        ctx.pair_cooldown.insert(held.pair.clone(), 2_000);
+        let mut wanted = std::collections::HashSet::new();
+        // A cooling pair may still be in a ranking computed before the close.
+        refresh_public_warm_routes(
+            &ctx, &deadlines, &mut wanted, &[profile()], &[(&held, 2.0), (&next, 1.0)], 1_999,
+        );
+        assert_eq!(ctx.public_l2_warm_rows.len(), 1);
+        assert!(wanted.contains("binance:NEXTUSDT") && wanted.contains("kucoin:NEXTUSDT"));
+        assert!(!wanted.contains("binance:MOVRUSDT") && !wanted.contains("kucoin:MOVRUSDT"));
+
+        let mut mandatory = std::collections::HashSet::from([
+            "binance:MOVRUSDT".to_string(), "kucoin:MOVRUSDT".to_string(),
+        ]);
+        refresh_public_warm_routes(&ctx, &deadlines, &mut mandatory, &[profile()], &[], 1_999);
+        assert!(mandatory.contains("binance:MOVRUSDT") && mandatory.contains("kucoin:MOVRUSDT"));
+        let mut released = std::collections::HashSet::new();
+        refresh_public_warm_routes(
+            &ctx, &deadlines, &mut released, &[profile()], &[(&held, 2.0)], 2_000,
+        );
+        assert!(released.contains("binance:MOVRUSDT") && released.contains("kucoin:MOVRUSDT"));
     }
 
     #[test]

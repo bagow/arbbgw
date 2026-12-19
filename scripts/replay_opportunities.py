@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Replay Binance/KuCoin EMA exits and screen funding-capture entries.
 
-This is an opportunity audit, not a fill simulator: recorded snapshots cannot
-prove queue position, order acceptance, or the price observed between samples.
+Use --diagnose-nominations-since-ms for retained nominations. Ordinary entry
+checks exclude them. A gap over 750 ms in valid exit observations leaves a
+cycle unresolved. Recorded snapshots cannot prove queue position, order
+acceptance, or the price observed between samples.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -18,6 +20,8 @@ SCALE = 100_000_000
 EXPECTED_IOC_SLIPPAGE_PER_LEG_PCT = 0.02
 FEE_TTL_MS = 3_600_000
 MAX_EXECUTION_BOOK_SKEW_MS = 400
+MAX_EXIT_GAP_MS = 750
+NOMINATION_REASONS = ("unstable_l1_nomination", "low_volume_l1_nomination")
 CONCURRENT_UPDATE_TOLERANCE_MS = 1_000
 FUNDING_WATCH_EDGE_PCT = 0.10
 FUNDING_HAIRCUT = 0.80
@@ -630,40 +634,17 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
 
 def nomination_paper_trade(entry, samples, profile, nomination_ms):
     """First confirmed paper entry per nomination, with no future price selection."""
-    last_seen = entry["recorded_ms"]
-    largest_gap = 0
-
-    def path():
-        nonlocal last_seen, largest_gap
-        for sample in samples:
-            # A matching pair and both matching venues can mark an existing
-            # position even if the original nomination vanished or flipped.
-            if (sample.get("capture_reason") is None
-                    and sample.get("nomination_ms") != nomination_ms):
-                continue
-            stamp = sample.get("recorded_ms")
-            if not isinstance(stamp, int) or stamp < last_seen:
-                continue
-            if exit_valuation(entry, sample, profile["max_book_skew_ms"]) is None:
-                continue
-            largest_gap = max(largest_gap, stamp - last_seen)
-            if largest_gap > 750:
-                # The position may already have stopped while out of view.
-                return
-            last_seen = stamp
-            yield sample
-
-    result = simulate_exit(path(), entry, {**profile, "time_stop_is_exit": False})
-    # An open mark, even a positive one, is not a closed paper trade.
-    if result["outcome"] == "UNRESOLVED":
-        result["net_usdt"] = result["net_pct"] = None
+    # Keep the legacy nomination filter. Modern records can mark the same
+    # position after discovery resumes or the quoted direction flips.
+    path = (sample for sample in samples if sample.get("capture_reason") is not None
+            or sample.get("nomination_ms") == nomination_ms)
+    result = simulate_exit(path, entry, {**profile, "time_stop_is_exit": False})
     return {
         "entry_ms": entry["recorded_ms"],
         "quantity": entry["quantity"],
         "entry_a": entry["entry_a"],
         "entry_b": entry["entry_b"],
         "entry_gross_pct": entry["gross_pct"],
-        "max_gap_ms": largest_gap,
         **result,
     }
 
@@ -678,8 +659,7 @@ def summarize_nomination_diagnostics(
         capture_reason = sample.get("capture_reason")
         spread = sample.get("spread") or {}
         if (
-            capture_reason
-            not in {"unstable_l1_nomination", "low_volume_l1_nomination"}
+            capture_reason not in NOMINATION_REASONS
             or not isinstance(nomination_ms, int)
             or nomination_ms < since_ms
         ):
@@ -974,11 +954,18 @@ def simulate_exit(samples, entry, profile):
     worst_pct = math.inf
     peak_pct = 0.0
     last = None
-    last_stamp = None
+    last_stamp = first_ms
+    max_gap_ms = 0
     for sample in samples:
         stamp = sample.get("recorded_ms")
-        if not isinstance(stamp, int) or stamp < first_ms:
+        if not isinstance(stamp, int) or stamp < last_stamp:
             continue
+        # The archive clock advances on every row. Only a valid valuation of
+        # this pair at the full size can renew coverage. A stop could have
+        # fired during a gap, even if the first price after it suggests TP.
+        max_gap_ms = max(max_gap_ms, stamp - last_stamp)
+        if max_gap_ms > MAX_EXIT_GAP_MS:
+            break
         # A late observation cannot establish an exit price at the deadline.
         if first_deadline is not None and stamp > first_deadline + 250:
             break
@@ -1012,6 +999,7 @@ def simulate_exit(samples, entry, profile):
             continue
         return {
             "outcome": outcome,
+            "max_gap_ms": max_gap_ms,
             "exit_ms": stamp,
             "net_pct": net_pct,
             "net_usdt": valuation["average"]["net_usdt"],
@@ -1019,9 +1007,11 @@ def simulate_exit(samples, entry, profile):
             "best_pct": best_pct,
             "worst_pct": worst_pct,
         }
-    if time_stop_is_exit and deadline_ms is not None and last is not None:
+    gap = max_gap_ms > MAX_EXIT_GAP_MS
+    if not gap and time_stop_is_exit and deadline_ms is not None and last is not None:
         return {
             "outcome": "TIME_STOP",
+            "max_gap_ms": max_gap_ms,
             "exit_ms": last_stamp,
             "net_pct": last["average"]["net_pct"],
             "net_usdt": last["average"]["net_usdt"],
@@ -1030,9 +1020,11 @@ def simulate_exit(samples, entry, profile):
         }
     return {
         "outcome": "UNRESOLVED",
+        "unresolved_reason": "observation_gap" if gap else "no_exit",
+        "max_gap_ms": max_gap_ms,
         "exit_ms": None,
-        "net_pct": None if last is None else last["average"]["net_pct"],
-        "net_usdt": None if last is None else last["average"]["net_usdt"],
+        "net_pct": None,
+        "net_usdt": None,
         "best_pct": None if not math.isfinite(best_pct) else best_pct,
         "worst_pct": None if not math.isfinite(worst_pct) else worst_pct,
     }
@@ -1063,10 +1055,13 @@ def new_replay_state():
 
 
 def observe_sample(sample, profile, state):
-    if sample.get("capture_reason") == "outcome_followup":
-        # A retained quote can mark a previously opened position. It cannot
-        # create a candidate or interrupt a fresh confirmation sequence.
-        state["reasons"]["outcome_followup"] += 1
+    capture = sample.get("capture_reason")
+    legacy = capture is None and sample.get("nomination_ms") is None
+    if capture != "discovery" and not legacy:
+        # A retained L1 nomination must neither create a new EMA or funding
+        # entry nor reset confirmation. Its L2 can still value an open trade.
+        reason = capture if capture in NOMINATION_REASONS or capture == "outcome_followup" else "non_discovery"
+        state["reasons"][reason] += 1
         return
     funding, funding_reason = evaluate_funding(sample, profile)
     state["funding_reasons"][funding_reason] += 1
@@ -1144,6 +1139,7 @@ def summarize_evaluated(
     sequential_counts = Counter(cycle["outcome"] for cycle in sequential)
     return {
         "samples": sample_count,
+        "entry_check_samples": sum(state["funding_reasons"].values()),
         "legacy_book_samples": legacy_book_samples,
         "reasons": dict(state["reasons"]),
         "funding_capture": {
@@ -1161,12 +1157,13 @@ def summarize_evaluated(
         "effective_profile": profile,
         "fee_overrides": profile.get("fee_overrides") or {},
         "limitations": [
+            "Entry checks cover discovery and unlabelled legacy rows without a nomination. Other capture types appear in reasons and can supply exit books.",
             "Rejection counts include unrequested cached books. Use the demand-aware shadow audit for feed quality.",
             "Recorded snapshots cannot prove fills, queue position, or prices between samples.",
             "Older books without received_ms use exchange event times for skew. Their local freshness cannot be established.",
             "Funding counts cover instantaneous entry economics. They exclude confirmation, orders and realized payments. Only EMA entries have simulated exits.",
             "Snapshots omit account preflight, listing age, L1 emergency exits and some settlement deadlines.",
-            "Windows are independent. UNRESOLVED means no exit was established.",
+            "Windows are independent. UNRESOLVED has null PnL. Observation gaps over 750 ms end the exit scan.",
             "Confirmation resets after a gap over 250 ms between eligible observations.",
         ],
     }
@@ -1352,7 +1349,7 @@ def main():
     parser.add_argument(
         "--time-stop-is-exit",
         action="store_true",
-        help="estimate TIME_STOP from the last mark when no deadline observation is available",
+        help="estimate TIME_STOP from the last mark unless a gap over 750 ms was observed",
     )
     parser.add_argument(
         "--binance-fee",
@@ -1424,6 +1421,7 @@ def main():
                     "The nominated structural/volume gate and fee-timestamp gate are intentionally bypassed for diagnosis.",
                     "Paper trades assume full VWAP fills at the first confirmed opportunity with the frozen nomination baseline.",
                     "Private readiness and funding blackout are unverified. Missing quotes can hide earlier exits.",
+                    "Observation gaps over 750 ms end the exit scan with UNRESOLVED and null PnL.",
                     "Each nomination is independent. These estimates are excluded from realized PnL.",
                 ],
             }

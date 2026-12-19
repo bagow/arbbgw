@@ -527,6 +527,35 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(a.snapshot()["execution"][0]["quantity"], 1)
         self.assertFalse(a.forward.open)
 
+    def test_missing_history_is_distinct_from_missing_directional_coverage(self):
+        a = watch.Analysis()
+        for row, verified, covered in zip(self.samples, [False, True, True], [False, False, True]):
+            row.update(capture_reason="discovery")
+            row["spread"].update(structural_verified=verified, has_structural_spread=covered,
+                                 structural_min=0.1, structural_max=0.0)
+            a.sample(row, self.profile)
+        self.assertEqual(a.counters["l1/unstable"], 3)
+        for k in ("unverified", "direction", "invalid_range"):
+            self.assertEqual(a.counters["history/" + k], 1)
+
+    def test_diagnostics_cannot_displace_profile_pairs_from_their_ranking(self):
+        a = watch.Analysis()
+        for i in range(17):
+            a.pairs[(f"D{i}USDT", "diagnostic_intra_spread")] = 100 + i
+            a.pairs[(f"P{i}USDT", "book_skew")] = 1 + i
+        snapshot = a.snapshot()
+        self.assertEqual(len(snapshot["reasons"]), 16)
+        self.assertTrue(all(r["reason"] == "diagnostic_intra_spread" for r in snapshot["reasons"]))
+        self.assertEqual(snapshot["profile_reasons"], [
+            dict(pair=f"P{i}USDT", reason="book_skew", count=i + 1) for i in range(16, 0, -1)])
+        ledger = dict(verified_count=0, wins=0, losses=0, unresolved_count=0, net_usdt=0.0, trades=[])
+        text = watch.render(dict(ledger=ledger, profile_id="test", started_ms=1, as_of_ms=2,
+                                 after_id=77, goal_met=False, analysis=snapshot))
+        profile, diagnostics = text.split("### Diagnostic observations")
+        self.assertIn("P16USDT | book_skew | 17", profile)
+        self.assertNotIn("D16USDT", profile)
+        self.assertIn("D16USDT | diagnostic_intra_spread | 116", diagnostics)
+
     def test_book_rejections_distinguish_requested_and_retained_depth(self):
         for first, second, requested, expected in (
                 (True, True, True, "both"), (True, False, True, "binance"),
