@@ -183,6 +183,7 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(a.forward.open)
         a.sample(self.samples[5], self.profile)
         self.assertEqual(len(a.forward.open), 1)
+        a.sample(self.samples[6], self.profile)
         row = self.samples[-1]
         row["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
         a.sample(row, self.profile)
@@ -211,6 +212,7 @@ class MonitorTests(unittest.TestCase):
                         sp["askA"], sp["askB"] = sp["askB"], sp["askA"]
                 for row in rows[:6]:
                     analysis.sample(row, self.profile)
+                analysis.sample(rows[6], self.profile)
                 analysis.sample(rows[-1], self.profile)
                 analysis.sample(self.next_books(rows[-1]), self.profile)
                 trade, = analysis.forward.closed
@@ -225,6 +227,7 @@ class MonitorTests(unittest.TestCase):
         a = watch.Analysis()
         for row in self.samples[:6]:
             a.sample(row, self.profile)
+        a.sample(self.samples[6], self.profile)
         row = self.samples[-1]
         row["recorded_ms"] += 2000
         row["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
@@ -237,6 +240,7 @@ class MonitorTests(unittest.TestCase):
         a = watch.Analysis()
         for row in self.samples[:6]:
             a.sample(row, self.profile)
+        a.sample(self.samples[6], self.profile)
         row = self.samples[-1]
         row["capture_reason"] = "outcome_followup"
         row["spread"] = {k: row["spread"][k] for k in ("pair", "exchangeA", "exchangeB")}
@@ -373,6 +377,55 @@ class MonitorTests(unittest.TestCase):
                     self.assertNotIn("ONE_SIDED", totals)
                     self.assertEqual(totals["wins"], 0)
 
+    def test_old_exchange_event_received_after_signal_cannot_confirm_any_lane(self):
+        for offset in (-1, 0):
+            with self.subTest(offset=offset):
+                a = self.next_quote_analysis()
+                decision = self.samples[5]["recorded_ms"]
+                for tick in (6, 7):
+                    row = copy.deepcopy(self.samples[tick])
+                    row["book_a"]["updated_ms"] = decision + offset
+                    a.sample(row, self.profile)
+                a.forward.advance(decision + 251)
+                for lane in ("ema_next", "tight_next", "no_persistence"):
+                    totals = a.forward.totals[lane]
+                    self.assertEqual(totals["NO_ENTRY_QUOTE"], 1)
+                    self.assertEqual(totals["wins"], 0)
+
+    def test_late_packet_does_not_replace_first_post_decision_update(self):
+        a = self.next_quote_analysis()
+        first = copy.deepcopy(self.samples[6])
+        first["book_a"]["updated_ms"] = self.samples[5]["recorded_ms"] - 1
+        a.sample(first, self.profile)
+        self.assertTrue(a.forward.open["ema_next", "TESTUSDT"]["pending_fill"])
+        miss = copy.deepcopy(self.samples[7])
+        miss["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+        a.sample(miss, self.profile)
+        for lane in ("ema_next", "tight_next", "no_persistence"):
+            self.assertEqual(a.forward.totals[lane]["ONE_SIDED"], 1)
+
+    def test_pre_decision_exit_packet_or_future_clock_cannot_confirm_profit(self):
+        for kind in ("queued", "future_exchange", "future_receipt"):
+            with self.subTest(kind=kind):
+                a = self.next_quote_analysis()
+                a.sample(self.samples[6], self.profile)
+                target = copy.deepcopy(self.samples[7])
+                target["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+                a.sample(target, self.profile)
+                follow = self.next_books(target)
+                if kind == "queued":
+                    follow["book_a"]["updated_ms"] = target["recorded_ms"] - 1
+                else:
+                    clock = "updated_ms" if kind == "future_exchange" else "received_ms"
+                    follow["book_a"][clock] = follow["recorded_ms"] + 1
+                a.sample(follow, self.profile)
+                a.forward.advance(target["recorded_ms"] + 251)
+                for lane in ("ema_next", "tight_next", "no_persistence"):
+                    totals = a.forward.totals[lane]
+                    self.assertEqual(totals["NO_EXIT_QUOTE"], 1)
+                    self.assertEqual(totals["wins"], 0)
+                    self.assertEqual(totals["net_usdt"], 0)
+
     def test_first_update_per_venue_is_binding_even_if_price_improves(self):
         a = self.next_quote_analysis()
         first = copy.deepcopy(self.samples[6])
@@ -433,13 +486,23 @@ class MonitorTests(unittest.TestCase):
             self.assertFalse(a.forward.open)
             self.assertFalse(a.forward.closed)
 
-    def test_late_quote_cannot_turn_missed_exit_into_a_profit(self):
+    def test_first_post_signal_fill_inside_deadline_grace_is_still_time_stopped(self):
         a = watch.Analysis()
         self.profile.update(max_holding_time_ms=50)
+        for row in self.samples[:7]:
+            a.sample(row, self.profile)
+        trade, = a.forward.closed
+        self.assertEqual(trade["outcome"], "TIME_STOP")
+        self.assertLess(trade["net_usdt"], 0)
+
+    def test_late_quote_cannot_turn_missed_exit_into_a_profit(self):
+        a = watch.Analysis()
+        self.profile.update(max_holding_time_ms=150)
         for row in self.samples[:6]:
             a.sample(row, self.profile)
+        a.sample(self.samples[6], self.profile)
         row = self.samples[-1]
-        row["recorded_ms"] += 150
+        row["recorded_ms"] += 250
         row["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
         a.sample(row, self.profile)
         trade, = a.forward.closed

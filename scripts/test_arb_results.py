@@ -26,6 +26,7 @@ class ResultsTests(unittest.TestCase):
         report = results.render(self.state, self.state["as_of_ms"])
         self.assertIn("Проверку не прошёл только KuCoin | 3", report)
         self.assertIn("хотя бы один из стаканов | 2", report)
+        self.assertIn("до его обновления в текущем цикле", report)
         err = results.subprocess.CalledProcessError
         ok = results.subprocess.CompletedProcess([], 0, stdout=b"{}")
         with patch.dict(results.os.environ, ARB_OBSERVER_HOST="192.0.2.1"), patch.object(
@@ -57,6 +58,24 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("время расчёта не подходит для входа | 24", report)
         self.assertIn("разница ставок в выбранном направлении ниже порога | 3", report)
         self.assertIn("время стаканов расходится | 1", report)
+
+    def test_signed_convergence_for_balanced_verified_pairs_and_overlapping_rejections(self):
+        row = dict(id=14, pair="EXAMPLEUSDT", entry_time=1700000000000, exit_time=1700000001000,
+                   status="CLOSED", close_reason="TP", verified=True, balanced=True,
+                   opened_qty_a=3, entry_price_a=2, net_usdt=0.018, gross_pnl=0.024,
+                   commission_cost=0.012, funding_cost=-0.006)
+        self.state["ledger"].update(trades=[
+            row, dict(row, id=15, gross_pnl=-0.006, funding_cost=0, net_usdt=-0.018),
+            dict(row, id=16, verified=False), dict(row, id=17, balanced=False),
+        ])
+        self.state["analysis"]["counts"]["l1/unstable"] = 37
+        report = results.render(self.state, self.state["as_of_ms"])
+        table = report.split("### Покрыло ли сужение спреда расходы")[1].split("## Проверка входов")[0]
+        self.assertIn("14 | +40.00 | 20.00 | -10.00 | +30.00", table)
+        self.assertIn("15 | -10.00 | 20.00 | 0.00 | -30.00", table)
+        self.assertNotIn("| 16 |", table)
+        self.assertNotIn("| 17 |", table)
+        self.assertIn("Для 37 обычных снимков", report)
 
     def test_paper_only_then_first_and_final_real_alert_once(self):
         with patch.object(results, "fetch", return_value=self.state), patch.object(results, "notify") as alert:

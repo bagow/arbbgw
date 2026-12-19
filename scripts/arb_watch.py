@@ -103,7 +103,7 @@ def trial_event(sample, config):
 
 
 def check_next_quote(entry, sample, config, first=None):
-    """Keep the first new depth quote on each venue within the same 250 ms window."""
+    """Use the first post-decision quote on each venue, by both clocks."""
     books = replay.books_for_route(sample, entry["route"])
     now = sample["recorded_ms"]
     elapsed = now - entry["recorded_ms"]
@@ -117,16 +117,21 @@ def check_next_quote(entry, sample, config, first=None):
         received, updated = book.get("received_ms"), book.get("updated_ms")
         if not isinstance(received, int) or not isinstance(updated, int):
             return "NO_ENTRY_QUOTE"
+        # A packet queued before the decision can arrive afterwards. Its
+        # receipt alone cannot establish that the IOC limit survived.
+        # Ambiguous future timestamps cannot confirm paper execution either.
+        if max(updated, received) > now:
+            return "NO_ENTRY_QUOTE"
         if leg in first:
             # A rolled-back quote cannot price an exit on the confirming row.
             if received < first[leg][0] or updated < first[leg][1]:
                 return "NO_ENTRY_QUOTE"
             continue
-        if (received <= entry["recorded_ms"]
+        if (min(received, updated) <= entry["recorded_ms"]
                 or received <= entry.get("book_" + leg + "_received_ms", 0)
                 or updated <= entry["book_" + leg + "_updated_ms"]):
             continue
-        if received > entry["recorded_ms"] + 250 or not replay.valid_book(book, now):
+        if not replay.valid_book(book, now):
             return "NO_ENTRY_QUOTE"
         cap = entry["entry_" + leg]
         quote = replay.quote(book["asks" if side else "bids"], entry["quantity"], side)
@@ -332,7 +337,7 @@ class Forward:
             else:
                 self.close(key, now, outcome, net)
 
-    def consider(self, lane, sample, event, config, *, next_quote=False):
+    def consider(self, lane, sample, event, config):
         sp = sample["spread"]
         key = lane, sp["pair"]
         route = key + (sp["direction"], sample.get("nomination_ms"))
@@ -358,17 +363,16 @@ class Forward:
         entry = dict(confirmed, entry_a=confirmed["ioc_limit_a"], entry_b=confirmed["ioc_limit_b"])
         if lane.endswith("_recent") and not self.history.supports(entry, config):
             return
-        if next_quote:
-            for leg in "ab":
-                received = sample["book_" + leg].get("received_ms")
-                if not received:
-                    return
-                entry["book_" + leg + "_received_ms"] = received
+        for leg in "ab":
+            received = sample["book_" + leg].get("received_ms")
+            if not received:
+                return
+            entry["book_" + leg + "_received_ms"] = received
         deadline = now + (config["max_holding_time_ms"] or 3_600_000)
         if entry.get("funding_deadline_ms"):
             deadline = min(deadline, entry["funding_deadline_ms"])
         self.open[key] = dict(entry=entry, config=config, last=now, peak=0.0, deadline=deadline,
-                              pending_fill=next_quote, first_quotes={})
+                              pending_fill=True, first_quotes={})
 
 
 class Analysis:
@@ -411,9 +415,9 @@ class Analysis:
                 event, reason = trial_event(quote, model)
                 self.counters[name + "/" + reason] += 1
             if event is not None or self.forward.pending:
-                self.forward.consider(name, row, event, model, next_quote=True)
-                self.forward.consider(name + "_converging", row, event, model, next_quote=True)
-                self.forward.consider(name + "_recent", row, event, model, next_quote=True)
+                self.forward.consider(name, row, event, model)
+                self.forward.consider(name + "_converging", row, event, model)
+                self.forward.consider(name + "_recent", row, event, model)
 
     def economics(self, row, config):
         """Check the price hurdle independently of fee refresh and L2 availability."""
@@ -526,7 +530,7 @@ class Analysis:
                     cause = ("both" if len(invalid) == 2 else invalid[0] if invalid else "clock")
                 self.counters["invalid_book/" + cause] += 1
             self.pairs[(name, reason)] += 1
-            self.forward.consider("profile", row, event, config, next_quote=True)
+            self.forward.consider("profile", row, event, config)
         # Keep the alternate model separate even when both accept the same sample.
         event, reason = trial_event(row, config)
         self.counters["paper/" + reason] += 1
