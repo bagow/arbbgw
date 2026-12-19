@@ -656,6 +656,7 @@ async fn main() -> Result<()> {
         db: real_db.clone(),
     };
     journal.init().await?;
+    engine::managed::restore_pair_cooldowns(&journal, &engine_ctx).await?;
     let shadow_tx = engine::shadow::start(
         std::path::Path::new(&real_db_path).with_file_name("shadow-books.db"),
     )

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
@@ -7,15 +8,84 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use dashmap::DashMap;
 
-// Global cache for order execution results: OrderId -> (Price, Fee, Size, Status)
+// Order identity comes from the signed order response.
 pub static KUCOIN_ORDER_CACHE: OnceLock<Arc<DashMap<String, KucoinOrderState>>> = OnceLock::new();
 
-#[derive(Clone, Debug)]
-pub struct KucoinOrderState {
-    pub filled_size: f64,
-    pub deal_value: f64,
-    pub fee: f64,
-    pub status: String,
+#[derive(Debug)]
+pub enum KucoinOrderState {
+    // tradeId -> (contracts, execution price)
+    Collecting(HashMap<String, (u64, f64)>),
+    Filled { contracts: u64, average_price: f64 },
+    Lookup,
+}
+
+impl Default for KucoinOrderState {
+    fn default() -> Self {
+        Self::Collecting(HashMap::new())
+    }
+}
+
+impl KucoinOrderState {
+    // https://www.kucoin.com/docs-new/3470090w0
+    // A final match can itself be done. A separate filled event supplies
+    // cumulative size but its price is the order price, not a match price.
+    pub(super) fn record(&mut self, data: &Value) {
+        use crate::engine::orders::{identity, number};
+        let Self::Collecting(matches) = self else {
+            return;
+        };
+        let kind = data["type"].as_str().unwrap_or_default();
+        let done = data["status"].as_str() == Some("done");
+        let size = |key| identity(data, key)?.parse::<u64>().ok().filter(|n| *n > 0);
+        if kind == "match" {
+            let (Some(id), Some(qty), Some(price)) = (
+                identity(data, "tradeId").filter(|id| !id.is_empty()),
+                size("matchSize"),
+                number(data, "matchPrice").ok().filter(|p| *p > 0.0),
+            ) else {
+                *self = Self::Lookup;
+                return;
+            };
+            if matches
+                .insert(id, (qty, price))
+                .is_some_and(|old| old != (qty, price))
+            {
+                *self = Self::Lookup;
+                return;
+            }
+        }
+        if !done && !matches!(kind, "filled" | "canceled") {
+            return;
+        }
+        // A missed match, cancel or malformed terminal event must be resolved
+        // by orderId. Never infer a zero fill from an empty local cache.
+        let fills = std::mem::take(matches);
+        *self = Self::Lookup;
+        if !done || !matches!(kind, "filled" | "match") {
+            return;
+        }
+        let Some(expected) = size("filledSize") else {
+            return;
+        };
+        if data.get("size").is_some() && size("size") != Some(expected) {
+            return;
+        }
+        let mut contracts = 0_u64;
+        let mut weighted_price = 0.0;
+        for (qty, price) in fills.into_values() {
+            let Some(total) = contracts.checked_add(qty) else {
+                return;
+            };
+            contracts = total;
+            weighted_price += qty as f64 * price;
+        }
+        if contracts == expected && weighted_price.is_finite() && weighted_price > 0.0 {
+            *self = Self::Filled {
+                contracts,
+                average_price: weighted_price / contracts as f64,
+            };
+        }
+    }
 }
 
 pub fn get_order_cache() -> Arc<DashMap<String, KucoinOrderState>> {
@@ -126,43 +196,10 @@ async fn kucoin_private_ws_loop(api_key: String, api_secret: String, passphrase:
                                     let subject = val["subject"].as_str().unwrap_or("");
                                     if subject == "orderChange" {
                                         let data = &val["data"];
-                                        let status = data["status"].as_str().unwrap_or(""); // "open", "match", "done"
-                                        let order_id = data["orderId"].as_str().unwrap_or("");
-                                        
-                                        if !order_id.is_empty() {
-                                            let mut state = cache.entry(order_id.to_string()).or_insert(KucoinOrderState {
-                                                filled_size: 0.0,
-                                                deal_value: 0.0,
-                                                fee: 0.0,
-                                                status: "open".to_string(),
-                                            });
-                                            
-                                            state.status = status.to_string();
-                                            
-                                            // Cumulative updates
-                                            if let Some(match_size) = data["matchSize"].as_f64().or_else(|| data["matchSize"].as_str().and_then(|s| s.parse().ok())) {
-                                                state.filled_size += match_size;
-                                            }
-                                            if let Some(match_price) = data["matchPrice"].as_f64().or_else(|| data["matchPrice"].as_str().and_then(|s| s.parse().ok())) {
-                                                if let Some(match_size) = data["matchSize"].as_f64().or_else(|| data["matchSize"].as_str().and_then(|s| s.parse().ok())) {
-                                                    state.deal_value += match_price * match_size;
-                                                    tracing::info!(
-                                                        "[kucoin_ws_private] 📊 Fill oid={} status={} matchPrice={:.8} matchSize={:.4} cum_deal_value={:.8} cum_filled_size={:.4} cum_price={:.8}",
-                                                        order_id, status, match_price, match_size,
-                                                        state.deal_value, state.filled_size,
-                                                        if state.filled_size > 0.0 { state.deal_value / state.filled_size } else { 0.0 }
-                                                    );
-                                                }
-                                            }
-                                            if let Some(fee) = data["fee"].as_f64().or_else(|| data["fee"].as_str().and_then(|s| s.parse().ok())) {
-                                                state.fee += fee; // KuCoin fees can be negative (maker rebate)
-                                            }
-                                            
-                                            // Handle "done" messages which might carry final fill state
-                                            if status == "done" || data["type"].as_str() == Some("filled") || data["type"].as_str() == Some("canceled") {
-                                                state.status = "done".to_string();
-                                                tracing::debug!("[kucoin_ws_private] Order {} is done (filled: {}, fee: {})", order_id, state.filled_size, state.fee);
-                                            }
+                                        if let Some(id) = crate::engine::orders::identity(data, "orderId")
+                                            .filter(|id| !id.is_empty())
+                                        {
+                                            cache.entry(id).or_default().record(data);
                                         }
                                     }
                                 } else if val["type"].as_str() == Some("welcome") {

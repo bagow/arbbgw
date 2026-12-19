@@ -16,6 +16,7 @@ const MAX_HISTORY_GAP_SECS: f64 = 1_800.0;
 #[derive(Clone, Copy)]
 struct Premium {
     ema: f64,
+    first: f64,
     max: f64,
     min: f64,
     last_nonpositive: Option<f64>,
@@ -28,6 +29,7 @@ impl Premium {
     fn new(value: f64, stamp: f64) -> Self {
         Self {
             ema: value,
+            first: value,
             max: value,
             min: value,
             last_nonpositive: (value <= 0.0).then_some(stamp),
@@ -54,8 +56,16 @@ impl Premium {
         );
     }
 
-    fn merge_live(&mut self, live: Self, alpha: f64) {
-        self.ema += alpha * (live.ema - self.ema);
+    fn merge_live(&mut self, live: Self, decay: f64, disjoint: bool) {
+        if disjoint {
+            // Replace the live seed's residual contribution, preserving all
+            // later ticks at the weights already applied by observe().
+            self.ema = live.ema + decay * (self.ema - live.first);
+        } else {
+            // Overlapping history cannot isolate the live suffix. Keep the
+            // existing blend for this case, including a history-only seed.
+            self.ema += (1.0 - decay) * (live.ema - self.ema);
+        }
         self.max = self.max.max(live.max);
         self.min = self.min.min(live.min);
         if let Some(stamp) = live.last_nonpositive {
@@ -78,6 +88,7 @@ impl Premium {
 struct EmaEntry {
     premium_12: Premium,
     premium_21: Premium,
+    seed_weight: f64,
     observed_since: f64,
     last_ts: f64,
     sigma_last_ts: f64,
@@ -88,6 +99,7 @@ impl EmaEntry {
         Self {
             premium_12: Premium::new(p12, stamp),
             premium_21: Premium::new(p21, stamp),
+            seed_weight: 1.0,
             observed_since: stamp,
             last_ts: stamp,
             sigma_last_ts: stamp,
@@ -104,6 +116,8 @@ impl EmaEntry {
             0.0
         };
         let sigma_dt = stamp - self.sigma_last_ts;
+        // Keep the actual decay even if tau changes during background warmup.
+        self.seed_weight *= 1.0 - alpha;
         self.premium_12.observe(p12, stamp, alpha, sigma_dt, tau);
         self.premium_21.observe(p21, stamp, alpha, sigma_dt, tau);
         if sigma_dt >= SIGMA_MIN_DT_SECS && valid_tau {
@@ -113,9 +127,15 @@ impl EmaEntry {
     }
 
     fn merge_live(&mut self, live: Self, tau: f64) {
-        let alpha = 1.0 - (-(live.last_ts - self.last_ts).max(0.0) / tau).exp();
-        self.premium_12.merge_live(live.premium_12, alpha);
-        self.premium_21.merge_live(live.premium_21, alpha);
+        let gap = live.observed_since - self.last_ts;
+        let disjoint = gap >= 0.0;
+        let decay = if disjoint {
+            (-gap / tau).exp() * live.seed_weight
+        } else {
+            (-(live.last_ts - self.last_ts).max(0.0) / tau).exp()
+        };
+        self.premium_12.merge_live(live.premium_12, decay, disjoint);
+        self.premium_21.merge_live(live.premium_21, decay, disjoint);
         if live.sigma_last_ts > self.sigma_last_ts {
             self.premium_12.last_x = live.premium_12.last_x;
             self.premium_21.last_x = live.premium_21.last_x;
@@ -747,7 +767,10 @@ pub fn warmup_ema_from_premiums(
         historical.premium_21.ema = warm_21;
 
         let mut slot = ema_map.entry(key.clone()).or_insert(historical);
-        if historically_verified.contains(&key) {
+        // The live feed may have restarted while this history was processed.
+        if historically_verified.contains(&key)
+            || slot.observed_since - historical.last_ts > MAX_HISTORY_GAP_SECS
+        {
             continue;
         }
         historical.merge_live(*slot, ts.ema_tau_secs);
@@ -932,6 +955,66 @@ mod quality_tests {
         assert!(funding.structural_max < 0.0);
         assert!(price.structural_spread > funding.structural_spread);
         assert!(price.spread_sigma_pct > funding.spread_sigma_pct);
+    }
+
+    #[test]
+    fn delayed_warmup_matches_observing_each_live_tick_after_history() {
+        let tau = 86_400.0;
+        for gap in [0.0, 60.0, 890.0] {
+            let mut merged = EmaEntry::new(1_000.0, 0.8, -0.79);
+            let mut replayed = merged;
+            let start = merged.last_ts + gap;
+            let mut live = EmaEntry::new(start, 0.6, -0.59);
+            replayed.observe(start, 0.6, -0.59, tau);
+            for (elapsed, a, b, tick_tau) in [
+                (15.0, 1.8, -1.77, tau),
+                (180.0, 1.9, -1.86, 3_600.0),
+                (900.0, 1.7, -1.67, tau),
+            ] {
+                live.observe(start + elapsed, a, b, tick_tau);
+                replayed.observe(start + elapsed, a, b, tick_tau);
+            }
+            merged.merge_live(live, tau);
+            assert!((merged.premium_12.ema - replayed.premium_12.ema).abs() < 1e-12);
+            assert!((merged.premium_21.ema - replayed.premium_21.ema).abs() < 1e-12);
+            assert_eq!(merged.last_ts, replayed.last_ts);
+        }
+    }
+
+    #[test]
+    fn overlapping_warmup_preserves_the_blend_and_live_crossing() {
+        let tau = 86_400.0;
+        let mut history = EmaEntry::new(900.0, 0.8, -0.79);
+        history.observe(1_000.0, 0.8, -0.79, tau);
+        let mut live = EmaEntry::new(950.0, -0.1, 0.1);
+        live.observe(1_100.0, 1.9, -1.86, tau);
+        let alpha = 1.0 - (-100.0 / tau).exp();
+        let expected = 0.8 + alpha * (live.premium_12.ema - 0.8);
+        history.merge_live(live, tau);
+        assert!((history.premium_12.ema - expected).abs() < 1e-12);
+        assert_eq!(history.premium_12.last_nonpositive, Some(950.0));
+        assert_eq!(history.premium_21.last_nonpositive, Some(1_100.0));
+    }
+
+    #[test]
+    fn warmup_cannot_verify_a_gap_inside_history_or_before_live() {
+        let pair = "TESTMERGEGAPUSDT";
+        let key = format!("{pair}|binance|kucoin");
+        let ts = TechnicalSettings::default();
+        let history = positive_history(pair, 96);
+        let mut missing = history.clone();
+        missing.drain(30..32);
+        assert_eq!(warmup_ema_from_premiums(&missing, &ts), 0);
+
+        // Simulate a live restart after the initial history-age check.
+        let start = history.last().unwrap().0 + MAX_HISTORY_GAP_SECS + 1.0;
+        let map = STRUCTURAL_EMA.get_or_init(DashMap::new);
+        map.insert(key.clone(), EmaEntry::new(start, 1.0, -1.0));
+        assert_eq!(warmup_ema_from_premiums(&history, &ts), 0);
+        assert_eq!(map.get(&key).unwrap().observed_since, start);
+        assert!(!VERIFIED_KEYS.get().unwrap().contains(&key));
+        assert!(!HISTORICALLY_VERIFIED_KEYS.get().unwrap().contains(&key));
+        map.remove(&key);
     }
 
     #[test]

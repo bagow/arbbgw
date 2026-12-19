@@ -283,11 +283,10 @@ impl ExchangeConnector for KucoinConnector {
             .ok_or("KuCoin accepted managed order without order id")?;
         let cache = super::ws_kucoin_private::get_order_cache();
         for _ in 0..15 {
-            if let Some(state) = cache.get(&order_id).map(|state| state.clone()) {
-                if let Some(observation) = managed_kucoin_ws_observation(&order_id, &state, r)? {
-                    cache.remove(&order_id);
-                    return Ok(observation);
-                }
+            if let Some((_, state)) = cache.remove_if(&order_id, |_, state| {
+                !matches!(state, super::ws_kucoin_private::KucoinOrderState::Collecting(_))
+            }) {
+                return Ok(managed_kucoin_ws_observation(&order_id, &state, r));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -673,52 +672,32 @@ fn managed_kucoin_ws_observation(
     order_id: &str,
     state: &super::ws_kucoin_private::KucoinOrderState,
     request: &crate::engine::orders::OrderRequest,
-) -> Result<Option<crate::engine::orders::OrderObservation>, String> {
-    use crate::engine::orders::{OrderObservation, OrderState};
-    if state.status != "done" {
-        return Ok(None);
-    }
-    if !state.filled_size.is_finite()
-        || !state.deal_value.is_finite()
-        || !state.fee.is_finite()
-        || state.filled_size < 0.0
-        || state.deal_value < 0.0
-    {
-        return Err("Invalid KuCoin private-WS execution report".into());
-    }
-    let quantity = state.filled_size * request.multiplier;
-    if quantity > request.quantity + request.quantity * 1e-8 {
-        return Err("KuCoin private-WS fill exceeds requested quantity".into());
-    }
-    let average_price = if quantity > 0.0 {
-        if state.deal_value <= 0.0 {
-            return Err("KuCoin private-WS fill has no value".into());
-        }
-        Some(state.deal_value / state.filled_size)
-    } else {
-        None
+) -> crate::engine::orders::OrderObservation {
+    use super::ws_kucoin_private::KucoinOrderState;
+    use crate::engine::orders::{contract_count_is_integral, OrderObservation, OrderState};
+    let pending = || OrderObservation::pending(Some(order_id.to_string()));
+    let KucoinOrderState::Filled { contracts, average_price } = *state else {
+        return pending();
     };
+    // Compare in whole contracts, exactly as submitted. A relative tolerance
+    // on base quantity alone can hide a missing contract on large orders.
+    let requested = request.quantity / request.multiplier;
+    if !contract_count_is_integral(requested) || contracts != requested.round() as u64 {
+        return pending();
+    }
     let observation = OrderObservation {
         order_id: Some(order_id.to_string()),
-        state: if quantity + request.quantity * 1e-8 >= request.quantity {
-            OrderState::Filled
-        } else {
-            OrderState::Cancelled
-        },
-        filled_quantity: quantity,
-        average_price,
-        // A zero in the WS cache can mean the fee event has not arrived. Keep
-        // it unknown so the PnL path reserves the configured taker fee.
-        fee: if quantity == 0.0 {
-            Some(0.0)
-        } else if state.fee != 0.0 {
-            Some(state.fee.abs())
-        } else {
-            None
-        },
+        state: OrderState::Filled,
+        filled_quantity: request.quantity,
+        average_price: Some(average_price),
+        // The private match stream identifies the fee type but does not prove
+        // the complete USDT charge. Reserve until the order ledger confirms it.
+        fee: None,
     };
-    observation.validate(request)?;
-    Ok(Some(observation))
+    if observation.validate(request).is_err() {
+        return pending();
+    }
+    observation
 }
 
 fn parse_managed_kucoin(
@@ -879,37 +858,141 @@ mod managed_ws_tests {
         }
     }
 
+    fn matched(id: &str, qty: u64, price: &str) -> Value {
+        json!({
+            "type": "match", "status": "match", "tradeId": id,
+            "matchSize": qty.to_string(), "matchPrice": price
+        })
+    }
+
+    fn filled(qty: u64) -> Value {
+        json!({
+            "status": "done", "type": "filled", "filledSize": qty.to_string(),
+            "size": qty.to_string(), "price": "0.13"
+        })
+    }
+
+    fn assert_pending(state: &KucoinOrderState, request: &OrderRequest) {
+        let o = managed_kucoin_ws_observation("order-1", state, request);
+        assert_eq!(o.state, OrderState::Submitted);
+        assert_eq!(o.order_id.as_deref(), Some("order-1"));
+        assert_eq!(o.fee, None);
+        assert_eq!(o.average_price, None);
+    }
+
     #[test]
     fn private_ws_done_report_can_complete_managed_fill_without_rest_lookup() {
-        let state = KucoinOrderState {
-            filled_size: 47.0,
-            deal_value: 5.98592,
-            fee: 0.003591552,
-            status: "done".into(),
-        };
-        let observation = managed_kucoin_ws_observation("order-1", &state, &request())
-            .unwrap()
-            .unwrap();
+        let mut state = KucoinOrderState::default();
+        let mut event = matched("t1", 47, "0.12736");
+        event["status"] = json!("done");
+        event["filledSize"] = json!("47");
+        state.record(&event);
+        let observation = managed_kucoin_ws_observation("order-1", &state, &request());
         assert_eq!(observation.state, OrderState::Filled);
         assert_eq!(observation.filled_quantity, 47.0);
         assert!((observation.average_price.unwrap() - 0.12736).abs() < 1e-12);
-        assert_eq!(observation.fee, Some(0.003591552));
+        assert_eq!(observation.fee, None);
+        assert!((observation.fee_with_reserve(0.0006) - 0.003591552).abs() < 1e-12);
     }
 
     #[test]
     fn private_ws_report_waits_for_done_and_rejects_overfill() {
-        let mut state = KucoinOrderState {
-            filled_size: 47.0,
-            deal_value: 5.98592,
-            fee: 0.0,
-            status: "match".into(),
-        };
-        assert!(managed_kucoin_ws_observation("order-1", &state, &request())
-            .unwrap()
-            .is_none());
-        state.status = "done".into();
-        state.filled_size = 48.0;
-        assert!(managed_kucoin_ws_observation("order-1", &state, &request()).is_err());
+        let mut state = KucoinOrderState::default();
+        state.record(&matched("t1", 48, "0.12736"));
+        assert_pending(&state, &request());
+        state.record(&filled(48));
+        assert_pending(&state, &request());
+    }
+
+    #[test]
+    fn missed_matches_even_with_final_filled_size_require_lookup() {
+        for qty in [0, 20, 46] {
+            let mut state = KucoinOrderState::default();
+            if qty > 0 {
+                state.record(&matched("t1", qty, "0.12736"));
+            }
+            state.record(&filled(47));
+            assert_pending(&state, &request());
+        }
+        let mut state = KucoinOrderState::default();
+        state.record(&matched("t1", 47, "0.12736"));
+        state.record(&json!({"status":"done", "type":"filled"}));
+        assert_pending(&state, &request());
+    }
+
+    #[test]
+    fn duplicate_matches_cannot_replace_missing_contracts_or_change_vwap() {
+        let mut r = request();
+        r.multiplier = 10.0;
+        r.quantity = 40.0;
+        let mut state = KucoinOrderState::default();
+        let first = matched("t1", 2, "0.12");
+        state.record(&first);
+        state.record(&first);
+        state.record(&filled(4));
+        assert_pending(&state, &r);
+
+        let mut state = KucoinOrderState::default();
+        state.record(&first);
+        state.record(&first);
+        state.record(&matched("t2", 2, "0.128"));
+        state.record(&filled(4));
+        let o = managed_kucoin_ws_observation("order-1", &state, &r);
+        assert_eq!(o.state, OrderState::Filled);
+        assert_eq!(o.filled_quantity, 40.0);
+        let price = o.average_price.unwrap();
+        assert!((price - 0.124).abs() < 1e-12);
+        assert!((price * o.filled_quantity - 4.96).abs() < 1e-12);
+
+        let mut conflict = KucoinOrderState::default();
+        conflict.record(&first);
+        conflict.record(&matched("t1", 2, "0.128"));
+        conflict.record(&matched("t2", 2, "0.128"));
+        conflict.record(&filled(4));
+        assert_pending(&conflict, &r);
+    }
+
+    #[test]
+    fn partial_and_empty_cancels_wait_for_authoritative_order_size() {
+        for qty in [0, 12] {
+            let mut state = KucoinOrderState::default();
+            if qty > 0 {
+                state.record(&matched("t1", qty, "0.12"));
+            }
+            state.record(&json!({"type":"canceled", "status":"done", "filledSize":qty}));
+            assert_pending(&state, &request());
+            let o = parse_managed_kucoin(
+                &json!({
+                    "symbol":"NILUSDTM", "id":"order-1", "clientOid":"managed-test",
+                    "isActive":false, "dealSize":qty, "dealValue":qty as f64 * 0.12
+                }),
+                &request(),
+            )
+            .unwrap();
+            assert_eq!(o.state, OrderState::Cancelled);
+            assert_eq!(o.filled_quantity, qty as f64);
+            assert_eq!(o.fee, (qty == 0).then_some(0.0));
+        }
+    }
+
+    #[test]
+    fn contract_rounding_accepts_binary_noise_but_never_a_missing_contract() {
+        let mut r = request();
+        r.multiplier = 0.1;
+        r.quantity = 0.3;
+        let mut state = KucoinOrderState::default();
+        state.record(&matched("t1", 3, "0.12"));
+        state.record(&filled(3));
+        let o = managed_kucoin_ws_observation("order-1", &state, &r);
+        assert_eq!(o.state, OrderState::Filled);
+        assert_eq!(o.filled_quantity, r.quantity);
+
+        r.multiplier = 1.0;
+        r.quantity = 1_000_000_000.0;
+        let mut state = KucoinOrderState::default();
+        state.record(&matched("t1", 999_999_999, "0.12"));
+        state.record(&filled(999_999_999));
+        assert_pending(&state, &r);
     }
 }
 

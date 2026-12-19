@@ -52,6 +52,8 @@ Net PnL is actual price PnL minus actual fees and funding. `VERIFIED` means evid
 
 Binance order polling reads fill status and quantity without waiting for fee history. Position management reserves fees until post-close settlement retrieves and reconciles exchange fills. The engine saves the reduce-only orders for a close and their `SEND_STARTED` events in one transaction before parallel dispatch. The event detail includes the exit decision for subsequent analysis. A fresh synchronized depth quote can price the exit even if the discovery ticker is stale.
 
+A KuCoin private stream fill requires unique matched trades covering the final volume and the submitted contract count. A missing, conflicting or partial report and a cancellation require an order lookup. Unconfirmed fees stay reserved. After both legs close, the risk check uses the executed amounts including any residual orders. A TP trigger that fails to clear costs counts as a failure and receives the risk cooldown. Startup restores unexpired close cooldowns from the journal.
+
 For funding captures, each leg has its own settlement time. The reconciler bounds exposure from the order journal, including partial fills. A close confirmed before the relevant settlement needs no scheduled payment. For old plans with only the later time, both legs are known to have closed early if confirmed more than 60 seconds before it. If a leg may have crossed a settlement, missing evidence keeps the trade pending. The 90-second allowance covers ledger publication delays only. A successful fee refresh moves the trade from `FEES_PENDING` to `FUNDING_PENDING` until settlement succeeds.
 
 ## Configuration and operation

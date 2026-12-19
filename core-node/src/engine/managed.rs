@@ -81,6 +81,85 @@ fn pair_cooldown_after_close(reason: &str) -> i64 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CloseEffect {
+    Profit,
+    Neutral,
+    Failure,
+}
+
+// The trigger is a quote, not the result of the IOC and any residual market
+// orders. Called only once the journal confirms both legs flat. Funding is
+// settled independently and never credited in this risk estimate.
+fn close_effect(reason: &str, net_after_fees: f64) -> CloseEffect {
+    match reason {
+        "TP" if net_after_fees.is_finite() && net_after_fees > 1e-8 => CloseEffect::Profit,
+        "MANUAL_CLOSE" | "FUNDING_CAPTURE_COMPLETE" | "FUNDING_BOUNDARY" => CloseEffect::Neutral,
+        "TP" | "HARD_STOP" | "TRAILING_STOP" | "PARTIAL_HEDGE" | "HEDGE_UNAVAILABLE" => {
+            CloseEffect::Failure
+        }
+        _ if !net_after_fees.is_finite() || net_after_fees < 0.0 => CloseEffect::Failure,
+        _ => CloseEffect::Neutral,
+    }
+}
+
+fn flat_net_estimate(
+    short_a: bool,
+    orders: &[JournalOrder],
+    fee_rate: impl Fn(&str) -> f64,
+) -> f64 {
+    let a = aggregate(orders, "A");
+    let b = aggregate(orders, "B");
+    let paid_or_reserved: f64 = orders
+        .iter()
+        .map(|o| o.observation.fee_with_reserve(fee_rate(&o.exchange)))
+        .sum();
+    let long_a = (a.exit_value - a.entry_value) + (b.entry_value - b.exit_value);
+    (if short_a { -long_a } else { long_a }) - paid_or_reserved
+}
+
+fn reconciliation_reason(reason: Option<&str>) -> &str {
+    reason.filter(|r| !r.is_empty()).unwrap_or("ORDER_OUTCOME_UNKNOWN")
+}
+
+fn close_delay(reason: &str, effect: CloseEffect) -> i64 {
+    if effect == CloseEffect::Failure {
+        RISK_EXIT_PAIR_COOLDOWN_MS
+    } else {
+        pair_cooldown_after_close(reason)
+    }
+}
+
+/// A rollout must not make the just-stopped pair eligible again. Replay only
+/// unexpired deadlines. Archived receipts count towards the same risk limits.
+pub async fn restore_pair_cooldowns(j: &Journal, ctx: &EngineContext) -> anyhow::Result<()> {
+    let now = now_ms();
+    let since = now - RISK_EXIT_PAIR_COOLDOWN_MS;
+    let closes = j.db.call(move |c| {
+        let mut stmt = c.prepare(
+            "SELECT pair, exit_time, COALESCE(close_reason,''),
+                    CASE WHEN accounting_status='VERIFIED' THEN pnl END
+             FROM trades WHERE status='CLOSED' AND exit_time>?",
+        )?;
+        let rows = stmt.query_map([since], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?))
+        })?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }).await?;
+    for (pair, at, reason, pnl) in closes {
+        let effect = close_effect(&reason, pnl.unwrap_or(f64::NAN));
+        let until = at.saturating_add(close_delay(&reason, effect));
+        if until > now {
+            ctx.pair_cooldown
+                .entry(pair)
+                .and_modify(|v| *v = (*v).max(until))
+                .or_insert(until);
+        }
+    }
+    Ok(())
+}
+
 fn trailing_stop_reached(percent: f64, peak: f64, activation: f64, distance: f64) -> bool {
     distance > 0.0 && peak >= activation && percent <= (peak - distance).max(0.0)
 }
@@ -1490,8 +1569,12 @@ async fn manage(
     }
     orders = j.orders(t.id).await?;
     if orders.iter().any(|o| !o.observation.state.terminal()) {
-        j.state(t.id, "RECONCILING", "ORDER_OUTCOME_UNKNOWN")
-            .await?;
+        // A pending exit can survive several polls. Preserve the actual stop
+        // or TP trigger for recovery and avoid rewriting it on every tick.
+        if t.state != "RECONCILING" {
+            j.state(t.id, "RECONCILING", reconciliation_reason(t.reason.as_deref()))
+                .await?;
+        }
         if now_ms() - t.created_ms > 10_000 && !ctx.is_killed.load(Ordering::Acquire) {
             kill(
                 ctx,
@@ -1725,36 +1808,26 @@ async fn manage(
         && updated.iter().all(|o| o.observation.state.terminal());
     if flat {
         EXIT_STALL_SINCE.get_or_init(DashMap::new).remove(&t.id);
-        // Nothing was ever at risk (e.g. the entry never filled): no reason to
-        // quarantine the pair.
         if a.opened + b.opened > 0.0 {
-            ctx.pair_cooldown
-                .insert(s.pair.clone(), now_ms() + pair_cooldown_after_close(reason));
-        }
-        // A scheduled or profitable exit is not a failure. Counting every
-        // non-TP exit here reached the kill switch after five benign time
-        // stops or funding captures; a TP now clears the streak.
-        if reason == "TP" {
-            ctx.consecutive_failures.store(0, Ordering::Release);
-        } else {
-            let scheduled = matches!(
-                reason,
-                "MANUAL_CLOSE" | "FUNDING_CAPTURE_COMPLETE" | "FUNDING_BOUNDARY"
-            );
-            let forced_risk_exit = matches!(
-                reason,
-                "HARD_STOP" | "TRAILING_STOP" | "PARTIAL_HEDGE" | "HEDGE_UNAVAILABLE"
-            );
-            let lost_money = exit_net_pct.map_or(true, |percent| percent < 0.0);
-            if !scheduled && a.opened + b.opened > 0.0 && (forced_risk_exit || lost_money) {
-                let n = ctx.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
-                if n >= 5 {
-                    kill(
-                        ctx,
-                        j,
-                        "Five failed/risk exits; inspect ledger before resuming".into(),
-                    )
-                    .await;
+            let net = flat_net_estimate(s.is_a_higher, &updated, |exchange| {
+                super::utils::get_exchange_fee(exchange, &s.pair, 0.001, ctx)
+            });
+            let effect = close_effect(reason, net);
+            let delay = close_delay(reason, effect);
+            ctx.pair_cooldown.insert(s.pair.clone(), now_ms() + delay);
+            match effect {
+                CloseEffect::Profit => ctx.consecutive_failures.store(0, Ordering::Release),
+                CloseEffect::Neutral => {}
+                CloseEffect::Failure => {
+                    let n = ctx.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+                    if n >= 5 {
+                        kill(
+                            ctx,
+                            j,
+                            "Five failed/risk exits; inspect ledger before resuming".into(),
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -2034,6 +2107,87 @@ mod transport_tests {
             },
         }
     }
+    #[test]
+    fn tp_with_a_losing_residual_close_cannot_reset_the_failure_streak() {
+        let fill = |leg: &str, reduce: bool, price: f64, fee: Option<f64>| {
+            let mut o = order();
+            o.leg = leg.into();
+            o.exchange = if leg == "A" { "binance" } else { "kucoin" }.into();
+            o.request.reduce_only = reduce;
+            o.request.quantity = 1.0;
+            o.observation = OrderObservation {
+                state: OrderState::Filled,
+                filled_quantity: 1.0,
+                average_price: Some(price),
+                order_id: Some("example".into()),
+                fee,
+            };
+            o
+        };
+        let mut orders = [
+            fill("A", false, 100.0, None),
+            fill("B", false, 101.0, Some(0.06)),
+            fill("A", true, 100.5, None),
+            fill("B", true, 102.0, Some(0.06)),
+        ];
+        let calc = |short_a, orders: &[JournalOrder]| {
+            flat_net_estimate(short_a, orders, |ex| if ex == "binance" { 0.0005 } else { 0.0006 })
+        };
+        let net = calc(false, &orders);
+        assert!((net + 0.72025).abs() < 1e-8);
+        assert_eq!(close_effect("TP", net), CloseEffect::Failure);
+        assert_eq!(close_effect("TP", calc(true, &orders)), CloseEffect::Profit);
+        orders[3].observation.average_price = Some(101.3);
+        assert_eq!(close_effect("TP", calc(false, &orders)), CloseEffect::Failure);
+        orders[3].observation.average_price = Some(100.6);
+        assert_eq!(close_effect("TP", calc(false, &orders)), CloseEffect::Profit);
+    }
+
+    #[test]
+    fn reconciliation_preserves_exit_reason_and_risk_classification() {
+        assert_eq!(reconciliation_reason(None), "ORDER_OUTCOME_UNKNOWN");
+        assert_eq!(reconciliation_reason(Some("")), "ORDER_OUTCOME_UNKNOWN");
+        for reason in ["HARD_STOP", "TRAILING_STOP", "PARTIAL_HEDGE", "HEDGE_UNAVAILABLE"] {
+            assert_eq!(close_effect(reconciliation_reason(Some(reason)), 0.01), CloseEffect::Failure);
+        }
+        assert_eq!(close_effect("TP", f64::NAN), CloseEffect::Failure);
+        assert_eq!(close_effect("TP", 0.0), CloseEffect::Failure);
+        assert_eq!(close_effect("TIME_STOP", -0.01), CloseEffect::Failure);
+        assert_eq!(close_effect("TIME_STOP", 0.01), CloseEffect::Neutral);
+        assert_eq!(close_effect("FUNDING_CAPTURE_COMPLETE", -0.01), CloseEffect::Neutral);
+    }
+
+    #[tokio::test]
+    async fn restore_unexpired_pair_deadlines_without_extending_them() {
+        let j = journal().await;
+        let ctx = EngineContext::default();
+        let now = now_ms();
+        j.db.call(move |c| {
+            for (pair, reason, seconds, pnl) in [
+                ("LOSS", "TP", 120, -0.01),
+                ("LOSS", "TP", 20, 0.02),
+                ("STOP", "HARD_STOP", 140, -0.01),
+                ("WIN", "TP", 120, 0.01),
+                ("OLD", "HARD_STOP", 1801, -0.01),
+            ] {
+                c.execute(
+                    "INSERT INTO trades(pair,exchange_a,exchange_b,direction,volume,entry_price_a,
+                     entry_price_b,entry_spread,entry_time,status,profile_id,structural_spread,
+                     accounting_status,commission_cost,funding_cost,highest_spread_reached,
+                     strategy_revision,pnl,exit_time,close_reason)
+                     VALUES(?,'binance','kucoin','test',10,1,1,1,?,'CLOSED','real-default',
+                            0,'VERIFIED',0,0,0,6,?,?,?)",
+                    tokio_rusqlite::params![pair, now - 2_000_000, pnl, now - seconds * 1000, reason],
+                )?;
+            }
+            Ok(())
+        }).await.unwrap();
+        restore_pair_cooldowns(&j, &ctx).await.unwrap();
+        assert_eq!(*ctx.pair_cooldown.get("LOSS").unwrap(), now + 1_680_000);
+        assert_eq!(*ctx.pair_cooldown.get("STOP").unwrap(), now + 1_660_000);
+        assert_eq!(ctx.pair_cooldown.len(), 2);
+    }
+
     fn exit_orders() -> [JournalOrder; 2] {
         let mut a = order();
         a.request.reduce_only = true;
