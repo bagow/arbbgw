@@ -117,15 +117,23 @@ fn prewarm_lot_is_compatible(
     ts: &settings::TechnicalSettings,
     now: i64,
 ) -> bool {
-    let Some(lot) = l1_profile_lot(row, profile, grids[0].1, grids[1].1, ts.vol_tolerance_pct) else {
-        return false;
-    };
+    prewarm_quantity(row, profile, grids, ts, now).is_some()
+}
+
+fn prewarm_quantity(
+    row: &shared::SpreadRow,
+    profile: &settings::TradingSettings,
+    grids: &PrewarmGrids,
+    ts: &settings::TechnicalSettings,
+    now: i64,
+) -> Option<f64> {
+    let lot = l1_profile_lot(row, profile, grids[0].1, grids[1].1, ts.vol_tolerance_pct)?;
     // Quantity is fixed at discovery, but VWAP and IOC prices can differ.
     // Reject a notional floor only if no price in the allowed band can meet it.
     let upper = engine::scanner_common::max_entry_notional(profile.trade_volume, ts.vol_tolerance_pct);
-    upper >= ts.binance_min_notional && grids.iter().all(|(spec, step, tick)| {
+    (upper >= ts.binance_min_notional && grids.iter().all(|(spec, step, tick)| {
         spec.permits_lot(now, lot.phys_qty, upper, *step, *tick)
-    })
+    })).then_some(lot.phys_qty)
 }
 
 /// A retained public lease can outlive its instrument specification. Mandatory
@@ -685,8 +693,51 @@ fn publish_wanted(ctx: &state::EngineContext, wanted: std::collections::HashSet<
     ctx.l2_wanted.retain(|key| wanted.contains(key));
 }
 
-// The funding flag comes from the same validated schedule and unwind as the score.
-type WarmRoute<'a> = (&'a shared::SpreadRow, f64, bool);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WarmPriority {
+    TickCost,
+    Ordinary,
+    Funding,
+}
+
+type WarmRoute<'a> = (&'a shared::SpreadRow, f64, WarmPriority);
+
+/// Only for public EMA subscriptions. Fees can be estimates. Reconsider this
+/// hint on every scan and leave the actual L2 and private checks independent.
+fn ema_warm_priority(
+    profile: &settings::TradingSettings,
+    short_a: bool,
+    quantity: f64,
+    tolerance_pct: f64,
+    ticks: [f64; 2],
+    fees: [f64; 2],
+) -> WarmPriority {
+    let [ta, tb] = ticks;
+    let [fa, fb] = fees;
+    if profile.hard_stop_percent <= 0.0 || profile.min_entry_spread < 0.0
+        || profile.max_entry_spread < profile.min_entry_spread
+        || ![ta, tb, quantity].iter().all(|v| v.is_finite() && *v > 0.0)
+        || !fees.iter().all(|f| (0.0..=0.01).contains(f))
+    {
+        return WarmPriority::Ordinary;
+    }
+    // Even one tick on each venue costs C per coin including fees on the
+    // exit price change. Loss / A >= 2fa + 2fb * B/A + C/A. Use the smallest
+    // B/A and largest possible A for this lot, not the fluctuating L1 prices.
+    let (ratio, cost) = if short_a {
+        (1.0 / (1.0 + profile.max_entry_spread / 100.0), ta * (1.0 + fa) + tb * (1.0 - fb))
+    } else {
+        (1.0 + profile.min_entry_spread / 100.0, ta * (1.0 - fa) + tb * (1.0 + fb))
+    };
+    let upper = engine::scanner_common::max_entry_notional(profile.trade_volume, tolerance_pct);
+    let loss = 100.0 * (2.0 * fa + 2.0 * fb * ratio + cost * quantity * ratio.max(1.0) / upper);
+    let allowed = profile.hard_stop_percent - 2.0 * profile.slippage_percent;
+    if loss.is_finite() && loss > allowed + 1e-9 {
+        WarmPriority::TickCost
+    } else {
+        WarmPriority::Ordinary
+    }
+}
 
 fn stable_warm_route(row: &shared::SpreadRow) -> bool {
     engine::scanner_common::directional_structural_regime_is_stable(
@@ -695,14 +746,14 @@ fn stable_warm_route(row: &shared::SpreadRow) -> bool {
 }
 
 fn rank_public_warm_routes(rows: &mut Vec<WarmRoute<'_>>) {
-    rows.sort_by(|(left, score, funded), (right, other, other_funded)| {
-        other_funded.cmp(funded)
+    rows.sort_by(|(left, score, priority), (right, other, other_priority)| {
+        other_priority.cmp(priority)
             .then_with(|| other.total_cmp(score))
             .then_with(|| left.pair.cmp(&right.pair))
     });
     // A public funding lead has a deadline. Place the stable EMA directly
     // behind those leads unless one of them already covers a stable route.
-    let funding = rows.partition_point(|(_, _, funded)| *funded);
+    let funding = rows.partition_point(|(_, _, priority)| *priority == WarmPriority::Funding);
     if let Some(index) = rows.iter().position(|(row, _, _)| stable_warm_route(row)) {
         if index > funding {
             let route = rows.remove(index);
@@ -821,15 +872,17 @@ fn refresh_public_warm_routes(
             let stable_count = held.iter().filter(|(rank, _)| {
                 ranked.get(*rank).is_some_and(|(row, _, _)| stable_warm_route(row))
             }).count();
-            let challenger = ranked.iter().take(*worst).find(|(row, score, funding)| {
-                ranked.get(*worst).is_none_or(|(current, old, funded)| {
-                    if !*funding && stable_count == 1 && stable_warm_route(current)
+            let challenger = ranked.iter().take(*worst).find(|(row, score, priority)| {
+                ranked.get(*worst).is_none_or(|(current, old, previous)| {
+                    let funding = *priority == WarmPriority::Funding;
+                    let funded = *previous == WarmPriority::Funding;
+                    if !funding && stable_count == 1 && stable_warm_route(current)
                         && !stable_warm_route(row)
                     {
                         return false;
                     }
-                    (*funding && !*funded)
-                        || (stable_count == 0 && !*funded && stable_warm_route(row))
+                    (funding && !funded)
+                        || (stable_count == 0 && !funded && stable_warm_route(row))
                         || *score > *old + PUBLIC_L2_REPLACEMENT_MARGIN_PCT
                 }) && !leases.contains_key(&format!("{}:{}:{}", row.exchange_a, row.exchange_b, row.pair))
                     && eligible(row)
@@ -1472,25 +1525,36 @@ async fn main() -> Result<()> {
                                     &t_e_ctx,
                                 );
                                 let break_even_pct = l1_break_even_pct(row, fee_a, fee_b);
-                                let mut funded = false;
+                                let short_a = engine::scanner_common::direction_starts_at(
+                                    &row.direction, &row.exchange_a,
+                                );
+                                let mut priority = WarmPriority::TickCost;
                                 let score = real_profiles
                                     .iter()
                                     .filter_map(|profile| {
-                                        if prewarm_lot_is_compatible(row, profile, &grids, &ts, now_ms as i64) {
-                                            let funding = public_funding_warm_score(
-                                                row, profile, &t_e_ctx, now_ms as i64, fee_a, fee_b,
-                                            );
-                                            let score = public_l2_warm_score(row, profile, break_even_pct, funding)?;
-                                            funded |= funding.is_some();
-                                            Some(score)
+                                        let qty = prewarm_quantity(row, profile, &grids, &ts, now_ms as i64)?;
+                                        let funding = public_funding_warm_score(
+                                            row, profile, &t_e_ctx, now_ms as i64, fee_a, fee_b,
+                                        );
+                                        let score = public_l2_warm_score(row, profile, break_even_pct, funding)?;
+                                        priority = priority.max(if funding.is_some() {
+                                            WarmPriority::Funding
                                         } else {
-                                            None
-                                        }
+                                            ema_warm_priority(
+                                                profile, short_a, qty, ts.vol_tolerance_pct,
+                                                [grids[0].2, grids[1].2], [fee_a, fee_b],
+                                            )
+                                        });
+                                        Some(score)
                                     })
                                     .max_by(f64::total_cmp)?;
-                                Some((row, score, funded))
+                                Some((row, score, priority))
                             })
                             .collect();
+                        t_e_ctx.scanner_status.insert(
+                            "public_l2_tick_cost_rows".into(),
+                            public_warm_rows.iter().filter(|(_, _, p)| *p == WarmPriority::TickCost).count() as u64,
+                        );
                         rank_public_warm_routes(&mut public_warm_rows);
                         prune_invalid_public_grids(&t_e_ctx, &real_profiles, &ts, now_ms as i64);
                         refresh_public_warm_routes(
@@ -2539,7 +2603,7 @@ mod diagnostic_l2_tests {
         let mut wanted = std::collections::HashSet::new();
         // A cooling pair may still be in a ranking computed before the close.
         refresh_public_warm_routes(
-            &ctx, &deadlines, &mut wanted, &[profile()], &[(&held, 2.0, false), (&next, 1.0, false)], 1_999,
+            &ctx, &deadlines, &mut wanted, &[profile()], &[(&held, 2.0, WarmPriority::Ordinary), (&next, 1.0, WarmPriority::Ordinary)], 1_999,
         );
         assert_eq!(ctx.public_l2_warm_rows.len(), 1);
         assert!(wanted.contains("binance:NEXTUSDT") && wanted.contains("kucoin:NEXTUSDT"));
@@ -2552,7 +2616,7 @@ mod diagnostic_l2_tests {
         assert!(mandatory.contains("binance:MOVRUSDT") && mandatory.contains("kucoin:MOVRUSDT"));
         let mut released = std::collections::HashSet::new();
         refresh_public_warm_routes(
-            &ctx, &deadlines, &mut released, &[profile()], &[(&held, 2.0, false)], 2_000,
+            &ctx, &deadlines, &mut released, &[profile()], &[(&held, 2.0, WarmPriority::Ordinary)], 2_000,
         );
         assert!(released.contains("binance:MOVRUSDT") && released.contains("kucoin:MOVRUSDT"));
     }
@@ -2569,7 +2633,7 @@ mod diagnostic_l2_tests {
         assert!(!pair_quarantined(&deadlines, &held.pair, 2000));
         assert!(!pair_quarantined(&deadlines, &next.pair, 1999));
         let mut wanted = std::collections::HashSet::new();
-        refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[(&next, 1.0, false)], 1999);
+        refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[(&next, 1.0, WarmPriority::Ordinary)], 1999);
         assert!(wanted.contains("binance:NEXTUSDT"));
         assert!(!wanted.contains("binance:MOVRUSDT"));
         // Already-owned books are supplied separately by the supervisor.
@@ -2798,10 +2862,10 @@ mod diagnostic_l2_tests {
             assert_eq!(wanted.len(), base.len() + 4);
             wanted
         };
-        select(1_000, &[(&first, 0.2, false), (&second, 0.1, false)]);
-        let noise = [(&first, 0.2, false), (&better, 0.11, false), (&second, 0.1, false)];
+        select(1_000, &[(&first, 0.2, WarmPriority::Ordinary), (&second, 0.1, WarmPriority::Ordinary)]);
+        let noise = [(&first, 0.2, WarmPriority::Ordinary), (&better, 0.11, WarmPriority::Ordinary), (&second, 0.1, WarmPriority::Ordinary)];
         assert!(select(11_000, &noise).contains("kucoin:B"));
-        let strong = [(&best, 0.5, false), (&better, 0.4, false), (&first, 0.2, false), (&second, 0.1, false)];
+        let strong = [(&best, 0.5, WarmPriority::Ordinary), (&better, 0.4, WarmPriority::Ordinary), (&first, 0.2, WarmPriority::Ordinary), (&second, 0.1, WarmPriority::Ordinary)];
         let next = select(11_001, &strong);
         assert!(next.contains("kucoin:D") && next.contains("binance:A"));
         assert!(!select(11_002, &strong).contains("binance:C"));
@@ -2824,7 +2888,7 @@ mod diagnostic_l2_tests {
             pair: format!("P{i}USDT"), ..unstable_row()
         }).collect();
         let ranked: Vec<_> = rows.iter().enumerate()
-            .map(|(i, row)| (row, -(i as f64), false)).collect();
+            .map(|(i, row)| (row, -(i as f64), WarmPriority::Ordinary)).collect();
         let select = |now, mandatory| {
             let mut wanted = std::collections::HashSet::new();
             if mandatory {
@@ -2869,22 +2933,22 @@ mod diagnostic_l2_tests {
             assert_eq!(wanted.len(), 76);
             wanted
         };
-        let lead = (&fund, 0.01, true);
-        let higher = (&noise, 0.5, false);
-        let stable = (&first, -0.8, false);
+        let lead = (&fund, 0.01, WarmPriority::Funding);
+        let higher = (&noise, 0.5, WarmPriority::Ordinary);
+        let stable = (&first, -0.8, WarmPriority::Ordinary);
         let initial = select(1_000, vec![lead, higher]);
         assert_eq!(select(10_999, vec![lead, higher, stable]), initial);
         let held = select(11_000, vec![lead, higher, stable]);
         assert!(held.contains("kucoin:A"));
         // A marginal improvement cannot trade the only stable book for noise.
-        let better = (&next, -0.79, false);
+        let better = (&next, -0.79, WarmPriority::Ordinary);
         assert_eq!(select(21_000, vec![lead, higher, stable, better]), held);
-        let changed = select(21_001, vec![lead, higher, (&flipped, 0.4, false), better]);
+        let changed = select(21_001, vec![lead, higher, (&flipped, 0.4, WarmPriority::Ordinary), better]);
         assert!(changed.contains("kucoin:B") && !changed.contains("kucoin:A"));
         // A new time-sensitive funding route has priority even when a
         // competing EMA observation has a larger nominal spread margin.
         let imminent = route("G", false);
-        let changed = select(31_001, vec![lead, (&imminent, 0.02, true), (&next, 0.4, false)]);
+        let changed = select(31_001, vec![lead, (&imminent, 0.02, WarmPriority::Funding), (&next, 0.4, WarmPriority::Ordinary)]);
         assert!(changed.contains("kucoin:G") && !changed.contains("kucoin:B"));
     }
 
@@ -2951,11 +3015,60 @@ mod diagnostic_l2_tests {
     }
 
     #[test]
+    fn public_tick_priority_uses_the_lot_and_most_favorable_allowed_prices() {
+        use WarmPriority::*;
+        let p = settings::TradingSettings {
+            trade_volume: 6.0, min_entry_spread: 1.0, max_entry_spread: 2.5,
+            hard_stop_percent: 0.4, slippage_percent: 0.05, ..profile()
+        };
+        let no_stop = settings::TradingSettings { hard_stop_percent: 0.0, ..p.clone() };
+        // HANA: even a single tick on each book and the best feasible
+        // A/B ratio leave too little room before the stop. Cheaper fees matter.
+        for short_a in [true, false] {
+            for rates in [[0.0005, 0.0006], [0.0006, 0.0005]] {
+                let rank = |profile, qty, fees| {
+                    ema_warm_priority(profile, short_a, qty, 15.0, [0.00001; 2], fees)
+                };
+                assert_eq!(rank(&p, 390.0, rates), TickCost);
+                assert_eq!(rank(&p, 390.0, [0.0004, 0.0005]), Ordinary);
+                assert_eq!(rank(&no_stop, 390.0, rates), Ordinary);
+                // At 250 a later book can cross back over the stop boundary.
+                assert_eq!(rank(&p, 250.0, rates), Ordinary);
+                assert_eq!(rank(&p, 390.0, [f64::NAN, 0.0]), Ordinary);
+            }
+        }
+    }
+
+    #[test]
+    fn public_tick_ranking_retains_funding_stable_coverage_and_fallback() {
+        use WarmPriority::*;
+        let route = |pair: &str, stable| shared::SpreadRow {
+            pair: pair.into(), has_structural_spread: stable, ..unstable_row()
+        };
+        let (f, a, b, c) = (route("F", false), route("A", true), route("B", false), route("C", true));
+        let mut rows = vec![
+            (&a, 0.3, TickCost), (&b, -0.2, Ordinary), (&f, 0.01, Funding), (&c, -0.8, Ordinary),
+        ];
+        rank_public_warm_routes(&mut rows);
+        let names = |r: &[WarmRoute<'_>]| r.iter().map(|v| v.0.pair.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&rows), ["F", "C", "B", "A"]);
+        // A stable fallback remains protected when it is the only stable route.
+        rows.retain(|r| r.0.pair != "C");
+        rank_public_warm_routes(&mut rows);
+        assert_eq!(names(&rows), ["F", "A", "B"]);
+        let ctx = state::EngineContext::default();
+        let mut wanted = std::collections::HashSet::new();
+        refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &rows, 1_000);
+        assert_eq!(wanted.len(), 6);
+        assert!(wanted.contains("kucoin:A"));
+    }
+
+    #[test]
     fn observation_does_not_evict_the_only_stable_warm_route() {
         let unstable = unstable_row();
         let mut stable = unstable.clone();
         stable.has_structural_spread = true;
-        let mut rows = vec![(&unstable, 0.1, false), (&stable, -1.0, false)];
+        let mut rows = vec![(&unstable, 0.1, WarmPriority::Ordinary), (&stable, -1.0, WarmPriority::Ordinary)];
         rank_public_warm_routes(&mut rows);
         assert!(rows[0].0.has_structural_spread);
         assert!(!rows[1].0.has_structural_spread);
