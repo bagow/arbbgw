@@ -1367,7 +1367,7 @@ async fn main() -> Result<()> {
                     let spreads: Vec<_> = ranked.iter().map(|(row, _, _)| (*row).clone()).collect();
 
                     // ── UPDATE L2 WANTED SET (demand-driven subscriptions) ──
-                    let (diagnostic_l2_pairs, public_l2_warm_pairs) = {
+                    let (diagnostic_l2_pairs, public_l2_warm_pairs, ranked_rows, tick_cost_rows) = {
                         let mut wanted: std::collections::HashSet<String> =
                             t_e_ctx.owned_l2_wanted.read().await.iter().cloned().collect();
                         // Outcome capture owns these public subscriptions until
@@ -1551,10 +1551,10 @@ async fn main() -> Result<()> {
                                 Some((row, score, priority))
                             })
                             .collect();
-                        t_e_ctx.scanner_status.insert(
-                            "public_l2_tick_cost_rows".into(),
-                            public_warm_rows.iter().filter(|(_, _, p)| *p == WarmPriority::TickCost).count() as u64,
-                        );
+                        let ranked_rows = public_warm_rows.len() as u64;
+                        let tick_cost_rows = public_warm_rows.iter()
+                            .filter(|(_, _, priority)| *priority == WarmPriority::TickCost)
+                            .count() as u64;
                         rank_public_warm_routes(&mut public_warm_rows);
                         prune_invalid_public_grids(&t_e_ctx, &real_profiles, &ts, now_ms as i64);
                         refresh_public_warm_routes(
@@ -1754,7 +1754,7 @@ async fn main() -> Result<()> {
                             }
                         }
                         publish_wanted(&t_e_ctx, wanted);
-                        (t_e_ctx.diagnostic_l2_rows.len(), public_l2_warm_pairs)
+                        (t_e_ctx.diagnostic_l2_rows.len(), public_l2_warm_pairs, ranked_rows, tick_cost_rows)
                     };
 
                     // ── EVALUATE SMART SIGNALS & RUN ENGINE ──
@@ -1771,6 +1771,8 @@ async fn main() -> Result<()> {
                     for (metric, total, count) in [
                         ("pair_quarantine_rows", "pair_quarantine_rows_total", quarantine_rows),
                         ("pair_cooldown_rows", "pair_cooldown_rows_total", cooldown_rows),
+                        ("public_l2_ranked_rows", "public_l2_ranked_rows_total", ranked_rows),
+                        ("public_l2_tick_cost_rows", "public_l2_tick_cost_rows_total", tick_cost_rows),
                     ] {
                         t_e_ctx.scanner_status.insert(metric.into(), count);
                         if count > 0 {
