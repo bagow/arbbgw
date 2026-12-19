@@ -12,7 +12,7 @@ use tokio::sync::{RwLock, Semaphore};
 use tracing::info;
 
 use crate::spreads::{unverified_ema_keys, warmup_with_diagnostics, HistoryRejections};
-use crate::state::{L2OrderbookMap, PriceMap};
+use crate::state::{EngineContext, L2OrderbookMap, PriceMap};
 
 const LOOKBACK_SECS: u64 = 86_400; // 24 hours
 const CANDLE_SECS: u64 = 900;
@@ -385,45 +385,91 @@ async fn fetch_bybit_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)
     Some(res)
 }
 
-// ─── Main warmup function — called from main.rs after WS collectors start ────
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HistoryPriority {
+    Other,
+    Liquid,
+    LotReady,
+}
 
-/// Keep each symbol's venues adjacent. Only the download order uses quotes.
-/// Eligibility and both directional premiums are validated independently.
-fn history_jobs(prices: &PriceMap, spread_max: f64) -> Vec<(String, String)> {
-    let mut symbols = std::collections::HashMap::<String, Vec<(String, f64, f64)>>::new();
+/// Rank whole symbols once, before any candle window is anchored. Turnover
+/// can arrive before a usable quote or grid. Keep those symbols in the queue.
+fn history_jobs(
+    prices: &PriceMap,
+    ctx: &EngineContext,
+    ts: &shared::TechnicalSettings,
+    profiles: &[shared::TradingSettings],
+    now: i64,
+) -> (Vec<(String, String)>, [usize; 3]) {
+    let mut symbols = std::collections::HashMap::<String, Vec<(String, shared::TickerData)>>::new();
     for venue in prices.iter() {
         for (pair, tick) in venue.value() {
             symbols.entry(pair.clone()).or_default()
-                .push((venue.key().clone(), tick.bid, tick.ask));
+                .push((venue.key().clone(), tick.clone()));
         }
     }
+    let blacklist = ts.blacklist_vec();
     let mut groups = Vec::new();
+    let mut counts = [0; 3];
     for (pair, mut venues) in symbols {
         if venues.len() < 2 {
             continue;
         }
+        let blocked = blacklist.iter().any(|name| name.eq_ignore_ascii_case(&pair));
+        let grid = |venue: &str| {
+            crate::engine::specification::current_grid(ctx, &format!("{venue}:{pair}"), now)
+        };
+        let mut priority = HistoryPriority::Other;
         let mut score = f64::NEG_INFINITY;
-        for (ex_a, bid_a, ask_a) in &venues {
-            for (ex_b, bid_b, ask_b) in &venues {
-                if ex_a == ex_b || ![bid_a, ask_a, bid_b, ask_b].into_iter()
-                    .all(|v| v.is_finite() && *v > 0.0)
-                    || bid_a > ask_a || bid_b > ask_b
+        for (ex_a, a) in &venues {
+            for (ex_b, b) in &venues {
+                if ex_a == ex_b {
+                    continue;
+                }
+                let spread = (a.bid / b.ask - 1.0) * 100.0;
+                let quoted = [a.bid, a.ask, b.bid, b.ask].into_iter()
+                    .all(|v| v.is_finite() && v > 0.0)
+                    && a.bid <= a.ask && b.bid <= b.ask
+                    && spread.is_finite() && spread.abs() <= ts.spread_max;
+                if quoted {
+                    score = score.max(spread);
+                }
+                if blocked || priority == HistoryPriority::LotReady
+                    || ![(ex_a, a), (ex_b, b)].into_iter().all(|(ex, tick)| {
+                        tick.vol.is_finite() && tick.vol > 0.0
+                            && crate::state::turnover_is_fresh(ex, now, tick.volume_updated_ms)
+                    })
                 {
                     continue;
                 }
-                let spread = (*bid_a / *ask_b - 1.0) * 100.0;
-                if spread.is_finite() && spread.abs() <= spread_max {
-                    score = score.max(spread);
+                for p in profiles.iter().filter(|p| {
+                    p.is_active && p.strategy_type == "ema"
+                        && !p.disabled_exchanges.contains(ex_a) && !p.disabled_exchanges.contains(ex_b)
+                        && a.vol.min(b.vol) >= p.min_volume_millions * 1_000_000.0
+                }) {
+                    priority = HistoryPriority::Liquid;
+                    if quoted && a.bid < a.ask && b.bid < b.ask
+                        && spread >= 0.0 && spread <= p.max_entry_spread
+                        && grid(ex_a).zip(grid(ex_b)).is_some_and(|(ga, gb)| {
+                            crate::prewarm_quantity_at([a.bid, b.ask], p, &[ga, gb], ts, now).is_some()
+                        })
+                    {
+                        priority = HistoryPriority::LotReady;
+                        break;
+                    }
                 }
             }
         }
         venues.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        groups.push((score, pair, venues));
+        counts[priority as usize] += 1;
+        groups.push((priority, score, pair, venues));
     }
-    groups.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    groups.into_iter()
-        .flat_map(|(_, pair, venues)| venues.into_iter().map(move |(venue, _, _)| (venue, pair.clone())))
-        .collect()
+    groups.sort_unstable_by(|a, b| b.0.cmp(&a.0)
+        .then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    let jobs = groups.into_iter()
+        .flat_map(|(_, _, pair, venues)| venues.into_iter().map(move |(venue, _)| (venue, pair.clone())))
+        .collect();
+    (jobs, counts)
 }
 
 // Lazily stamp each symbol when its first venue gets a fetch slot. A slow
@@ -501,23 +547,23 @@ impl SymbolHistory {
 pub async fn run(
     http: Client,
     prices: PriceMap,
-    books: L2OrderbookMap,
+    ctx: Arc<EngineContext>,
     settings: Arc<RwLock<shared::TechnicalSettings>>,
+    profiles: Arc<RwLock<Vec<shared::TradingSettings>>>,
 ) {
     use futures_util::{stream, StreamExt};
 
     tokio::time::sleep(std::time::Duration::from_secs(15)).await;
     // One bounded headroom wait for the initial cohort, even if a public
     // stream stays offline. A separate 60 s wait per job could take hours.
-    wait_for_market_headroom(&books).await;
-    let (spread_max, initial_tau) = {
-        let ts = settings.read().await;
-        (ts.spread_max, ts.ema_tau_secs)
-    };
-    let jobs = history_jobs(&prices, spread_max);
+    wait_for_market_headroom(&ctx.l2_books).await;
+    let ts = settings.read().await.clone();
+    let profiles = profiles.read().await.clone();
+    let (jobs, counts) = history_jobs(&prices, &ctx, &ts, &profiles, crate::engine::utils::now_ms());
     info!(
-        "[ema_warmup] Starting EMA warmup: fetching candles for {} unique (exchange, pair) combos (tau={}s)",
-        jobs.len(), initial_tau
+        "[ema_warmup] Starting EMA warmup: fetching candles for {} unique (exchange, pair) combos (tau={}s), symbols LotReady={} Liquid={} Other={}",
+        jobs.len(), ts.ema_tau_secs, counts[HistoryPriority::LotReady as usize],
+        counts[HistoryPriority::Liquid as usize], counts[HistoryPriority::Other as usize]
     );
     let started = std::time::Instant::now();
     // Spawn lazily. Each slot covers one venue request including retries
@@ -567,7 +613,7 @@ pub async fn run(
     // Ten minutes of ticks alone cannot establish directional persistence.
     let http2 = http.clone();
     let prices2 = prices.clone();
-    let books2 = books.clone();
+    let books2 = ctx.l2_books.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(600)).await; // 10 min
@@ -919,12 +965,71 @@ mod tests {
                 bid, ask, ..Default::default()
             });
         }
-        let jobs = history_jobs(&prices, 5.0);
+        let ts = shared::TechnicalSettings { spread_max: 5.0, ..Default::default() };
+        let (jobs, counts) = history_jobs(&prices, &EngineContext::default(), &ts, &[], 1_000);
+        assert_eq!(counts, [4, 0, 0]); // Four shared symbols across nine venue jobs.
         let labels: Vec<_> = jobs.iter().map(|(ex, pair)| format!("{ex}:{pair}")).collect();
         assert_eq!(labels, [
             "binance:NEAR", "gate:NEAR", "kucoin:NEAR", "binance:SMALL", "kucoin:SMALL",
             "binance:COLD", "kucoin:COLD", "binance:OUTLIER", "kucoin:OUTLIER",
         ]);
+    }
+
+    #[test]
+    fn history_order_prefers_active_liquid_lots_without_dropping_other_symbols() {
+        let now = 1_000_000;
+        let ctx = EngineContext::default();
+        let prices = PriceMap::default();
+        let ts = shared::TechnicalSettings { blacklist: "blocked".into(), ..Default::default() };
+        let profile = shared::TradingSettings {
+            is_active: true, trade_volume: 6.0, min_volume_millions: 0.5, ..Default::default()
+        };
+        for (pair, bid) in [
+            ("BLOCKED", 1.06), ("STALE", 1.05), ("THIN", 1.04), ("LARGE", 1.03),
+            ("READY", 1.02), ("SMALL", 1.01), ("COLD", 0.0),
+        ] {
+            for ex in ["binance", "kucoin"] {
+                let (bid, ask) = if ex == "kucoin" { (bid, bid + 0.001) } else { (0.999, 1.0) };
+                let tick = shared::TickerData {
+                    bid, ask,
+                    vol: if pair == "THIN" && ex == "binance" { 499_999.0 } else { 500_000.0 },
+                    volume_updated_ms: now - if ex == "binance" { 630_000 }
+                        else if pair == "STALE" { 150_001 } else { 150_000 },
+                    ..Default::default()
+                };
+                prices.entry(ex.into()).or_default().insert(pair.into(), tick);
+                let key = format!("{ex}:{pair}");
+                let step = if pair == "LARGE" && ex == "kucoin" { 10.0 } else { 1.0 };
+                ctx.specifications.insert(key.clone(), crate::engine::specification::Specification {
+                    fetched_ms: now, quantity_step: step, price_tick: 0.001,
+                    min_quantity: step, max_quantity: 100.0, min_notional: 0.0,
+                });
+                ctx.multipliers.insert(key.clone(), step);
+                ctx.tick_sizes.insert(key, 0.001);
+            }
+        }
+        let order = |profiles: &[shared::TradingSettings]| {
+            let (jobs, counts) = history_jobs(&prices, &ctx, &ts, profiles, now);
+            let pairs = jobs.chunks(2).map(|jobs| {
+                assert_eq!(jobs[0].0, "binance");
+                assert_eq!(jobs[1].0, "kucoin");
+                assert_eq!(jobs[0].1, jobs[1].1);
+                jobs[0].1.clone()
+            }).collect::<Vec<_>>();
+            (pairs, counts)
+        };
+        let disabled = shared::TradingSettings {
+            trade_volume: 10.0, disabled_exchanges: vec!["kucoin".into()], ..profile.clone()
+        };
+        let inactive = shared::TradingSettings { trade_volume: 10.0, is_active: false, ..profile.clone() };
+        assert_eq!(order(&[inactive.clone(), disabled.clone()]), order(&[]));
+        let larger = shared::TradingSettings { is_active: true, ..inactive.clone() };
+        let (pairs, counts) = order(&[inactive, disabled, profile.clone()]);
+        assert_eq!(pairs, ["READY", "SMALL", "LARGE", "COLD", "BLOCKED", "STALE", "THIN"]);
+        assert_eq!(counts, [3, 2, 2]);
+        assert_eq!(order(&[profile.clone(), larger]).0[0], "LARGE");
+        ctx.specifications.remove("binance:READY");
+        assert_eq!(order(&[profile]).0[0], "SMALL");
     }
 
     #[tokio::test]
