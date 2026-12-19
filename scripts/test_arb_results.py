@@ -101,6 +101,65 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("PUSDT | фильтр устойчивости спреда | 230", report)
         self.assertNotIn("D0USDT", report)
 
+    def test_min_lot_uses_profile_reserve_and_keeps_snapshot_results_separate(self):
+        state = self.state
+        now = state["as_of_ms"]
+        state["profile"].update(notional_usdt=12.5, volume_tolerance_pct=8, min_depth_percent=250)
+        analysis = state["analysis"]
+        analysis["counts"].update({"min_lot/no_smaller_lot": 3, "min_lot/eligible": 2,
+                                   "min_lot/reserve_depth": 4, "min_lot/ioc_volume": 1})
+        row = dict(pair="TESTUSDT", direction="kucoin>binance", recorded_ms=now,
+                   default_quantity=110, quantity=102.5, gross_pct=1.50421, required_pct=1.41,
+                   stop_net_pct=-0.22811, reason="ioc_entry_budget")
+        analysis["execution"] = [dict(row, pair="FIRSTUSDT", l1_pct=1.60)]
+        analysis["lot_trials"] = [row, dict(row, pair="OTHERUSDT", stop_net_pct=None, reason="entry_depth")]
+        analysis["profile_reasons"] = [dict(pair="ABCUSDT", reason="book_freshness", count=5)]
+        report = results.render(state, now)
+        before, rest = report.split("### Проверка меньшего лота для EMA")
+        block, after = rest.split("### Проверка стандартного лота")
+        self.assertIn("FIRSTUSDT", before)
+        self.assertNotIn("TESTUSDT", before + after)
+        self.assertIn("отдельные снимки без подтверждения входа", block)
+        self.assertIn("12.5 USDT с допуском ±8%", block)
+        self.assertIn("Резерв глубины остался прежним — 31.25 USDT", block)
+        self.assertIn("Всего снимков — 10. Без меньшего лота в пределах допуска — 3.", block)
+        self.assertIn("Проверка меньшего лота пройдена в 2 из 7", block)
+        self.assertIn("мало ликвидности — 4", block)
+        self.assertIn("объём по лимитной цене вне допуска — 1", block)
+        self.assertIn(f"{results.stamp(now)} | TESTUSDT | kucoin → binance | 110 → 102.5 | "
+                      "1.5042 | 1.4100 | -0.2281 | не хватает запаса при лимитной цене", block)
+        self.assertIn("1.4100 | — | недостаточно глубины для входа", block)
+        self.assertIn("ABCUSDT | стакан устарел или не прошёл проверку | 5", after)
+        self.assertNotIn("min_lot", report)
+
+    def test_min_lot_omits_empty_section_and_handles_no_smaller_quantity(self):
+        now = self.state["as_of_ms"]
+        analysis = self.state["analysis"]
+        self.assertNotIn("меньшего лота", results.render(self.state, now))
+        analysis["lot_trials"] = []
+        analysis["counts"]["min_lot/eligible"] = 0
+        self.assertNotIn("меньшего лота", results.render(self.state, now))
+        analysis["counts"]["min_lot/no_smaller_lot"] = 5
+        report = results.render(self.state, now)
+        self.assertIn("Без меньшего лота в пределах допуска — 5", report)
+        self.assertNotIn("0 из 0", report)
+        self.assertNotIn("Цель на каждой бирже", report)
+        self.assertNotIn("Почему не подошёл обычный лот", report)
+
+    def test_min_lot_paper_totals_and_details_are_labelled_only_in_models(self):
+        now = self.state["as_of_ms"]
+        analysis = self.state["analysis"]
+        analysis["paper_totals"]["min_lot"] = dict(wins=1, losses=0, incomplete=0, net_usdt=0.01)
+        analysis["paper_closed"] = [dict(lane="min_lot", pair="TESTUSDT", entry_ms=now-500,
+                                         end_ms=now, outcome="TP", entry_gross_pct=1.17, net_usdt=0.01)]
+        live, paper = results.render(self.state, now).split("## Виртуальные сделки")
+        self.assertNotIn("меньшим лотом", live)
+        self.assertIn("прибыльных пар 0", live)
+        self.assertIn("Профиль с меньшим лотом — прибыльных 1", paper)
+        self.assertIn("TESTUSDT | Профиль с меньшим лотом | 1.1700", paper)
+        self.assertIn("меняется только количество монет", paper)
+        self.assertIn("включая глубину стаканов и расходы", paper)
+
     def test_signed_convergence_for_balanced_verified_pairs_and_overlapping_rejections(self):
         row = dict(id=14, pair="EXAMPLEUSDT", entry_time=1700000000000, exit_time=1700000001000,
                    status="CLOSED", close_reason="TP", verified=True, balanced=True,

@@ -126,8 +126,8 @@ def common_quantity_step(a, b):
     return multiple / SCALE
 
 
-def lot_size(notional, price, step_a, step_b, tolerance_pct, price_b=None):
-    """Nearest common lot within the notional ranges of both entry prices."""
+def lot_size(notional, price, step_a, step_b, tolerance_pct, price_b=None, *, smallest=False):
+    """Nearest or smallest common lot in both discovery notional ranges."""
     step = common_quantity_step(step_a, step_b)
     if price_b is None:
         price_b = price
@@ -147,7 +147,7 @@ def lot_size(notional, price, step_a, step_b, tolerance_pct, price_b=None):
         return None
     # Rust f64::round rounds positive half-steps up, unlike Python round.
     preferred = math.floor(notional / price / step + 0.5)
-    quantity = min(max(preferred, minimum), maximum) * step
+    quantity = (minimum if smallest else min(max(preferred, minimum), maximum)) * step
     epsilon = notional * 1e-9
     if not all(lower - epsilon <= quantity * p <= upper + epsilon for p in (price, price_b)):
         return None
@@ -326,6 +326,11 @@ def evaluate(sample, profile):
     return _price_candidate(sample, profile)
 
 
+def evaluate_minimum_lot(sample, profile):
+    """Test a strictly smaller EMA lot with complete contemporaneous evidence."""
+    return _price_candidate(sample, profile, minimum_lot=True)
+
+
 def evaluate_funding(sample, profile):
     """Screen a capture at a single instant using only fresh cached schedules."""
     info_a, info_b = sample.get("funding_a"), sample.get("funding_b")
@@ -363,7 +368,8 @@ def diagnose_nomination_sample(sample, profile, bypass_volume=False):
     return _price_candidate(sample, profile, diagnostic=True, bypass_volume=bypass_volume)
 
 
-def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, funding_credit=None):
+def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, funding_credit=None,
+                     minimum_lot=False):
     spread = sample.get("spread") or {}
     exchange_a, exchange_b = spread.get("exchangeA"), spread.get("exchangeB")
     if {exchange_a, exchange_b} != {"binance", "kucoin"}:
@@ -372,6 +378,9 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
     if not isinstance(now_ms, int):
         return None, "timestamp"
     book_a, book_b = sample.get("book_a"), sample.get("book_b")
+    if minimum_lot and any(not isinstance(book, dict) or "received_ms" not in book
+                           for book in (book_a, book_b)):
+        return None, "book_freshness"
     rejection = book_rejection(book_a, book_b, now_ms, profile["max_book_skew_ms"])
     if rejection:
         return None, rejection
@@ -400,7 +409,7 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
     # execution books keep updating. Do not count the frozen ticker as live.
     for venue, book in (("A", book_a), ("B", book_b)):
         source = spread.get("sourceMs" + venue)
-        if not diagnostic and source is not None and (
+        if not diagnostic and (minimum_lot or source is not None) and (
             not isinstance(source, int)
             or not fresh_timestamp(source // 1_000 * 1_000, now_ms, 1_999)
         ):
@@ -427,9 +436,19 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
         return None, "discovery_prices"
     target, tolerance = profile["notional_usdt"], profile["volume_tolerance_pct"]
     step_a, step_b = spec_a.get("quantity_step"), spec_b.get("quantity_step")
-    quantity = lot_size(target, discovery_a, step_a, step_b, tolerance, discovery_b)
-    if quantity is None:
+    lot_args = (target, discovery_a, step_a, step_b, tolerance, discovery_b)
+    default_quantity = lot_size(*lot_args)
+    if default_quantity is None:
         return None, "lot_grid"
+    quantity = default_quantity
+    if minimum_lot:
+        # Fix the quantity before inspecting deeper prices. Never search for
+        # a passing size or scale down the reserve based on the smaller fill.
+        quantity = lot_size(*lot_args, smallest=True)
+        if quantity is None:
+            return None, "lot_grid"
+        if quantity >= default_quantity:
+            return None, "no_smaller_lot"
 
     opening_a = book_a["bids" if short_a else "asks"]
     opening_b = book_b["asks" if short_a else "bids"]
@@ -465,13 +484,13 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
     if not diagnostic:
         for exchange, key in ((exchange_a, "fee_a_updated_ms"), (exchange_b, "fee_b_updated_ms")):
             stamp = sample.get(key)
-            if exchange not in fee_overrides and (
+            if (minimum_lot or exchange not in fee_overrides) and (
                 not isinstance(stamp, int) or not 0 <= now_ms - stamp <= FEE_TTL_MS
             ):
                 return None, "fee_freshness"
         # New captures record explicit nulls when the live cache is stale.
         # Pre-upgrade books lacked these keys and cannot prove the blackout.
-        if not funding and ("funding_a" in sample or "funding_b" in sample):
+        if not funding and (minimum_lot or "funding_a" in sample or "funding_b" in sample):
             schedules = [sample.get(key) for key in ("funding_a", "funding_b")]
             if not all(isinstance(info, dict) and isinstance(info.get("next_ts"), int)
                        for info in schedules):
@@ -640,6 +659,8 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
         "sample_index": sample.get("_replay_index"),
         "funding_deadline_ms": funding_deadline,
     })
+    if minimum_lot:
+        event["default_quantity"] = default_quantity
     if diagnostic:
         return {
             **volume_data, **event,

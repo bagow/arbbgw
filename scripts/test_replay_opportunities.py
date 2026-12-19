@@ -965,23 +965,27 @@ class ReplayParityTests(unittest.TestCase):
         self.profile["k_sigma"] = 1
         self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "eligible")
 
-    def test_each_opening_side_uses_its_own_price_for_the_reserve(self):
+    def _six_usdt_books(self, short_a):
         self.profile.update(notional_usdt=6, min_depth_percent=500, min_entry_spread=1,
                             min_structural_deviation=0.35, hard_stop_percent=0.4)
+        high, low = ("a", "b") if short_a else ("b", "a")
+        s = self.sample["spread"]
+        s.update(direction="binance>kucoin" if short_a else "kucoin>binance",
+                 spread=1.29886, structural_spread=0.54)
+        self.sample["spec_a"].update(quantity_step=1, price_tick=0.000001, max_quantity=5000)
+        self.sample["spec_b"].update(quantity_step=10, price_tick=0.000001, max_quantity=5000)
+        sell, buy = self.sample["book_" + high], self.sample["book_" + low]
+        sell.update(bids=[[0.008267, 3660]], asks=[[0.008268, 740]])
+        buy.update(bids=[[0.008160, 740]], asks=[[0.008161, 5000]])
+        for leg in ("a", "b"):
+            s["bid" + leg.upper()] = self.sample["book_" + leg]["bids"][0][0]
+            s["ask" + leg.upper()] = self.sample["book_" + leg]["asks"][0][0]
+        return sell, buy
+
+    def test_each_opening_side_uses_its_own_price_for_the_reserve(self):
         for short_a in (True, False):
             with self.subTest(short_a=short_a):
-                high, low = ("a", "b") if short_a else ("b", "a")
-                s = self.sample["spread"]
-                s.update(direction="binance>kucoin" if short_a else "kucoin>binance",
-                         spread=1.29886, structural_spread=0.54)
-                self.sample["spec_a"].update(quantity_step=1, price_tick=0.000001, max_quantity=5000)
-                self.sample["spec_b"].update(quantity_step=10, price_tick=0.000001, max_quantity=5000)
-                sell, buy = self.sample["book_" + high], self.sample["book_" + low]
-                sell.update(bids=[[0.008267, 3660]], asks=[[0.008268, 740]])
-                buy.update(bids=[[0.008160, 740]], asks=[[0.008161, 5000]])
-                for leg in ("a", "b"):
-                    s["bid" + leg.upper()] = self.sample["book_" + leg]["bids"][0][0]
-                    s["ask" + leg.upper()] = self.sample["book_" + leg]["asks"][0][0]
+                sell, buy = self._six_usdt_books(short_a)
 
                 # The higher venue has 30.25722 USDT. The lower venue's
                 # 3676.02-coin requirement would incorrectly veto its 3660.
@@ -995,6 +999,126 @@ class ReplayParityTests(unittest.TestCase):
                 self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "reserve_depth")
                 self.assertEqual(replay.evaluate(self.sample, dict(self.profile, min_depth_percent=0))[1],
                                  "eligible")
+
+    def _minimum_lot_books(self, short_a=True):
+        sides = self._six_usdt_books(short_a)
+        self.sample["spec_a"]["quantity_step"] = 2
+        self.sample["spec_b"]["quantity_step"] = 3
+        self.sample["spread"].update(sourceMsA=99_000, sourceMsB=99_000)
+        self.sample.update(funding_a={"rate": 0, "next_ts": 800_000},
+                           funding_b={"rate": 0, "next_ts": 700_001})
+        return sides
+
+    def test_minimum_lot_uses_both_discovery_prices_and_keeps_default(self):
+        for short_a, expected in ((True, 726), (False, 738)):
+            with self.subTest(short_a=short_a):
+                _, buy = self._minimum_lot_books(short_a)
+                normal, _ = replay.evaluate(self.sample, self.profile)
+                self.assertEqual(normal["quantity"], expected)
+                self.assertNotIn("default_quantity", normal)
+                # Common step 6. At the cheaper venue, 624 coins miss $5.10.
+                event, reason = replay.evaluate_minimum_lot(self.sample, self.profile)
+                self.assertEqual(reason, "eligible")
+                self.assertEqual(event["quantity"], 630)
+                self.assertEqual(event["default_quantity"], expected)
+                self.assertEqual(event["funding_deadline_ms"], 640_001)
+                self.assertEqual(event["fixed_cost_pct"], normal["fixed_cost_pct"])
+                self.assertEqual(replay.evaluate(self.sample, self.profile)[0], normal)
+
+                # The last level needed for the larger entry breaches the stop.
+                buy["asks"] = [[0.008161, 630], [0.008190, 5000]]
+                self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "ioc_hard_stop")
+                self.assertEqual(replay.evaluate_minimum_lot(self.sample, self.profile)[0], event)
+                buy["asks"][0][1] = 629
+                self.assertEqual(replay.evaluate_minimum_lot(self.sample, self.profile),
+                                 (None, "ioc_hard_stop"))
+
+    def test_minimum_lot_keeps_full_reserve_and_prices_unwind_at_selected_size(self):
+        for short_a in (True, False):
+            with self.subTest(short_a=short_a):
+                sell, buy = self._minimum_lot_books(short_a)
+                buy["bids"] = [[0.008160, 630]]
+                self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "unwind_depth")
+                self.assertEqual(replay.evaluate_minimum_lot(self.sample, self.profile)[1], "eligible")
+                buy["bids"][0][1] = 629
+                self.assertEqual(replay.evaluate_minimum_lot(self.sample, self.profile),
+                                 (None, "unwind_depth"))
+                buy["bids"].append([0.008100, 120])
+                self.assertEqual(replay.evaluate_minimum_lot(self.sample, self.profile),
+                                 (None, "hard_stop_compatibility"))
+                buy["bids"] = [[0.008160, 740]]
+                # Each side covers five smaller lots but falls short of $30.
+                for levels in (sell["bids"], buy["asks"]):
+                    size = levels[0][1]
+                    levels[0][1] = 3600
+                    self.assertEqual(replay.evaluate_minimum_lot(self.sample, self.profile),
+                                     (None, "reserve_depth"))
+                    levels[0][1] = size
+
+    def test_minimum_lot_does_not_search_for_a_different_passing_size(self):
+        self._minimum_lot_books()
+        # Discovery permits 624 coins. The cheaper L2 fill would drop below
+        # $5.10, so recalculating a larger lot from L2 would hide a rejection.
+        original = self.sample["spread"].copy()
+        self.sample["spread"].update(bidA=0.008281, askA=0.008282, bidB=0.008174, askB=0.008175,
+                                     spread=1.29664)
+        self.assertEqual(replay.evaluate_minimum_lot(self.sample, self.profile),
+                         (None, "actual_volume"))
+        self.sample["spread"] = original
+        self.sample["spec_b"]["min_quantity"] = 631
+        self.assertEqual(replay.evaluate_minimum_lot(self.sample, self.profile),
+                         (None, "specification_b"))
+        self.sample["spec_b"]["quantity_step"] = 100
+        self.assertEqual(replay.evaluate(self.sample, self.profile)[0]["quantity"], 700)
+        self.assertEqual(replay.evaluate_minimum_lot(self.sample, self.profile),
+                         (None, "no_smaller_lot"))
+        self.sample["spec_b"]["quantity_step"] = 500
+        self.assertEqual(replay.evaluate_minimum_lot(self.sample, self.profile), (None, "lot_grid"))
+
+    def test_minimum_lot_requires_complete_current_evidence_even_in_legacy_samples(self):
+        self._minimum_lot_books()
+        for section, keys, reason in (
+            (None, ("funding_a", "funding_b"), "funding_unavailable"),
+            ("spread", ("sourceMsA", "sourceMsB"), "ticker_freshness"),
+            (None, ("fee_a_updated_ms", "fee_b_updated_ms"), "fee_freshness"),
+        ):
+            for missing in ((keys[0],), (keys[1],), keys):
+                with self.subTest(missing=missing):
+                    row = copy.deepcopy(self.sample)
+                    source = row[section] if section else row
+                    for key in missing:
+                        del source[key]
+                    self.assertEqual(replay.evaluate_minimum_lot(row, self.profile), (None, reason))
+        for side in ("a", "b"):
+            with self.subTest(side=side):
+                row = copy.deepcopy(self.sample)
+                del row["book_" + side]["received_ms"]
+                self.assertEqual(replay.evaluate_minimum_lot(row, self.profile), (None, "book_freshness"))
+        for section, key, value, reason in (
+            ("spread", "sourceMsA", 98_999, "ticker_freshness"),
+            ("spread", "sourceMsB", None, "ticker_freshness"),
+            ("spread", "structural_verified", False, "structural_regime"),
+            ("book_a", "received_ms", 99_249, "book_freshness"),
+            ("book_b", "updated_ms", 99_249, "book_freshness"),
+            ("book_b", "received_ms", 99_559, "book_skew"),
+            ("spec_a", "fetched_ms", 0, "specification_a"),
+            ("funding_b", "next_ts", 700_000, "funding_blackout"),
+        ):
+            with self.subTest(section=section, key=key, value=value):
+                row = copy.deepcopy(self.sample)
+                row[section][key] = value
+                self.assertEqual(replay.evaluate_minimum_lot(row, self.profile), (None, reason))
+        legacy = copy.deepcopy(self.sample)
+        for side in ("a", "b"):
+            del legacy["book_" + side]["received_ms"]
+            del legacy["funding_" + side]
+            del legacy["spread"]["sourceMs" + side.upper()]
+        self.assertEqual(replay.evaluate(legacy, self.profile)[1], "eligible")
+        self.assertEqual(replay.evaluate_minimum_lot(legacy, self.profile), (None, "book_freshness"))
+        overrides = dict(self.profile, fee_overrides={"binance": 0.0005})
+        self.sample["fee_a_updated_ms"] = 100_001
+        self.assertEqual(replay.evaluate(self.sample, overrides)[1], "eligible")
+        self.assertEqual(replay.evaluate_minimum_lot(self.sample, overrides), (None, "fee_freshness"))
 
     def test_ema_funding_blackout_and_deadline(self):
         self.sample["funding_a"] = {"rate": 0.0, "next_ts": 700_000}

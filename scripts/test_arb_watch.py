@@ -704,6 +704,74 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(a.counters["profile/book_freshness"], 1)
             self.assertEqual(a.counters["invalid_book/" + expected], 1)
 
+    def lot_sample(self, delay=0, step=0.01):
+        row = self.next_books(self.samples[0], delay)
+        now = row["recorded_ms"]
+        row.pop("nomination_ms", None)
+        row.update(capture_reason="discovery", funding_a=dict(next_ts=3_600_000, rate=0),
+                   funding_b=dict(next_ts=3_600_000, rate=0))
+        row["spread"].update(has_structural_spread=True, sourceMsA=now - 50, sourceMsB=now - 50)
+        # 1.00 passes on average, but its final level violates the price cap.
+        row["book_a"]["bids"] = [[101.1, 0.90], [100.6, 2]]
+        row["spec_a"]["quantity_step"] = step
+        return row
+
+    def test_minimum_lot_has_its_own_confirmation_and_cannot_change_profile_or_ledger(self):
+        a = watch.Analysis()
+        for ms in (0, 250, 500):
+            a.sample(self.lot_sample(ms), self.profile)
+        self.assertEqual(a.counters["profile/ioc_entry_budget"], 3)
+        self.assertEqual(a.counters["profile/eligible"], 0)
+        self.assertEqual(a.counters["min_lot/eligible"], 3)
+        result, = a.snapshot()["lot_trials"]
+        self.assertEqual(result["default_quantity"], 1.0)
+        self.assertAlmostEqual(result["quantity"], 0.86)
+        self.assertEqual(result["reason"], "ioc_entry_budget")
+        self.assertAlmostEqual(result["gross_pct"], 1.1)
+        self.assertEqual(result["recorded_ms"], 100_500)
+        pos = a.forward.open["min_lot", "TESTUSDT"]
+        self.assertTrue(pos["pending_fill"])
+        self.assertNotIn(("profile", "TESTUSDT"), a.forward.open)
+        self.assertEqual(self.profile["notional_usdt"], 101.1)
+        self.assertNotIn("ledger", a.snapshot())
+        a.sample(dict(self.lot_sample(600), build_sha="next", capture_reason="outcome_followup"),
+                 self.profile)
+        self.assertFalse(a.snapshot()["lot_trials"])
+        self.assertFalse(a.forward.open)
+        self.assertFalse(a.counters["min_lot/eligible"])
+
+    def test_smaller_lot_must_persist_and_pass_continuously_for_half_a_second(self):
+        a = watch.Analysis()
+        for ms in (0, 250):
+            a.sample(self.lot_sample(ms), self.profile)
+        a.sample(self.lot_sample(500, step=0.1), self.profile)
+        key = ("min_lot", "TESTUSDT")
+        self.assertNotIn(key, a.forward.open)
+        a.sample(self.lot_sample(750, step=0.1), self.profile)
+        row = self.lot_sample(1_000, step=0.1)
+        row["spread"]["has_structural_spread"] = False
+        a.sample(row, self.profile)
+        self.assertEqual(a.counters["min_lot/eligible"], 4)
+        self.assertNotIn(key, a.forward.open)
+        for ms in (1_250, 1_500):
+            a.sample(self.lot_sample(ms, step=0.1), self.profile)
+            self.assertNotIn(key, a.forward.open)
+        a.sample(self.lot_sample(1_750, step=0.1), self.profile)
+        self.assertAlmostEqual(a.forward.open[key]["entry"]["quantity"], 0.9)
+
+    def test_minimum_lot_is_never_tried_for_a_nomination_or_an_eligible_standard_lot(self):
+        a = watch.Analysis()
+        with patch.object(watch.replay, "evaluate_minimum_lot") as minimum:
+            a.sample(dict(self.lot_sample(), capture_reason="unstable_l1_nomination"), self.profile)
+            row = self.lot_sample(100)
+            row["book_a"]["bids"] = [[101.1, 2]]
+            a.sample(row, self.profile)
+            self.assertEqual(a.counters["profile/eligible"], 1)
+            row = self.lot_sample(200)
+            row["spread"]["structural_spread"] = 1.1
+            a.sample(row, self.profile)
+            minimum.assert_not_called()
+
     def test_headline_spread_can_disappear_at_full_size(self):
         a = watch.Analysis()
         row = self.samples[0]

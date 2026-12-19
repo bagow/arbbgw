@@ -76,6 +76,13 @@ CHECKS = {
     "specification": "нет актуальных условий контракта",
     "actual_volume": "объём выходит за пределы допуска",
     "min_notional": "размер ордера ниже минимума",
+    "specification_a": "нарушены условия контракта на первой бирже",
+    "specification_b": "нарушены условия контракта на второй бирже",
+    "ioc_price": "не удалось подобрать лимитную цену",
+    "ioc_volume": "объём по лимитной цене вне допуска",
+    "ioc_min_notional": "сумма по лимитной цене ниже минимума",
+    "ioc_specification_a": "лимитная заявка не проходит условия первой биржи",
+    "ioc_specification_b": "лимитная заявка не проходит условия второй биржи",
     "ioc_hard_stop": "лимит заявки слишком близок к стопу",
     "funding_unavailable": "неизвестно расписание фандинга",
     "funding_blackout": "близко время фандинга",
@@ -87,6 +94,7 @@ CHECKS = {
 
 MODEL = {
     "profile": "Профиль",
+    "min_lot": "Профиль с меньшим лотом",
     "no_persistence": "Без фильтра устойчивости",
     "ema_next": "Базовая модель 0,05%",
     "tight_next": "Базовая модель 0,025%",
@@ -114,6 +122,51 @@ OUTCOME = {
     "INVALID_DATA": "ошибка данных",
     "OVERLOAD": "пропуск записей",
 }
+
+
+def lot_comparison(analysis, profile):
+    results = {key.split("/", 1)[1]: n for key, n in analysis["counts"].items()
+               if key.startswith("min_lot/") and n}
+    trials = analysis.get("lot_trials", [])[:6]
+    if not results and not trials:
+        return []
+    lines = ["### Проверка меньшего лота для EMA", "",
+             "Наименьший допустимый лот проверяли на обычных снимках с устойчивой EMA, "
+             "где лучшие цены покрывали расходы и запас профиля, а стандартный лот не прошёл "
+             "проверку. Это отдельные снимки без подтверждения входа."]
+    target, tolerance = profile.get("notional_usdt"), profile.get("volume_tolerance_pct")
+    depth = profile.get("min_depth_percent")
+    if target is not None and tolerance is not None:
+        reserve = f" — {target * depth / 100:g} USDT" if depth is not None else ""
+        lines.append(f"Цель на каждой бирже — {target:g} USDT с допуском ±{tolerance:g}%. "
+                     f"Резерв глубины остался прежним{reserve}.")
+    if results:
+        total = sum(results.values())
+        unavailable = results.pop("no_smaller_lot", 0)
+        passed = results.pop("eligible", 0)
+        lines += ["", f"Всего снимков — {total}. Без меньшего лота в пределах допуска — {unavailable}."]
+        if total > unavailable:
+            lines.append(f"Проверка меньшего лота пройдена в {passed} из {total - unavailable} случаев.")
+        if results:
+            lines.append("")
+        for reason, n in sorted(results.items(), key=lambda item: -item[1]):
+            lines.append(f"- {CHECKS.get(reason, reason)} — {n}")
+    if trials:
+        lines += ["", "Последний подходящий снимок по каждому из шести последних направлений. "
+                  "Для меньшего лота указаны спред по средним ценам и оценка немедленного "
+                  "закрытия по худшим уровням с комиссиями.", "",
+                  "| Время по Киеву | Пара | Продажа → покупка | Монет, стандарт → минимум | "
+                  "Спред, % | Порог, % | Выход, % | Почему не подошёл обычный лот |",
+                  "|---|---|---|---:|---:|---:|---:|---|"]
+        for row in trials:
+            stop = row["stop_net_pct"]
+            exit_pct = "—" if stop is None else f"{stop:+.4f}"
+            reason = CHECKS.get(row["reason"], row["reason"])
+            lines.append(f"| {stamp(row['recorded_ms'])} | {row['pair']} | "
+                         f"{row['direction'].replace('>', ' → ')} | "
+                         f"{row['default_quantity']:g} → {row['quantity']:g} | "
+                         f"{row['gross_pct']:.4f} | {row['required_pct']:.4f} | {exit_pct} | {reason} |")
+    return lines + [""]
 
 
 def render(s, now, offline=False):
@@ -291,8 +344,12 @@ def render(s, now, offline=False):
                 check = "расчёт по объёму прошёл" if name == "priced" else CHECKS.get(name, name)
                 lines.append(f"- {check} — {n}")
         lines.append("")
+    comparison = lot_comparison(analysis, s.get("profile") or {})
+    lines += comparison
     reasons = [(k.split("/", 1)[1], n) for k, n in counts.items() if k.startswith("profile/")]
     if reasons:
+        if comparison:
+            lines += ["### Проверка стандартного лота", ""]
         lines += ["| Первое условие при проверке профиля | Снимков |", "|---|---:|"]
         for reason, n in sorted(reasons, key=lambda x: -x[1]):
             lines.append(f"| {CHECKS.get(reason, reason)} | {n} |")
@@ -349,15 +406,18 @@ def render(s, now, offline=False):
               "требует как минимум две доступные ранее цены выхода на весь объём с учётом комиссий "
               "за последние 10 минут. Проверки разных моделей могут относиться к одной возможности.",
               f"История позволила войти в {analysis.get('history_passed', 0)} случаях "
-              f"из {analysis.get('history_checked', 0)} проверок.",
-              "", f"Открыто в модели {analysis['paper_open']}.", ""]
+              f"из {analysis.get('history_checked', 0)} проверок."]
+    closed = analysis.get("paper_closed", [])
+    if "min_lot" in analysis["paper_totals"] or any(row["lane"] == "min_lot" for row in closed):
+        lines.append("В модели «Профиль с меньшим лотом» меняется только количество монет. "
+                     "Все проверки профиля, включая глубину стаканов и расходы, сохраняются.")
+    lines += ["", f"Открыто в модели {analysis['paper_open']}.", ""]
     for lane, results in analysis["paper_totals"].items():
         name = MODEL.get(lane, lane)
         lines += [f"- {name} — прибыльных {results['wins']}, убыточных {results['losses']}, "
                   f"без оценки {results['incomplete']} (из них одна доступная сторона "
                   f"{results.get('ONE_SIDED', 0) + results.get('EXIT_ONE_SIDED', 0)}), "
                   f"итог оценённых {results['net_usdt']:+.8f} USDT."]
-    closed = analysis.get("paper_closed", [])
     if closed:
         lines += ["", "### Последние проверки в моделях", "",
                   "Время сигнала указано по Киеву. Длительность отсчитывается от сигнала до конца проверки. "

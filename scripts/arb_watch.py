@@ -349,6 +349,10 @@ class Forward:
         seq = self.pending.setdefault(route, [])
         if seq and not 0 < now - seq[-1]["recorded_ms"] <= 250:
             seq.clear()
+        # The smallest common lot can shift at a rounding boundary. Confirm
+        # only a single executable quantity across the full observation.
+        if lane == "min_lot" and seq and seq[-1]["quantity"] != event["quantity"]:
+            seq.clear()
         seq.append(event)
         if len(seq) > 24:
             del seq[:-24]
@@ -466,6 +470,16 @@ class DiscoveryL1:
                     latest_ms=self.latest_ms, top=[row.copy() for row in top])
 
 
+# Only size-dependent failures can benefit from pricing a smaller common lot.
+# Limit this experiment to a single extra quote on the existing discovery books.
+SIZE_REJECTIONS = frozenset({
+    "entry_depth", "reserve_depth", "unwind_depth", "l2_entry_window",
+    "entry_budget", "hard_stop_compatibility", "actual_volume", "specification_a",
+    "specification_b", "ioc_volume", "ioc_specification_a", "ioc_specification_b",
+    "ioc_entry_budget", "ioc_hard_stop", "ioc_price",
+})
+
+
 class Analysis:
     def __init__(self):
         self.forward = Forward()
@@ -473,6 +487,7 @@ class Analysis:
         self.pairs = Counter()
         self.nearest = {}
         self.execution = {}
+        self.lot_trials = OrderedDict()
         self.last_build = None
         self.last_profile = None
         self.discovery_l1 = DiscoveryL1()
@@ -512,18 +527,18 @@ class Analysis:
                 self.forward.consider(name + "_recent", row, event, model)
 
     def economics(self, row, config):
-        """Check the price hurdle independently of fee refresh and L2 availability."""
+        """Record depth diagnostics and return whether the ticker clears the hurdle."""
         sp = row["spread"]
         reason = history_reason(sp)
         if reason != "stable":
             self.counters["l1/unstable"] += 1
             self.counters["history/" + reason] += 1
-            return
+            return False
         short_a = sp["direction"].partition(">")[0] == sp["exchangeA"]
         cost = replay.directional_ioc_break_even_pct(*replay.sample_fees(row, config), short_a, sp["spread"])
         if cost is None:
             self.counters["l1/no_estimate"] += 1
-            return
+            return False
         deviation = max(config["min_structural_deviation"],
                         config.get("k_sigma", 0) * (sp.get("spread_sigma_pct") or 0))
         hurdle = max(config["min_entry_spread"], max(0, sp["structural_spread"]) + cost + deviation)
@@ -534,12 +549,12 @@ class Analysis:
             self.nearest[pair] = dict(pair=pair, recorded_ms=row["recorded_ms"],
                                       gross_pct=sp["spread"], hurdle_pct=hurdle, delta_pct=delta)
         if delta < 0:
-            return
+            return False
         # Diagnose depth even if a fee refresh or schedule would block preflight.
         event, reason = replay.diagnose_nomination_sample(row, config)
         if reason != "priced":
             self.counters["l2/" + reason] += 1
-            return
+            return True
         if not event["budget_pass"]:
             reason = "entry_budget"
         elif not event["hard_stop_pass"]:
@@ -555,6 +570,25 @@ class Analysis:
                 required_pct=event["required_pct"], quantity=event["quantity"],
                 stop_net_pct=event["initial_stop_net_pct"],
             )
+        return True
+
+    def minimum_lot(self, row, config, rejection):
+        event, reason = replay.evaluate_minimum_lot(row, config)
+        self.counters["min_lot/" + reason] += 1
+        if event is None:
+            return None
+        sp = row["spread"]
+        key = sp["pair"], sp["direction"]
+        self.lot_trials[key] = dict(
+            pair=sp["pair"], direction=sp["direction"], recorded_ms=row["recorded_ms"],
+            reason=rejection, default_quantity=event["default_quantity"],
+            quantity=event["quantity"], gross_pct=event["gross_pct"],
+            required_pct=event["required_pct"], stop_net_pct=event["initial_stop_net_pct"],
+        )
+        self.lot_trials.move_to_end(key, last=False)
+        if len(self.lot_trials) > 6:
+            self.lot_trials.popitem()
+        return event
 
     def sample(self, row, config):
         now = row["recorded_ms"]
@@ -567,6 +601,7 @@ class Analysis:
             self.pairs.clear()
             self.nearest.clear()
             self.execution.clear()
+            self.lot_trials.clear()
             self.counters.clear()
             self.started_ms = now
             self.last_profile = config
@@ -606,10 +641,11 @@ class Analysis:
             if self.forward.pending:
                 if regular:
                     self.forward.consider("profile", row, None, config)
+                    self.forward.consider("min_lot", row, None, config)
                 self.forward.consider("no_persistence", row, None, config)
             return
         if regular:
-            self.economics(row, config)
+            clears_l1 = self.economics(row, config)
             event, reason = replay.evaluate(row, config) if funded is None else (None, "funding_priority")
             self.counters["profile/" + reason] += 1
             if reason == "book_freshness":
@@ -627,6 +663,11 @@ class Analysis:
                 self.counters["invalid_book/" + cause] += 1
             self.pairs[(name, reason)] += 1
             self.forward.consider("profile", row, event, config)
+            smaller = None
+            if clears_l1 and reason in SIZE_REJECTIONS:
+                smaller = self.minimum_lot(row, config, reason)
+            if smaller is not None or self.forward.pending:
+                self.forward.consider("min_lot", row, smaller, config)
         # Keep the alternate model separate even when both accept the same sample.
         event, reason = trial_event(row, config)
         self.counters["paper/" + reason] += 1
@@ -641,6 +682,7 @@ class Analysis:
                                  if not key[1].startswith("diagnostic_")})
         return dict(build=self.last_build, counts=dict(self.counters),
                     discovery_l1=self.discovery_l1.snapshot(),
+                    lot_trials=list(self.lot_trials.values()),
                     nearest=sorted(self.nearest.values(), key=lambda p: -p["delta_pct"])[:6],
                     execution=sorted(self.execution.values(), key=lambda p: -p["delta_pct"])[:6],
                     reasons=[dict(pair=pair, reason=why, count=n)
