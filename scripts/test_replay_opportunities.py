@@ -219,6 +219,25 @@ class ReplayOpportunityTests(unittest.TestCase):
                         dict(min_tick=float("nan")), dict(exit_gap=float("nan"))):
             self.assertIsNone(run(shrinking, **changes))
 
+    def test_confirmation_tracks_estimates_only_in_the_accepted_window(self):
+        def sample(ms, estimated=False, **changes):
+            row = dict(recorded_ms=ms, gross_pct=1.2, quantity=30,
+                       book_a_updated_ms=ms-10, book_b_updated_ms=ms-5,
+                       estimated_metadata=estimated)
+            return dict(row, **changes)
+        for estimate_at in range(3):
+            rows = [sample(1000 + 250*i, i == estimate_at) for i in range(3)]
+            first, second = replay.scanner_confirmations(
+                rows + [sample(t) for t in (1600, 1850, 2100)], 500,
+            )
+            self.assertTrue(first["estimated_metadata"])
+            self.assertFalse(second["estimated_metadata"])
+            self.assertEqual(rows[-1]["estimated_metadata"], estimate_at == 2)
+        for previous in ([sample(500, True)], [sample(900, True, quantity=5)],
+                         [sample(500, True, gross_pct=0.9), sample(750)]):
+            confirmed = replay.confirmed_entry(previous + [sample(t) for t in (1000, 1250, 1500)], 500)
+            self.assertEqual(confirmed, sample(1500))
+
     def test_confirmation_rejects_sparse_or_one_sided_book_updates(self):
         sparse = [
             {"quantity": 1, "recorded_ms": 1_000, "gross_pct": 1.0, "book_a_updated_ms": 990, "book_b_updated_ms": 995},

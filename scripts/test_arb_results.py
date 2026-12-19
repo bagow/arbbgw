@@ -155,6 +155,10 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("19.12.2026 15:02:39.900 | DOSUSDT | binance → kucoin | "
                       "1100 / 10 | 110 | 0.05312 / 0.0531563636 | 1.7235 / 1.7161 | -0.0684 / 1.7144 | -2.0368", books)
 
+        self.assertIn("-2.0368 | — |", books)
+        state["analysis"]["depth_examples"][0]["paired_capacity"] = 20
+        self.assertIn("-2.0368 | 20 |", results.render(state, now))
+
     def test_min_lot_uses_profile_reserve_and_keeps_snapshot_results_separate(self):
         state = self.state
         now = state["as_of_ms"]
@@ -309,6 +313,16 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("Ожидается первый снимок", live)
         self.assertIn("0.7057 | — | 0.993 | нет оценки выхода более 750 мс | —", paper)
         self.assertIn("0.7001 | 0.6524 | 0.993 | цель | +0.01100000", paper)
+
+    def test_mark_estimated_metadata_only_for_the_affected_model(self):
+        now = self.state["as_of_ms"]
+        row = dict(lane="tight_next", pair="DOSUSDT", entry_ms=now-316, end_ms=now,
+                   outcome="NO_ENTRY_QUOTE", entry_gross_pct=1.73598, net_usdt=None)
+        self.state["analysis"]["paper_closed"] = [row, dict(row, estimated_metadata=True)]
+        live, paper = results.render(self.state, now).split("## Виртуальные сделки")
+        self.assertNotIn("(оценочные данные)", live)
+        self.assertEqual(paper.count("(оценочные данные)"), 1)
+        self.assertIn("хотя бы на одном снимке", paper)
 
     def test_paper_l1_stop_and_unavailable_ticker_have_separate_unpriced_outcomes(self):
         now = self.state["as_of_ms"]

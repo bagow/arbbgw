@@ -1027,6 +1027,33 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(watch.replay.extra_close_cross_cost_pct(
                 updated, sample["book_a"], sample["book_b"]), 0)
 
+    def test_paired_capacity_tracks_both_marginal_prices_and_caps_at_lot(self):
+        capacity = watch.paired_depth_capacity
+        self.assertEqual(capacity([[104, 2], [102, 8]], [[100, 4], [101, 8]], 1, 10), 4)
+        self.assertEqual(capacity([[104, 4], [102, 8]], [[100, 2], [101, 8]], 1, 10), 4)
+        self.assertEqual(capacity([[104, 4]], [[100, 2], [101, 8]], 1, 3), 3)
+        self.assertEqual(capacity([[101, 10]], [[100, 20]], 1, 5), 0)
+        self.assertEqual(capacity([[0.0505, 10]], [[0.0500, 20]], 1, 5), 0)
+        self.assertEqual(capacity([[103, 0], [102, 2]], [[100, 0], [100.5, 5]], 1, 3), 2)
+        self.assertIsNone(capacity([[103, 10], [103, 10]], [[100, 5]], 1, 20))
+        self.assertIsNone(capacity([[103, 10]], [[100, 5], [99, 7]], 1, 20))
+        self.assertIsNone(capacity([], [[100, 5]], 1, 1))
+
+    def test_depth_capacity_below_hurdle_is_diagnostic_only(self):
+        a = watch.Analysis()
+        row = self.depth_sample()
+        sp = row["spread"]
+        cost = watch.replay.directional_ioc_break_even_pct(
+            *watch.replay.sample_fees(row, self.profile), True, sp["spread"],
+        )
+        sp["structural_spread"] = sp["spread"] + 0.1216 - cost - self.profile["min_structural_deviation"]
+        self.assertFalse(a.economics(row, self.profile))
+        result, = a.snapshot()["depth_examples"]
+        self.assertAlmostEqual(result["paired_capacity"], 0.1)
+        self.assertAlmostEqual(result["delta_pct"], -0.1216)
+        self.assertFalse(a.execution)
+        self.assertFalse(a.forward.open)
+
     def test_depth_example_uses_actual_opening_levels_in_either_direction(self):
         for short_a in (True, False):
             with self.subTest(short_a=short_a):
@@ -1041,6 +1068,7 @@ class MonitorTests(unittest.TestCase):
                 result, = a.snapshot()["depth_examples"]
                 self.assertEqual(result["direction"], row["spread"]["direction"])
                 self.assertEqual((result["sell_quantity"], result["buy_quantity"]), (0.1, 4))
+                self.assertEqual(result["paired_capacity"], 0.1)
                 self.assertAlmostEqual(result["sell_vwap"], 100.56)
                 self.assertAlmostEqual(result["buy_vwap"], 100)
                 self.assertEqual(result["quantity"], 1)

@@ -475,6 +475,43 @@ class DiscoveryL1:
                     latest_ms=self.latest_ms, top=[row.copy() for row in top])
 
 
+def paired_depth_capacity(bids, asks, minimum_pct, quantity):
+    """Matched base units whose two marginal prices still clear the entry floor.
+
+    This upper bound ignores tick rounding, minimum lot, EMA and fees. Never
+    price a larger order or a different route with this diagnostic.
+    """
+    if (not replay.valid_levels(bids, False) or not replay.valid_levels(asks, True)
+            or not replay.finite_positive(quantity)
+            or not math.isfinite(minimum_pct) or minimum_pct < 0):
+        return None
+    # A repeated aggregated level must not inflate available size.
+    if any(left[0] == right[0] for levels in (bids, asks)
+           for left, right in zip(levels, levels[1:])):
+        return None
+    i = j = 0
+    sell = buy = matched = 0.0
+    while i < len(bids) and j < len(asks):
+        bid, ask = bids[i][0], asks[j][0]
+        if (bid - ask) / ask * 100 <= minimum_pct + 1e-12:
+            break
+        if sell <= 0:
+            sell = bids[i][1]
+        if buy <= 0:
+            buy = asks[j][1]
+        take = min(sell, buy)
+        matched += take
+        if matched >= quantity:
+            return quantity
+        sell -= take
+        buy -= take
+        if sell <= 0:
+            i += 1
+        if buy <= 0:
+            j += 1
+    return matched
+
+
 # Only size-dependent failures can benefit from pricing a smaller common lot.
 # Limit this experiment to a single extra quote on the existing discovery books.
 SIZE_REJECTIONS = frozenset({
@@ -488,7 +525,7 @@ SIZE_REJECTIONS = frozenset({
 class Analysis:
     # Reporting only. Never feed an example into confirmation or paper trading.
     DEPTH_EXAMPLES = 6
-    NEAR_L1_PP = 0.10
+    NEAR_L1_PP = 0.15
 
     def __init__(self):
         self.forward = Forward()
@@ -654,6 +691,9 @@ class Analysis:
                 pair=pair, direction=sp["direction"], recorded_ms=row["recorded_ms"],
                 l1_pct=sp["spread"], hurdle_pct=hurdle, delta_pct=delta,
                 sell_quantity=sell["bids"][0][1], buy_quantity=buy["asks"][0][1],
+                paired_capacity=paired_depth_capacity(
+                    sell["bids"], buy["asks"], config["min_entry_spread"], event["quantity"],
+                ),
                 sell_vwap=event["entry_a" if short_a else "entry_b"],
                 buy_vwap=event["entry_b" if short_a else "entry_a"],
                 quantity=event["quantity"], gross_pct=event["gross_pct"],

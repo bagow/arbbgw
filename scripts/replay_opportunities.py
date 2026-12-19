@@ -934,6 +934,7 @@ def scanner_confirmations(rows, confirmation_ms, max_observation_gap_ms=250, *, 
     minimum_gap = None
     initial = None
     previous = None
+    estimated = False
     for observed in rows:
         timestamps = (
             observed.get("recorded_ms"),
@@ -981,14 +982,20 @@ def scanner_confirmations(rows, confirmation_ms, max_observation_gap_ms=250, *, 
         if initial is None or discontinuous or widened_at_confirmation or failed_reversal:
             initial = observed
             minimum_gap = observed.get("exit_gap")
-        elif (
+            estimated = bool(observed.get("estimated_metadata"))
+            previous = observed
+            continue
+        # Keep the provenance of every tick used in this confirmation.
+        # Never modify a shared event when another lane has a different start.
+        estimated = estimated or bool(observed.get("estimated_metadata"))
+        if (
             confirmation_due
             and observed["book_a_updated_ms"] > initial["book_a_updated_ms"]
             and observed["book_b_updated_ms"] > initial["book_b_updated_ms"]
         ):
             # Rust consumes the confirmation before managed entry checks
             # the rounded limits. A rejected signal also needs a new window.
-            yield observed
+            yield dict(observed, estimated_metadata=True) if estimated else observed
             initial = previous = None
             continue
         previous = observed
