@@ -148,13 +148,32 @@ pub(crate) fn execution_books_are_fresh(
     key_b: &str,
     now: i64,
 ) -> bool {
-    let received = |key: &str| {
-        let book = ctx.l2_books.get(key)?;
-        execution_book_is_fresh(&book, now).then_some(book.received_ms)
+    execution_books_are_fresh_from(|key| ctx.l2_books.get(key), key_a, key_b, now)
+}
+
+fn execution_books_are_fresh_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
+    mut read: impl FnMut(&str) -> Option<B>,
+    key_a: &str,
+    key_b: &str,
+    now: i64,
+) -> bool {
+    // Copy only the generation so the two venue guards never overlap.
+    let mut fresh = |key: &str| {
+        let book = read(key)?;
+        execution_book_is_fresh(&book, now).then_some((
+            book.updated_ms, book.received_ms, book.kucoin_pro, book.kucoin_pro_sequence,
+        ))
     };
-    received(key_a).zip(received(key_b)).is_some_and(|(a, b)| {
-        a.abs_diff(b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64
-    })
+    let Some((a, b)) = fresh(key_a).zip(fresh(key_b)) else { return false; };
+    if a.1.abs_diff(b.1) <= MAX_EXECUTION_BOOK_SKEW_MS as u64 {
+        return true;
+    }
+    // A and B may both have advanced between reads. Retry only if A
+    // changed, and require that its replacement stayed current across B.
+    let Some(next_a) = fresh(key_a).filter(|new| *new != a) else { return false; };
+    let Some(next_b) = fresh(key_b) else { return false; };
+    next_a.1.abs_diff(next_b.1) <= MAX_EXECUTION_BOOK_SKEW_MS as u64
+        && fresh(key_a) == Some(next_a)
 }
 
 /// Sample both exit sides and the receipt timestamps together. A position
@@ -1422,6 +1441,48 @@ mod l2_gate_tests {
             "kucoin:TESTUSDT",
             now,
         ));
+    }
+
+    #[test]
+    fn skew_check_reads_again_only_when_the_first_book_changed() {
+        for (skew, expected, reads) in [(400, true, 2), (401, false, 3)] {
+            let mut calls = 0;
+            let read = |key: &str| {
+                calls += 1;
+                Some(Box::new(book(if key == "a" { 10_000 - skew } else { 10_000 })))
+            };
+            assert_eq!(execution_books_are_fresh_from(read, "a", "b", 10_000), expected);
+            assert_eq!(calls, reads);
+        }
+    }
+
+    #[test]
+    fn skew_retry_rechecks_both_books_and_rejects_a_second_change() {
+        let pro = |ms, seq| L2Snapshot {
+            kucoin_pro: true,
+            kucoin_pro_sequence: seq,
+            ..book(ms)
+        };
+        for (retry_ms, last_seq, expected) in [
+            (9_900, 2, true),  // Both venues advanced after the first read.
+            (9_900, 3, false), // A changed again within the same millisecond.
+            (9_501, 2, false), // Only the old B would pass the 400 ms limit.
+        ] {
+            let mut samples = [
+                ("a", pro(9_400, 1)),
+                ("b", book(9_901)),
+                ("a", pro(retry_ms, 2)),
+                ("b", book(9_902)),
+                ("a", pro(retry_ms, last_seq)),
+            ].into_iter();
+            let read = |key: &str| {
+                let (expected_key, snapshot) = samples.next().unwrap();
+                assert_eq!(key, expected_key);
+                Some(Box::new(snapshot))
+            };
+            assert_eq!(execution_books_are_fresh_from(read, "a", "b", 10_000), expected);
+            assert_eq!(samples.len(), usize::from(retry_ms == 9_501));
+        }
     }
 
     #[test]

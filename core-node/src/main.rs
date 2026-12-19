@@ -937,7 +937,9 @@ fn refresh_public_warm_routes(
                     {
                         return false;
                     }
-                    (funding && !funded)
+                    // Keep the same priority order as initial nomination.
+                    // A larger raw margin cannot overcome a tick-cost floor.
+                    *priority > *previous
                         || (stable_count == 0 && !funded && stable_warm_route(row))
                         || *score > *old + PUBLIC_L2_REPLACEMENT_MARGIN_PCT
                 }) && !leases.contains_key(&format!("{}:{}:{}", row.exchange_a, row.exchange_b, row.pair))
@@ -1500,6 +1502,7 @@ async fn main() -> Result<()> {
                                 binance_depth_prewarm_scheduled =
                                     engine::managed::prewarm_binance_execution_book(
                                         &row.pair,
+                                        engine::managed::DepthPurpose::Candidate,
                                         t_prices.clone(),
                                         t_signal.clone(),
                                         t_http.clone(),
@@ -1516,6 +1519,7 @@ async fn main() -> Result<()> {
                                     kucoin_depth_prewarm_scheduled =
                                         engine::managed::prewarm_kucoin_execution_book(
                                             &row.pair,
+                                            engine::managed::DepthPurpose::Candidate,
                                             multiplier,
                                             t_prices.clone(),
                                             t_signal.clone(),
@@ -1715,6 +1719,7 @@ async fn main() -> Result<()> {
                                 binance_depth_prewarm_scheduled =
                                     engine::managed::prewarm_binance_execution_book(
                                         &row.pair,
+                                        engine::managed::DepthPurpose::Diagnostic,
                                         t_prices.clone(),
                                         t_signal.clone(),
                                         t_http.clone(),
@@ -1731,6 +1736,7 @@ async fn main() -> Result<()> {
                                     kucoin_depth_prewarm_scheduled =
                                         engine::managed::prewarm_kucoin_execution_book(
                                             &row.pair,
+                                            engine::managed::DepthPurpose::Diagnostic,
                                             multiplier,
                                             t_prices.clone(),
                                             t_signal.clone(),
@@ -1779,6 +1785,7 @@ async fn main() -> Result<()> {
                                     binance_depth_prewarm_scheduled =
                                         engine::managed::prewarm_binance_execution_book(
                                             &row.pair,
+                                            engine::managed::DepthPurpose::Diagnostic,
                                             t_prices.clone(),
                                             t_signal.clone(),
                                             t_http.clone(),
@@ -1798,6 +1805,7 @@ async fn main() -> Result<()> {
                                         kucoin_depth_prewarm_scheduled =
                                             engine::managed::prewarm_kucoin_execution_book(
                                                 &row.pair,
+                                                engine::managed::DepthPurpose::Diagnostic,
                                                 multiplier,
                                                 t_prices.clone(),
                                                 t_signal.clone(),
@@ -3012,6 +3020,42 @@ mod diagnostic_l2_tests {
         let expired = select(61_000, true);
         assert!(expired.contains("kucoin:P0USDT") && !ctx.public_l2_warm_rows.contains_key(key));
         assert!(expired.contains("kucoin:P16USDT"));
+    }
+
+    #[test]
+    fn warm_replacement_respects_tick_cost_after_the_debounce() {
+        use WarmPriority::*;
+        let ctx = state::EngineContext::default();
+        let route = |name: &str, stable| shared::SpreadRow {
+            pair: name.into(), has_structural_spread: stable, ..unstable_row()
+        };
+        let held = route("A", true);
+        let candidate = route("B", true);
+        let unstable = route("C", false);
+        let select = |now, mut rows: Vec<WarmRoute<'_>>| {
+            let mut wanted = std::collections::HashSet::new();
+            for i in 0..37 {
+                wanted.insert(format!("binance:OWNED{i}"));
+                wanted.insert(format!("kucoin:OWNED{i}"));
+            }
+            assert_eq!(public_warm_slots(&wanted), 1);
+            rank_public_warm_routes(&mut rows);
+            refresh_public_warm_routes(
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &rows, now,
+            );
+            assert_eq!(wanted.len(), 76);
+            wanted
+        };
+        let high_cost = (&held, -0.66, TickCost);
+        let lower_cost = (&candidate, -0.70, Ordinary);
+        let initial = select(1_000, vec![high_cost]);
+        assert!(initial.contains("kucoin:A"));
+        assert_eq!(select(10_999, vec![high_cost, lower_cost]), initial);
+        // Keep the only stable fallback over an unstable ordinary route.
+        assert_eq!(select(11_000, vec![high_cost, (&unstable, -0.40, Ordinary)]), initial);
+        let next = select(11_001, vec![high_cost, lower_cost]);
+        assert!(next.contains("kucoin:B") && !next.contains("binance:A"));
+        assert_eq!(select(21_001, vec![high_cost, lower_cost]), next);
     }
 
     #[test]

@@ -511,6 +511,24 @@ fn order_ws_ready(exchange: &str) -> bool {
     }
 }
 
+/// Only the engine loop schedules depth work. A diagnostic fetch can use
+/// the idle lane, but must leave room for a new trading candidate even
+/// while a slow public request is still pending.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DepthPurpose {
+    Candidate,
+    Diagnostic,
+}
+
+impl DepthPurpose {
+    fn has_capacity(self, in_flight: usize) -> bool {
+        match self {
+            Self::Candidate => in_flight < 2,
+            Self::Diagnostic => in_flight == 0,
+        }
+    }
+}
+
 fn execution_depth_needs_prewarm(updated_ms: Option<i64>, now: i64) -> bool {
     !updated_ms.is_some_and(|updated| {
         super::utils::local_timestamp_is_fresh(now, updated, 500)
@@ -553,6 +571,7 @@ fn kucoin_depth_prewarm_retry_ms(stale_age_ms: Option<u64>) -> i64 {
 /// scanner and final preflight still require a <=750 ms full-quantity quote.
 pub fn prewarm_binance_execution_book(
     pair: &str,
+    purpose: DepthPurpose,
     prices: PriceMap,
     signal: crate::state::UpdateSignal,
     http: Client,
@@ -565,7 +584,7 @@ pub fn prewarm_binance_execution_book(
         return false;
     }
     let inflight = BINANCE_DEPTH_PREWARM_INFLIGHT.get_or_init(DashSet::new);
-    if inflight.contains(pair) || inflight.len() >= 2 {
+    if inflight.contains(pair) || !purpose.has_capacity(inflight.len()) {
         return false;
     }
     let previous = LAST_BINANCE_DEPTH_PREWARM.load(Ordering::Acquire);
@@ -577,8 +596,21 @@ pub fn prewarm_binance_execution_book(
     {
         return false;
     }
+    let metric = match purpose {
+        DepthPurpose::Candidate => "binance_depth_candidate_scheduled_total",
+        DepthPurpose::Diagnostic => "binance_depth_diagnostic_scheduled_total",
+    };
+    *ctx.scanner_status.entry(metric.into()).or_insert(0) += 1;
     let pair = pair.to_string();
     tokio::spawn(async move {
+        // WS may have caught up after scheduling. Drop the book guard
+        // before any network operation or concurrent publication.
+        let updated_ms = ctx.l2_books.get(&key).map(|book| book.updated_ms);
+        if !execution_depth_needs_prewarm(updated_ms, now_ms()) {
+            inflight.remove(&pair);
+            *ctx.scanner_status.entry("binance_depth_skipped_fresh_total".into()).or_insert(0) += 1;
+            return;
+        }
         match super::exchanges::binance::fetch_public_depth_snapshot_resilient(&http, &pair).await {
             Ok((book, transport)) => {
                 if transport
@@ -599,9 +631,7 @@ pub fn prewarm_binance_execution_book(
                 );
             }
         }
-        BINANCE_DEPTH_PREWARM_INFLIGHT
-            .get_or_init(DashSet::new)
-            .remove(&pair);
+        inflight.remove(&pair);
     });
     true
 }
@@ -611,6 +641,7 @@ pub fn prewarm_binance_execution_book(
 /// snapshot. This never bypasses the scanner's 750 ms freshness gate.
 pub fn prewarm_kucoin_execution_book(
     pair: &str,
+    purpose: DepthPurpose,
     multiplier: f64,
     prices: PriceMap,
     signal: crate::state::UpdateSignal,
@@ -639,7 +670,7 @@ pub fn prewarm_kucoin_execution_book(
         retry_after.remove(pair);
     }
     let inflight = KUCOIN_DEPTH_PREWARM_INFLIGHT.get_or_init(DashSet::new);
-    if inflight.contains(pair) || inflight.len() >= 2 {
+    if inflight.contains(pair) || !purpose.has_capacity(inflight.len()) {
         return false;
     }
     let previous = LAST_KUCOIN_DEPTH_PREWARM.load(Ordering::Acquire);
@@ -2508,6 +2539,15 @@ mod transport_tests {
         }
         assert!(kucoin_depth_needs_prewarm(&ctx, k, 10_000));
         assert!(!kucoin_depth_needs_prewarm(&ctx, k, 9_750));
+    }
+
+    #[test]
+    fn diagnostics_cannot_occupy_the_last_candidate_request_slot() {
+        use DepthPurpose::*;
+        assert!(Diagnostic.has_capacity(0) && Candidate.has_capacity(0));
+        assert!(!Diagnostic.has_capacity(1));
+        assert!(Candidate.has_capacity(1));
+        assert!(!Diagnostic.has_capacity(2) && !Candidate.has_capacity(2));
     }
 
     #[test]

@@ -297,12 +297,18 @@ pub async fn fetch_public_depth_snapshot(http: &Client, pair: &str) -> Result<cr
         .await
         .map_err(|error| format!("Binance public depth request failed: {error}"))?;
     let status = response.status();
-    let headers = response.headers().clone();
-    let body = response
-        .json::<Value>()
-        .await
-        .map_err(|error| format!("Invalid Binance public depth response: {error}"))?;
-    check_rate_limits(status, &headers, Some(&body)).await?;
+    // Record weight and bans before waiting for a body that may hang,
+    // fail decoding or be cancelled. Do not record these headers twice.
+    record_binance_response(status.as_u16(), response.headers());
+    check_public_depth_body(status, response.json::<Value>().await)
+}
+
+fn check_public_depth_body(
+    status: reqwest::StatusCode,
+    body: Result<Value, impl std::fmt::Display>,
+) -> Result<crate::state::L2Snapshot, String> {
+    check_rate_limit_body(status, body.as_ref().ok())?;
+    let body = body.map_err(|error| format!("Invalid Binance public depth response: {error}"))?;
     if !status.is_success() {
         return Err(format!("Binance public depth returned HTTP {}", status.as_u16()));
     }
@@ -388,7 +394,10 @@ async fn check_rate_limits(
 ) -> Result<(), String> {
     // Track weight + ban from headers
     record_binance_response(status.as_u16(), headers);
-    // Check body for API-level ban codes
+    check_rate_limit_body(status, body)
+}
+
+fn check_rate_limit_body(status: reqwest::StatusCode, body: Option<&Value>) -> Result<(), String> {
     if let Some(b) = body {
         detect_ban_from_response(b);
     }
@@ -1212,6 +1221,20 @@ mod fee_tests {
                 assert_eq!(fill.average_price, Some(expected));
                 assert_eq!(fill.fee, None);
             }
+        }
+    }
+
+    #[test]
+    fn depth_body_errors_cannot_mask_rate_limit_status() {
+        for (code, payload, expected) in [
+            (418, "<html>", "Binance 418 IP banned"),
+            (429, "{", "Binance 429 rate limit hit"),
+            (200, "", "Invalid Binance public depth response"),
+            (400, r#"{"code":-1121}"#, "Binance public depth returned HTTP 400"),
+        ] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            let error = check_public_depth_body(status, serde_json::from_str(payload)).unwrap_err();
+            assert!(error.starts_with(expected), "{error}");
         }
     }
 
