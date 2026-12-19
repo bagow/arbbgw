@@ -660,6 +660,25 @@ fn log_depth_wait(
     );
 }
 
+/// The selected profile is the first match for preparation. A different
+/// active profile can already have a full budget. A marginal funding watch
+/// can also share the preliminary EMA tier. Keep both cases out of backoff.
+fn binance_candidate_depth_purpose(
+    priority: u8,
+    spread_pct: f64,
+    active_profiles: usize,
+) -> engine::managed::DepthPurpose {
+    use engine::managed::DepthPurpose;
+    if priority == 1
+        && active_profiles == 1
+        && spread_pct > engine::scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT
+    {
+        DepthPurpose::NearEntry
+    } else {
+        DepthPurpose::Candidate
+    }
+}
+
 /// Use the same candidate order for depth requests and private preflight.
 /// Recurring refreshes must not starve a route with a complete L1 budget.
 fn prioritize_candidate_preflight(
@@ -1495,6 +1514,7 @@ async fn main() -> Result<()> {
                             wanted.insert(format!("{}:{}", row.exchange_a, row.pair));
                             wanted.insert(format!("{}:{}", row.exchange_b, row.pair));
                         }
+                        let active_profiles = real_profiles.iter().filter(|p| p.is_active).take(2).count();
                         for &(row, _, priority) in &preflights {
                             if !binance_depth_prewarm_scheduled
                                 && (row.exchange_a == "binance" || row.exchange_b == "binance")
@@ -1502,11 +1522,7 @@ async fn main() -> Result<()> {
                                 binance_depth_prewarm_scheduled =
                                     engine::managed::prewarm_binance_execution_book(
                                         &row.pair,
-                                        if priority == 1 {
-                                            engine::managed::DepthPurpose::NearEntry
-                                        } else {
-                                            engine::managed::DepthPurpose::Candidate
-                                        },
+                                        binance_candidate_depth_purpose(priority, row.spread, active_profiles),
                                         t_prices.clone(),
                                         t_signal.clone(),
                                         t_http.clone(),
@@ -2553,6 +2569,21 @@ mod diagnostic_l2_tests {
         assert!(!log.admit("BBB", "a>b", 2, 6_000));
         assert!(log.admit("BBB", "a>b", 2, 11_000));
         assert!(log.admit("BBB", "a>b", 2, 10_000));
+    }
+
+    #[test]
+    fn only_unambiguous_ema_preparation_can_wait_after_stale_requests() {
+        use engine::managed::DepthPurpose::{Candidate, NearEntry};
+        let classify = super::binance_candidate_depth_purpose;
+        assert!(classify(1, 1.20, 1) == NearEntry);
+        // A second profile can clear a 1% floor while the first warms for 1.5%.
+        assert!(classify(1, 1.20, 2) == Candidate);
+        for basis in [-0.5, 0.45, 0.5] {
+            assert!(classify(1, basis, 1) == Candidate);
+        }
+        for priority in [0, 2, 3] {
+            assert!(classify(priority, 1.20, 1) == Candidate);
+        }
     }
 
     #[test]
