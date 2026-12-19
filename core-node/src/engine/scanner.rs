@@ -187,17 +187,44 @@ pub(super) fn exit_quotes(
     remaining_b: f64,
     now: i64,
 ) -> Option<(super::book::DepthQuote, super::book::DepthQuote)> {
-    let leg = |key: &str, buy, quantity| {
-        let book = ctx.l2_books.get(key)?;
+    exit_quotes_from(
+        |key| ctx.l2_books.get(key),
+        key_a, key_b, buy_a, remaining_a, remaining_b, now,
+    )
+}
+
+fn exit_quotes_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
+    mut read: impl FnMut(&str) -> Option<B>,
+    key_a: &str,
+    key_b: &str,
+    buy_a: bool,
+    remaining_a: f64,
+    remaining_b: f64,
+    now: i64,
+) -> Option<(super::book::DepthQuote, super::book::DepthQuote)> {
+    // Each call releases its guard before reading the other venue. All fresh
+    // sources, including Classic and REST, remain usable for reducing risk.
+    let mut leg = |key: &str, buy, quantity| {
+        let book = read(key)?;
         if !execution_book_is_fresh(&book, now) {
             return None;
         }
         let quote = super::book::quote(&book.bids, &book.asks, buy, quantity)?;
-        Some((quote, book.received_ms))
+        let generation = (book.updated_ms, book.received_ms, book.kucoin_pro, book.kucoin_pro_sequence);
+        Some((quote, generation))
     };
-    let (a, received_a) = leg(key_a, buy_a, remaining_a)?;
-    let (b, received_b) = leg(key_b, !buy_a, remaining_b)?;
-    (received_a.abs_diff(received_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some((a, b))
+    for _ in 0..2 {
+        let (a, first) = leg(key_a, buy_a, remaining_a)?;
+        let (b, second) = leg(key_b, !buy_a, remaining_b)?;
+        // A stop can be triggered by the last level alone. Discard both
+        // valuations if A changed while B was read, even at the same VWAP.
+        let (check, current) = leg(key_a, buy_a, remaining_a)?;
+        if current != first || check.vwap != a.vwap || check.worst_price != a.worst_price {
+            continue;
+        }
+        return (first.1.abs_diff(second.1) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some((a, b));
+    }
+    None
 }
 
 /// Keep the entry and both liquidation valuations on the same book per venue.
@@ -1028,14 +1055,13 @@ pub fn generate_signals(
         .filter(|signal| signal.funding_capture)
         .count();
     // Candidate-depth fetches finish asynchronously and publish their own
-    // cumulative diagnostics into this map. Keep only those external metrics
-    // while replacing every scanner-owned value below; a wholesale clear can
-    // otherwise erase a completed prewarm between its cache update and the
-    // next `/health` sample.
+    // counts and last latency or age measurements. Preserve them until
+    // another refresh replaces them, even between scanner cycles.
     e_ctx
         .scanner_status
         .retain(|key, _| {
             key.starts_with("kucoin_depth_prewarm_")
+                || key.starts_with("binance_depth_")
                 || key.ends_with("_observations_total")
                 || key.ends_with("_total")
         });
@@ -1135,6 +1161,73 @@ mod l2_gate_tests {
             asks: vec![(101.0, 1.0)],
             updated_ms,
             received_ms: updated_ms,
+        }
+    }
+
+    #[test]
+    fn exit_discards_a_false_hard_stop_when_both_books_move_between_reads() {
+        let ctx = EngineContext::default();
+        let books = &ctx.l2_books;
+        let (a, b) = ("binance:TEST", "kucoin:TEST");
+        let venue = |ms, bid, ask| L2Snapshot {
+            bids: vec![(bid, 10.0)],
+            asks: vec![(ask, 10.0)],
+            ..book(ms)
+        };
+        books.insert(a.into(), venue(9_900, 1.0120, 1.0121));
+        books.insert(b.into(), venue(9_901, 0.9999, 1.0000));
+        let mut reads_b = 0;
+        let read = |key: &str| {
+            if key == b {
+                reads_b += 1;
+                if reads_b == 1 {
+                    // A falls first. The old ask A and new bid B never coexisted.
+                    assert!(crate::state::store_newer_book(books, a.into(), venue(9_998, 1.0100, 1.0101)));
+                    assert!(crate::state::store_newer_book(books, b.into(), venue(9_999, 0.9979, 0.9980)));
+                }
+            }
+            books.get(key)
+        };
+        let (qa, qb) = exit_quotes_from(read, a, b, true, 6.0, 6.0, 10_000).unwrap();
+        assert_eq!(reads_b, 2);
+        assert_eq!((qa.worst_price, qb.worst_price), (1.0101, 0.9979));
+        let net = |ask, bid| crate::engine::scanner_common::initial_liquidation_net_pct(
+            true, 1.012, 1.0, ask, bid, 6.0, 0.0005, 0.0006,
+        ).unwrap();
+        assert!(net(1.0121, 0.9979) <= -0.4);
+        assert!(net(1.0121, 0.9999) > -0.4);
+        assert!(net(1.0101, 0.9999) > -0.4);
+        assert!(net(qa.worst_price, qb.worst_price) > -0.4);
+    }
+
+    #[test]
+    fn exit_retry_checks_the_last_level_and_stops_after_a_second_change() {
+        for pro in [false, true] {
+            let mut reads_b = 0;
+            let read = |key: &str| {
+                if key == "b" {
+                    reads_b += 1;
+                    return Some(Box::new(book(9_950)));
+                }
+                let mut a = book(9_900);
+                if pro {
+                    // Even an unchanged quote can belong to a newer Pro frame.
+                    a.kucoin_pro = true;
+                    a.kucoin_pro_sequence = 1 + reads_b;
+                } else if reads_b > 0 {
+                    // Identical clocks and VWAP, different last consumed ask.
+                    a.asks = vec![(100.5, 0.5), (101.5, 0.5)];
+                }
+                Some(Box::new(a))
+            };
+            let quotes = exit_quotes_from(read, "a", "b", true, 1.0, 0.5, 10_000);
+            assert_eq!(reads_b, 2);
+            if pro {
+                assert!(quotes.is_none());
+            } else {
+                let (qa, _) = quotes.unwrap();
+                assert_eq!((qa.vwap, qa.worst_price), (101.0, 101.5));
+            }
         }
     }
 

@@ -548,6 +548,37 @@ fn kucoin_depth_needs_prewarm(ctx: &EngineContext, key: &str, now: i64) -> bool 
     execution_depth_needs_prewarm(Some(book.updated_ms), now)
 }
 
+// Fixed labels only. Never expose a network error or URL as a metric key.
+fn binance_depth_failure_reason(error: &str) -> (&'static str, Option<u64>) {
+    if let Some(age_ms) = error
+        .strip_prefix("Stale Binance depth snapshot: ")
+        .and_then(|s| s.strip_suffix("ms"))
+        .and_then(|s| s.parse::<i64>().ok())
+    {
+        return if age_ms < 0 { ("future", None) } else { ("stale", Some(age_ms as u64)) };
+    }
+    let reason = if [
+        "Binance IP banned", "Binance weight ", "Binance 429 ", "Binance 418 ",
+        "Binance public WS depth returned status Some(429):",
+        "Binance public WS depth returned status Some(418):",
+    ]
+        .iter().any(|prefix| error.starts_with(*prefix))
+    {
+        "limited"
+    } else if error.starts_with("Binance public depth request failed")
+        || error.starts_with("Binance public WS depth request failed")
+    {
+        "transport"
+    } else if error.starts_with("Binance public depth returned HTTP")
+        || error.starts_with("Binance public WS depth returned status")
+    {
+        "status"
+    } else {
+        "other"
+    };
+    (reason, None)
+}
+
 fn kucoin_stale_depth_age_ms(error: &str) -> Option<u64> {
     error
         .strip_prefix("Stale KuCoin public depth snapshot: ")?
@@ -611,19 +642,44 @@ pub fn prewarm_binance_execution_book(
             *ctx.scanner_status.entry("binance_depth_skipped_fresh_total".into()).or_insert(0) += 1;
             return;
         }
-        match super::exchanges::binance::fetch_public_depth_snapshot_resilient(&http, &pair).await {
+        let started = std::time::Instant::now();
+        let result = super::exchanges::binance::fetch_public_depth_snapshot_resilient(&http, &pair).await;
+        ctx.scanner_status.insert(
+            "binance_depth_last_latency_ms".into(),
+            started.elapsed().as_millis() as u64,
+        );
+        match result {
             Ok((book, transport)) => {
                 if transport
                     == super::exchanges::binance::PublicDepthTransport::RestFallback
                 {
                     BINANCE_DEPTH_REST_FALLBACK_SUCCESS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    *ctx.scanner_status.entry("binance_depth_ws_recovered_total".into()).or_insert(0) += 1;
                 }
-                if crate::collector::binance::publish_depth_book(&ctx.l2_books, &prices, &pair, book) {
+                let key = if crate::collector::binance::publish_depth_book(&ctx.l2_books, &prices, &pair, book) {
                     signal.notify_one();
-                }
+                    "binance_depth_published_total"
+                } else {
+                    "binance_depth_superseded_total"
+                };
+                *ctx.scanner_status.entry(key.into()).or_insert(0) += 1;
             }
             Err(error) => {
                 BINANCE_DEPTH_REST_FALLBACK_FAILURE.fetch_add(1, Ordering::Relaxed);
+                let key = match purpose {
+                    DepthPurpose::Candidate => "binance_depth_candidate_failed_total",
+                    DepthPurpose::Diagnostic => "binance_depth_diagnostic_failed_total",
+                };
+                *ctx.scanner_status.entry(key.into()).or_insert(0) += 1;
+                for (lane, cause) in [("rest", &error.rest), ("ws", &error.websocket)] {
+                    let (reason, age) = binance_depth_failure_reason(cause);
+                    let key = format!("binance_depth_{lane}_failure_{reason}_total");
+                    *ctx.scanner_status.entry(key).or_insert(0) += 1;
+                    if let Some(ms) = age {
+                        ctx.scanner_status.insert(format!("binance_depth_{lane}_last_stale_ms"), ms);
+                    }
+                }
                 tracing::debug!(
                     "[managed] Binance candidate depth prewarm failed for {}: {}",
                     pair,
@@ -1869,6 +1925,32 @@ fn exit_lane_ready(exchange: &str) -> bool {
     }
 }
 
+/// Fresh risk marks only. Reading venues independently could pair an
+/// old buy with a new sell and trigger a stop at a price that never existed.
+fn stop_tickers(
+    prices: &PriceMap,
+    pair: &str,
+    a: &str,
+    b: &str,
+    buy_a: bool,
+    clock: impl FnOnce() -> i64,
+) -> Option<(f64, f64)> {
+    let (first, second) = crate::state::read_price_pair(
+        prices,
+        a,
+        b,
+        |_, venue| venue.get(pair).map(|d| (d.bid, d.ask, d.last_updated)),
+        || {},
+    )?;
+    let now_s = clock() / 1000;
+    let mark = |(bid, ask, updated): (f64, f64, u64), buy: bool| {
+        let price = if buy { ask } else { bid };
+        (updated > 0 && now_s - updated as i64 <= 2 && price.is_finite() && price > 0.0)
+            .then_some(price)
+    };
+    Some((mark(first?, buy_a)?, mark(second?, !buy_a)?))
+}
+
 async fn manage(
     t: ManagedTrade,
     j: &Journal,
@@ -2031,22 +2113,8 @@ async fn manage(
         // Risk-only fallback from fresh top-of-book quotes when full depth is
         // unavailable: the hard stop must not be silently disabled by a thin
         // or stale L2 book. Never used for TP or trailing.
-        let fallback = |exchange: &str, buy: bool| -> Option<f64> {
-            let now_s = now_ms() / 1000;
-            prices.get(exchange).and_then(|map| {
-                map.get(&s.pair).and_then(|d| {
-                    let price = if buy { d.ask } else { d.bid };
-                    (d.last_updated > 0
-                        && now_s - d.last_updated as i64 <= 2
-                        && price.is_finite()
-                        && price > 0.0)
-                        .then_some(price)
-                })
-            })
-        };
-        if let (Some(pa), Some(pb)) = (
-            fallback(&s.exchange_a, s.is_a_higher),
-            fallback(&s.exchange_b, !s.is_a_higher),
+        if let Some((pa, pb)) = stop_tickers(
+            prices, &s.pair, &s.exchange_a, &s.exchange_b, s.is_a_higher, now_ms,
         ) {
             let (_, percent) = net_at(pa, pb);
             exit_prices = Some((pa, pb));
@@ -2390,6 +2458,28 @@ mod transport_tests {
     }
 
     #[test]
+    fn stop_tickers_keep_exit_sides_and_reject_stale_or_missing_marks() {
+        let prices = PriceMap::default();
+        let publish = |name: &str, bid, ask, last_updated| {
+            let ticker = shared::TickerData { bid, ask, last_updated, ..Default::default() };
+            prices.insert(name.into(), [("XYZ".into(), ticker)].into());
+        };
+        let marks = |buy_a| stop_tickers(&prices, "XYZ", "a", "b", buy_a, || 12_999);
+        publish("a", 1.0119, 1.0121, 10);
+        assert!(marks(true).is_none());
+        publish("b", 0.9999, 1.0001, 12);
+        assert_eq!(marks(true), Some((1.0121, 0.9999)));
+        assert_eq!(marks(false), Some((1.0119, 1.0001)));
+        publish("a", 1.0119, 1.0121, 9);
+        assert!(marks(true).is_none());
+        publish("a", 1.0119, 1.0121, 12);
+        publish("b", 0.9999, 1.0001, 9);
+        assert!(marks(false).is_none());
+        publish("b", f64::NAN, 1.0001, 12);
+        assert!(marks(true).is_none());
+    }
+
+    #[test]
     fn armed_trailing_stop_never_sets_a_negative_net_floor() {
         assert!(!trailing_stop_reached(0.05, 0.60, 0.10, 1.0));
         assert!(trailing_stop_reached(-0.01, 0.60, 0.10, 1.0));
@@ -2548,6 +2638,18 @@ mod transport_tests {
         assert!(!Diagnostic.has_capacity(1));
         assert!(Candidate.has_capacity(1));
         assert!(!Diagnostic.has_capacity(2) && !Candidate.has_capacity(2));
+    }
+
+    #[test]
+    fn binance_public_depth_errors_use_bounded_labels_and_signed_ages() {
+        let classify = binance_depth_failure_reason;
+        assert_eq!(classify("Stale Binance depth snapshot: 751ms"), ("stale", Some(751)));
+        assert_eq!(classify("Stale Binance depth snapshot: -1ms"), ("future", None));
+        assert_eq!(classify("Binance 429 rate limit hit"), ("limited", None));
+        assert_eq!(classify("Binance public WS depth returned status Some(429): error"), ("limited", None));
+        assert_eq!(classify("Binance public WS depth request failed: closed"), ("transport", None));
+        assert_eq!(classify("Binance public depth returned HTTP 502"), ("status", None));
+        assert_eq!(classify("unknown error: 801ms"), ("other", None));
     }
 
     #[test]

@@ -351,34 +351,16 @@ fn snapshot_venue(name: &str, tickers: &HashMap<String, shared::TickerData>) -> 
 
 /// The running collector has two venues. An old A paired with a new B can
 /// fabricate a zero crossing and veto the direction for an entire day.
-/// Keep A until B is acquired, then release it before copying B. Never
-/// block on a second DashMap guard, even if the keys share a shard.
+/// Take the same paired read as the risk-only exit fallback.
 fn snapshot_pair(
     prices: &PriceMap,
     a: &str,
     b: &str,
     ctx: &EngineContext,
 ) -> Option<(VenueSnapshot, VenueSnapshot)> {
-    use dashmap::try_result::TryResult;
-    {
-        let left = prices.get(a)?;
-        let first = snapshot_venue(a, &left);
-        if let TryResult::Present(right) = prices.try_get(b) {
-            drop(left);
-            return Some((first, snapshot_venue(b, &right)));
-        }
-    }
-    // A writer was active. Wait for B without holding A, and try A once
-    // immediately. Preserve the original venue order and discard both old
-    // prices. A second conflict must never seed the EMA or an entry.
-    *ctx.scanner_status.entry("l1_snapshot_retries_total".into()).or_insert(0) += 1;
-    let right = prices.get(b)?;
-    let TryResult::Present(left) = prices.try_get(a) else {
-        return None;
-    };
-    let first = snapshot_venue(a, &left);
-    drop(left);
-    Some((first, snapshot_venue(b, &right)))
+    crate::state::read_price_pair(prices, a, b, snapshot_venue, || {
+        *ctx.scanner_status.entry("l1_snapshot_retries_total".into()).or_insert(0) += 1;
+    })
 }
 
 fn snapshot_prices(price_map: &PriceMap, ctx: &EngineContext) -> Vec<(String, VenueSnapshot)> {

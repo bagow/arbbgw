@@ -1875,6 +1875,8 @@ async fn main() -> Result<()> {
                         pro_warm_reuses,
                         pro_subscribed,
                     ) = crate::collector::kucoin::pro_depth_snapshot_metrics();
+                    let (waiting_bases, resubscriptions) =
+                        crate::collector::kucoin::pro_depth_recovery_metrics();
                     for (key, value) in [
                         ("kucoin_pro_l2_snapshots", pro_snapshots),
                         ("kucoin_pro_l2_idle_snapshots", pro_idle_snapshots),
@@ -1888,6 +1890,8 @@ async fn main() -> Result<()> {
                         ),
                         ("kucoin_pro_l2_warm_reuses", pro_warm_reuses),
                         ("kucoin_pro_l2_subscribed", pro_subscribed),
+                        ("kucoin_pro_l2_waiting_bases", waiting_bases),
+                        ("kucoin_pro_l2_resubscriptions_total", resubscriptions),
                     ] {
                         t_e_ctx.scanner_status.insert(key.to_string(), value);
                     }

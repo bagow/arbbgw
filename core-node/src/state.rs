@@ -18,6 +18,38 @@ pub use shared::TickerData;
 /// exchange_id → symbol → TickerData (e.g. "gate" → "BTCUSDT" → {...})
 pub type PriceMap = Arc<DashMap<String, HashMap<String, TickerData>>>;
 
+/// Read two prices that coexisted. Only the first lock in either order
+/// may block, even when both venues share one DashMap shard. Keep A until
+/// B has been acquired, then release A before computing B's snapshot.
+pub(crate) fn read_price_pair<T>(
+    prices: &PriceMap,
+    a: &str,
+    b: &str,
+    snapshot: impl Fn(&str, &HashMap<String, TickerData>) -> T,
+    on_retry: impl FnOnce(),
+) -> Option<(T, T)> {
+    use dashmap::try_result::TryResult;
+    {
+        let left = prices.get(a)?;
+        let first = snapshot(a, &left);
+        if let TryResult::Present(right) = prices.try_get(b) {
+            drop(left);
+            return Some((first, snapshot(b, &right)));
+        }
+    }
+    // A writer was active. Wait for B without holding A, and try A once
+    // immediately. Preserve the original venue order and discard both old
+    // prices. A second conflict cannot provide a paired quote.
+    on_retry();
+    let right = prices.get(b)?;
+    let TryResult::Present(left) = prices.try_get(a) else {
+        return None;
+    };
+    let first = snapshot(a, &left);
+    drop(left);
+    Some((first, snapshot(b, &right)))
+}
+
 /// Allow one missed refresh and 30s for network delays. Binance polls every
 /// 300s and KuCoin waits 60s between requests. Quotes never extend this TTL.
 pub(crate) fn turnover_is_fresh(exchange: &str, now: i64, started_ms: i64) -> bool {

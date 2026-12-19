@@ -35,6 +35,12 @@ static PRO_DEPTH_LAST_SNAPSHOT_LATENCY_MS: AtomicU64 = AtomicU64::new(0);
 static PRO_DEPTH_MAX_SNAPSHOT_LATENCY_MS: AtomicU64 = AtomicU64::new(0);
 static PRO_DEPTH_WARM_REUSES: AtomicU64 = AtomicU64::new(0);
 static PRO_DEPTH_SUBSCRIBED: AtomicU64 = AtomicU64::new(0);
+static PRO_DEPTH_WAITING_BASES: AtomicU64 = AtomicU64::new(0);
+static PRO_DEPTH_RESUBSCRIPTIONS: AtomicU64 = AtomicU64::new(0);
+const PRO_DEPTH_BASE_TIMEOUT: Duration = Duration::from_secs(10);
+const PRO_DEPTH_RETRY_PER_SYMBOL: Duration = Duration::from_secs(30);
+const PRO_DEPTH_RETRY_PER_SESSION: Duration = Duration::from_secs(5);
+const PRO_DEPTH_RETRY_ID_PREFIX: &str = "retry-";
 const CLASSIC_SYMBOLS_PER_SHARD: usize = 150;
 const CLASSIC_DEPTH_BASELINE_SYMBOL: &str = "XBTUSDTM";
 // Candidate bursts frequently recur within a few minutes. Keeping a small,
@@ -107,6 +113,23 @@ pub fn pro_depth_snapshot_metrics() -> (u64, u64, u64, u64, u64, u64) {
         PRO_DEPTH_WARM_REUSES.load(AtomicOrdering::Relaxed),
         PRO_DEPTH_SUBSCRIBED.load(AtomicOrdering::Relaxed),
     )
+}
+
+pub fn pro_depth_recovery_metrics() -> (u64, u64) {
+    (
+        PRO_DEPTH_WAITING_BASES.load(AtomicOrdering::Relaxed),
+        PRO_DEPTH_RESUBSCRIPTIONS.load(AtomicOrdering::Relaxed),
+    )
+}
+
+struct ProDepthSessionGauges;
+
+impl Drop for ProDepthSessionGauges {
+    fn drop(&mut self) {
+        // Reset on disconnect as well as cancellation on disable or rebuild.
+        PRO_DEPTH_SUBSCRIBED.store(0, AtomicOrdering::Relaxed);
+        PRO_DEPTH_WAITING_BASES.store(0, AtomicOrdering::Relaxed);
+    }
 }
 
 pub async fn run(
@@ -348,9 +371,6 @@ async fn handler(
                 &fast_raw_symbols,
             )
             .await;
-            // A disconnected actor no longer owns any server subscriptions;
-            // do not leave a stale positive health gauge during its backoff.
-            PRO_DEPTH_SUBSCRIBED.store(0, AtomicOrdering::Relaxed);
             match result {
                 Ok(()) => backoff = Duration::from_millis(250),
                 Err(error) => {
@@ -548,8 +568,12 @@ fn pro_book_snapshot(
 }
 
 fn pro_depth_subscription(raw_symbol: &str, subscribe: bool) -> Value {
+    pro_depth_request(raw_symbol, subscribe, "")
+}
+
+fn pro_depth_request(raw_symbol: &str, subscribe: bool, prefix: &str) -> Value {
     json!({
-        "id": uuid::Uuid::new_v4().simple().to_string(),
+        "id": format!("{prefix}{}", uuid::Uuid::new_v4().simple()),
         "action": if subscribe { "SUBSCRIBE" } else { "UNSUBSCRIBE" },
         "channel": "obu",
         "tradeType": "FUTURES",
@@ -558,6 +582,97 @@ fn pro_depth_subscription(raw_symbol: &str, subscribe: bool) -> Value {
         "rpiFilter": 0,
         "response": true,
     })
+}
+
+fn pro_depth_retry_commands(raw: &str) -> [Value; 2] {
+    // The public endpoint echoes this request ID (maximum 40 characters).
+    [false, true].map(|subscribe| pro_depth_request(raw, subscribe, PRO_DEPTH_RETRY_ID_PREFIX))
+}
+
+#[derive(Default)]
+struct ProDepthRecovery {
+    // Kept across wanted-set changes. At most six attempts per 30 s window.
+    recent: HashMap<String, Instant>,
+    // Track only the latest SUBSCRIBE ID per retained symbol, even if a
+    // snapshot arrived between the retry and its acknowledgement.
+    pending: HashMap<String, String>,
+}
+
+impl ProDepthRecovery {
+    fn plan<'a>(
+        &self,
+        wanted: &'a HashSet<String>,
+        started: &HashMap<String, Instant>,
+        books: &HashMap<String, ProBook>,
+        now: Instant,
+    ) -> (u64, Option<&'a str>) {
+        let throttled = self.recent.values().any(|last| {
+            now.saturating_duration_since(*last) < PRO_DEPTH_RETRY_PER_SESSION
+        });
+        let mut waiting = 0;
+        let mut oldest: Option<(Instant, &str)> = None;
+        for raw in wanted {
+            // A late snapshot may already be a valid base even if it could
+            // not be published. Never reset such a book or idle warm symbols.
+            if books.get(raw).is_some_and(|book| book.sequence != 0) {
+                continue;
+            }
+            let Some(&since) = started.get(raw) else { continue; };
+            waiting += 1;
+            if throttled
+                || now.saturating_duration_since(since) < PRO_DEPTH_BASE_TIMEOUT
+                || self.recent.get(raw).is_some_and(|last| {
+                    now.saturating_duration_since(*last) < PRO_DEPTH_RETRY_PER_SYMBOL
+                })
+            {
+                continue;
+            }
+            let candidate = (since, raw.as_str());
+            oldest = Some(oldest.map_or(candidate, |previous| previous.min(candidate)));
+        }
+        (waiting, oldest.map(|(_, raw)| raw))
+    }
+
+    fn sent(&mut self, raw: &str, id: &str, started: &mut HashMap<String, Instant>, now: Instant) {
+        self.recent.retain(|_, last| {
+            now.saturating_duration_since(*last) < PRO_DEPTH_RETRY_PER_SYMBOL
+        });
+        self.recent.insert(raw.to_owned(), now);
+        self.pending.insert(raw.to_owned(), id.to_owned());
+        started.insert(raw.to_owned(), now);
+    }
+
+    fn retry_rejected(
+        &mut self,
+        value: &Value,
+        started: &mut HashMap<String, Instant>,
+        books: &mut HashMap<String, ProBook>,
+        now: Instant,
+    ) -> Result<bool> {
+        let failed = value["code"].as_i64().is_some() || value["result"].as_bool() == Some(false);
+        let Some(id) = value["id"].as_str().filter(|id| id.starts_with(PRO_DEPTH_RETRY_ID_PREFIX)) else {
+            if failed {
+                anyhow::bail!("KuCoin Pro L2 server error: {value}");
+            }
+            return Ok(false);
+        };
+        let rejected = failed || value["result"] == "false" || value["code"].is_string();
+        if rejected || value["result"] == "true" || value["result"].as_bool() == Some(true) {
+            self.pending.retain(|raw, current| {
+                if current.as_str() != id {
+                    return true;
+                }
+                if rejected {
+                    // The previous subscription could still have supplied a
+                    // snapshot in flight. It cannot prove this stream is live.
+                    books.remove(raw);
+                    started.insert(raw.clone(), now);
+                }
+                false
+            });
+        }
+        Ok(rejected)
+    }
 }
 
 fn refresh_pro_depth_retention(
@@ -742,6 +857,8 @@ async fn run_pro_depth(
     // 20 ms maintenance tick can otherwise delay a fragmented snapshot frame.
     let (mut writer, mut reader) = ws.split();
 
+    let _gauges = ProDepthSessionGauges;
+    let mut recovery = ProDepthRecovery::default();
     let mut subscribed = HashSet::<String>::new();
     let mut actively_wanted = HashSet::<String>::new();
     let mut subscription_started = HashMap::<String, Instant>::new();
@@ -790,9 +907,24 @@ async fn run_pro_depth(
                     )).await?;
                     books.remove(raw);
                     subscription_started.remove(raw);
+                    recovery.pending.remove(raw);
                 }
                 subscribed = desired;
                 PRO_DEPTH_SUBSCRIBED.store(subscribed.len() as u64, AtomicOrdering::Relaxed);
+                let (waiting, retry) = recovery.plan(
+                    &currently_wanted, &subscription_started, &books, now,
+                );
+                PRO_DEPTH_WAITING_BASES.store(waiting, AtomicOrdering::Relaxed);
+                if let Some(raw) = retry {
+                    warn!("[kucoin_pro_l2] no initial snapshot for {raw}, resubscribing");
+                    let [unsubscribe, subscribe] = pro_depth_retry_commands(raw);
+                    let id = subscribe["id"].as_str().context("missing KuCoin Pro retry ID")?;
+                    for command in [&unsubscribe, &subscribe] {
+                        writer.send(Message::Text(command.to_string().into())).await?;
+                    }
+                    recovery.sent(raw, id, &mut subscription_started, Instant::now());
+                    PRO_DEPTH_RESUBSCRIPTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
             }
             message = reader.next() => match message {
                 Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
@@ -802,8 +934,10 @@ async fn run_pro_depth(
                         Message::Binary(bytes) => serde_json::from_slice(&bytes)?,
                         _ => unreachable!("match arm only accepts text or binary messages"),
                     };
-                    if value["code"].as_i64().is_some() || value["result"].as_bool() == Some(false) {
-                        anyhow::bail!("KuCoin Pro L2 server error: {value}");
+                    if recovery.retry_rejected(&value, &mut subscription_started, &mut books, last_received)? {
+                        // Allow the next bounded retry without resetting peers.
+                        warn!("[kucoin_pro_l2] recovery request rejected: {value}");
+                        continue;
                     }
                     if value["T"].as_str() != Some("obu.FUTURES")
                         || value["dp"].as_str() != Some("increment@10ms")
@@ -1831,6 +1965,138 @@ mod tests {
         assert_eq!(unsubscribe["action"], "UNSUBSCRIBE");
         assert_eq!(unsubscribe["channel"], "obu");
         assert_eq!(unsubscribe["depth"], "increment@10ms");
+    }
+
+    #[test]
+    fn pro_depth_retries_only_wanted_symbols_without_a_base() {
+        let start = Instant::now();
+        let mut recovery = ProDepthRecovery::default();
+        let wanted = HashSet::from(["A".to_string(), "B".to_string()]);
+        let mut started = HashMap::from([
+            ("A".to_string(), start),
+            ("B".to_string(), start),
+            ("WARM".to_string(), start),
+        ]);
+        let mut books = HashMap::new();
+        // A valid but delayed base was never published. B must not be reset.
+        let snapshot = json!({"t":"snapshot", "P":8_000_000_000i64,
+            "d":{"O":10, "C":10, "M":8_000_000_000i64, "b":[[100,1]], "a":[[101,2]]}});
+        let mut b = ProBook::default();
+        assert_eq!(advance_pro_book(&mut b, &snapshot, 10_000).unwrap(), None);
+        books.insert("B".to_string(), b);
+        let due = start + Duration::from_secs(10);
+        let just_before = due - Duration::from_millis(1);
+        assert_eq!(recovery.plan(&wanted, &started, &books, just_before), (1, None));
+
+        let mut a = ProBook::default();
+        let mut invalid = snapshot.clone();
+        invalid["P"] = json!(0);
+        let delta = json!({"t":"delta", "P":10_000_000_000i64,
+            "d":{"O":11, "C":11, "M":10_000_000_000i64, "b":[[100,2]], "a":[]}});
+        assert_eq!(advance_pro_book(&mut a, &invalid, 10_000).unwrap(), None);
+        assert_eq!(advance_pro_book(&mut a, &delta, 10_000).unwrap(), None);
+        assert_eq!(a.sequence, 0);
+        books.insert("A".to_string(), a);
+        assert_eq!(recovery.plan(&wanted, &started, &books, due), (1, Some("A")));
+        recovery.sent("A", "retry-1", &mut started, due);
+        assert_eq!(started["B"], start);
+        assert_eq!(books["B"].sequence, 10);
+        let a = books.get_mut("A").unwrap();
+        assert_eq!(advance_pro_book(a, &snapshot, 10_000).unwrap(), None);
+        assert_eq!(advance_pro_book(a, &delta, 10_001).unwrap(), Some((10_000, false)));
+        assert_eq!(a.sequence, 11);
+        let later = due + Duration::from_secs(60);
+        assert_eq!(recovery.plan(&wanted, &started, &books, later), (0, None));
+    }
+
+    #[test]
+    fn pro_depth_retry_limits_apply_across_symbols_and_wanted_set_changes() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut recovery = ProDepthRecovery::default();
+        let wanted = HashSet::from(["A".to_string(), "B".to_string()]);
+        let mut started = HashMap::from([
+            ("A".to_string(), after(1_000)),
+            ("B".to_string(), start),
+        ]);
+        let books = HashMap::new();
+        assert_eq!(recovery.plan(&wanted, &started, &books, after(11_000)), (2, Some("B")));
+        recovery.sent("B", "retry-1", &mut started, after(11_000));
+        assert_eq!(recovery.plan(&wanted, &started, &books, after(15_999)), (2, None));
+        assert_eq!(recovery.plan(&wanted, &started, &books, after(16_000)), (2, Some("A")));
+        recovery.sent("A", "retry-2", &mut started, after(16_000));
+        // Even eviction followed by an ordinary subscription cannot erase the throttle.
+        started.remove("B");
+        started.insert("B".to_string(), after(17_000));
+        assert_eq!(recovery.plan(&wanted, &started, &books, after(40_999)), (2, None));
+        assert_eq!(recovery.plan(&wanted, &started, &books, after(41_000)), (2, Some("B")));
+        recovery.sent("B", "retry-3", &mut started, after(41_000));
+        assert_eq!(recovery.plan(&wanted, &started, &books, after(46_000)), (2, Some("A")));
+        recovery.sent("A", "retry-4", &mut started, after(80_000));
+        assert_eq!(recovery.recent.len(), 1);
+    }
+
+    #[test]
+    fn only_current_retry_rejection_rearms_a_base_after_an_in_flight_snapshot() {
+        let mut recovery = ProDepthRecovery::default();
+        let mut started = HashMap::new();
+        let mut books = HashMap::new();
+        let wanted = HashSet::from(["A".to_string(), "B".to_string()]);
+        let start = Instant::now();
+        let now = start + Duration::from_secs(30);
+        recovery.sent("A", "retry-old", &mut started, start);
+        recovery.sent("B", "retry-peer", &mut started, start + Duration::from_secs(5));
+        recovery.sent("A", "retry-current", &mut started, now);
+        let snapshot = json!({"t":"snapshot", "P":10_000_000_000i64,
+            "d":{"O":10, "C":10, "M":10_000_000_000i64, "b":[[100,1]], "a":[[101,2]]}});
+        for raw in ["A", "B"] {
+            let book = books.entry(raw.to_owned()).or_insert_with(ProBook::default);
+            assert_eq!(advance_pro_book(book, &snapshot, 10_001).unwrap(), Some((10_000, false)));
+            started.remove(raw);
+        }
+        for (id, result) in [("retry-stop", true), ("retry-old", false), ("retry-peer", true)] {
+            let ack = json!({"id":id, "result":result});
+            assert_eq!(recovery.retry_rejected(&ack, &mut started, &mut books, now).unwrap(), !result);
+            assert_eq!(books.len(), 2);
+            assert!(started.is_empty());
+        }
+        assert_eq!(recovery.pending.len(), 1);
+        let refused = json!({"id":"retry-current", "result":"false"});
+        assert!(recovery.retry_rejected(&refused, &mut started, &mut books, now).unwrap());
+        assert!(recovery.pending.is_empty());
+        assert_eq!(books["B"].sequence, 10);
+        assert!(!books.contains_key("A"));
+        assert_eq!(started["A"], now);
+        assert_eq!(recovery.plan(&wanted, &started, &books, now), (1, None));
+        let due = now + Duration::from_secs(30);
+        assert_eq!(recovery.plan(&wanted, &started, &books, due), (1, Some("A")));
+    }
+
+    #[test]
+    fn pro_depth_retry_requests_and_rejections_are_scoped_to_one_symbol() {
+        let mut recovery = ProDepthRecovery::default();
+        let mut started = HashMap::new();
+        let mut books = HashMap::new();
+        let mut rejected = |value: &Value| {
+            recovery.retry_rejected(value, &mut started, &mut books, Instant::now())
+        };
+        let [stop, start] = pro_depth_retry_commands("XBTUSDTM");
+        assert_eq!(stop["action"], "UNSUBSCRIBE");
+        assert_eq!(start["action"], "SUBSCRIBE");
+        assert_ne!(stop["id"], start["id"]);
+        for request in [&stop, &start] {
+            assert_eq!(request["symbol"], "XBTUSDTM");
+            assert_eq!(request["depth"], "increment@10ms");
+            let id = request["id"].as_str().unwrap();
+            assert!(id.len() <= 40);
+            for result in [json!(false), json!("false")] {
+                assert!(rejected(&json!({"id":id,"result":result})).unwrap());
+            }
+            assert!(!rejected(&json!({"id":id,"result":"true"})).unwrap());
+        }
+        let ordinary = pro_depth_subscription("XBTUSDTM", true);
+        assert!(rejected(&json!({"id":ordinary["id"], "result":false})).is_err());
+        assert!(rejected(&json!({"code":400})).is_err());
     }
 
     #[test]

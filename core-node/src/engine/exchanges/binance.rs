@@ -308,10 +308,10 @@ fn check_public_depth_body(
     body: Result<Value, impl std::fmt::Display>,
 ) -> Result<crate::state::L2Snapshot, String> {
     check_rate_limit_body(status, body.as_ref().ok())?;
-    let body = body.map_err(|error| format!("Invalid Binance public depth response: {error}"))?;
     if !status.is_success() {
         return Err(format!("Binance public depth returned HTTP {}", status.as_u16()));
     }
+    let body = body.map_err(|error| format!("Invalid Binance public depth response: {error}"))?;
     parse_public_depth_snapshot(&body, now_ms() as i64)
 }
 
@@ -341,6 +341,24 @@ pub enum PublicDepthTransport {
     RestFallback,
 }
 
+/// Keep both failures separate for monitoring. A late REST response and
+/// an unavailable request socket require different remedies.
+#[derive(Debug)]
+pub struct PublicDepthFailure {
+    pub rest: String,
+    pub websocket: String,
+}
+
+impl std::fmt::Display for PublicDepthFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Binance depth REST recovery failed ({}), WS fallback failed ({})",
+            self.rest, self.websocket
+        )
+    }
+}
+
 /// Recover a stale streaming book through the independently routed REST depth
 /// endpoint first. On this VPS REST remains fresh while both market WS and the
 /// request/response WS lane queue old snapshots. The WS request is retained as
@@ -349,17 +367,13 @@ pub enum PublicDepthTransport {
 pub async fn fetch_public_depth_snapshot_resilient(
     http: &Client,
     pair: &str,
-) -> Result<(crate::state::L2Snapshot, PublicDepthTransport), String> {
+) -> Result<(crate::state::L2Snapshot, PublicDepthTransport), PublicDepthFailure> {
     match fetch_public_depth_snapshot(http, pair).await {
         Ok(book) => Ok((book, PublicDepthTransport::RestFallback)),
         Err(rest_error) => fetch_public_depth_snapshot_ws(pair)
             .await
             .map(|book| (book, PublicDepthTransport::WebSocket))
-            .map_err(|ws_error| {
-                format!(
-                    "Binance depth REST recovery failed ({rest_error}); WS fallback failed ({ws_error})"
-                )
-            }),
+            .map_err(|websocket| PublicDepthFailure { rest: rest_error, websocket }),
     }
 }
 
@@ -1230,6 +1244,7 @@ mod fee_tests {
             (418, "<html>", "Binance 418 IP banned"),
             (429, "{", "Binance 429 rate limit hit"),
             (200, "", "Invalid Binance public depth response"),
+            (502, "<html>", "Binance public depth returned HTTP 502"),
             (400, r#"{"code":-1121}"#, "Binance public depth returned HTTP 400"),
         ] {
             let status = reqwest::StatusCode::from_u16(code).unwrap();
