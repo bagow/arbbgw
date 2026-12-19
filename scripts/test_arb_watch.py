@@ -92,6 +92,23 @@ class TradeBookTests(unittest.TestCase):
         self.books.save([self.trade])
         self.assertEqual(self.lines(), expected)
 
+    def test_full_batch_catches_up_without_timing_out_queued_quotes(self):
+        row = dict(snapshot=self.push(90_000))
+        first = dict(trades=[], verified_count=0, wins=0, unresolved_count=0,
+                     clean=True, net_usdt=0)
+        final = dict(first, verified_count=2, wins=2, net_usdt=0.1)
+        with patch.object(watch, "now_ms", side_effect=[100_000, 100_000, 130_000]), \
+                patch.object(watch.time, "sleep") as pause, patch.object(watch, "report"), \
+                patch.object(watch, "rolling_record"), patch.object(watch, "Analysis") as analysis, \
+                patch.object(watch, "profile", return_value={"enabled": True}), \
+                patch.object(watch, "readonly", side_effect=lambda _: sqlite3.connect(":memory:")), \
+                patch.object(watch.arb_verified, "summary", side_effect=[first, final]), \
+                patch.object(watch, "read_tail", return_value=(640, [row] * 640, 0)):
+            analysis.return_value.forward.open = {"example": True}
+            watch.cycle(self.out, self.out, 0, "test")
+            analysis.return_value.forward.advance.assert_not_called()
+            pause.assert_called_once_with(0.1)
+
     def test_monitor_uses_only_existing_polls_even_when_the_profile_is_missing(self):
         snapshot = self.push(99_000)
         first = dict(trades=[], verified_count=0, wins=0, unresolved_count=0,

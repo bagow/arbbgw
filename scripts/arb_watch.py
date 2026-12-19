@@ -528,14 +528,17 @@ class Analysis:
                     paper_totals=self.forward.totals)
 
 
+READ_BATCH_SIZE = 640
+
+
 def read_tail(db, cursor):
     latest = db.execute("SELECT max(id) FROM book_samples").fetchone()[0] or 0
     if cursor is None or latest < cursor:
         return latest, [], 0
     # Shed old research data instead of competing with the order supervisor.
     skip = max(0, latest - cursor - 2400)
-    rows = db.execute("SELECT id,snapshot FROM book_samples WHERE id>? ORDER BY id LIMIT 640",
-                      (cursor + skip,)).fetchall()
+    rows = db.execute("SELECT id,snapshot FROM book_samples WHERE id>? ORDER BY id LIMIT ?",
+                      (cursor + skip, READ_BATCH_SIZE)).fetchall()
     return (rows[-1]["id"] if rows else cursor + skip), rows, skip
 
 
@@ -722,6 +725,7 @@ def cycle(datadir, out, after_id, profile_id, once=False):
             if state["goal_met"] or once:
                 return
             last_report = t
+        delay = 2
         try:
             with closing(readonly(datadir / "shadow-books.db")) as db:
                 cursor, rows, lost = read_tail(db, cursor)
@@ -738,11 +742,17 @@ def cycle(datadir, out, after_id, profile_id, once=False):
                 except (ValueError, KeyError, TypeError, IndexError, ArithmeticError, AttributeError):
                     failures += 1
                     analysis.forward.interrupt(last_row, "INVALID_DATA")
-            if analysis.forward.open:
+            # A full read may split one timestamp or leave valid updates
+            # queued. Do not invent a quote gap by jumping to wall time.
+            # The next batch still uses the same cap and read-only handle.
+            if len(rows) == READ_BATCH_SIZE:
+                delay = 0.1
+                analysis.counters["full_reads"] += 1
+            elif analysis.forward.open:
                 analysis.forward.advance(max(last_row, now_ms() - 5000))
         except sqlite3.Error:
             failures += 1
-        time.sleep(2)
+        time.sleep(delay)
 
 
 def main():
