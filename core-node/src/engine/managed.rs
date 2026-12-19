@@ -50,6 +50,9 @@ const KUCOIN_DEPTH_PREWARM_RETRY_MAX_MS: i64 = 30_000;
 const NORMAL_EXIT_PAIR_COOLDOWN_MS: i64 = 60_000;
 const RISK_EXIT_PAIR_COOLDOWN_MS: i64 = 30 * 60_000;
 const ENTRY_WIDENING_EPSILON_PCT: f64 = 0.000001;
+const ENTRY_POLL_WINDOW_MS: u64 = 2_000;
+const ENTRY_POLL_INTERVAL_MS: u64 = 100;
+const ENTRY_POLL_ROUNDS: u64 = ENTRY_POLL_WINDOW_MS / ENTRY_POLL_INTERVAL_MS;
 /// The supervisor runs every 10 ms while a trade is active, but an exchange
 /// order status does not change at that cadence. Without this bound every
 /// non-terminal order issues a REST query 100 times per second, which can
@@ -1020,6 +1023,43 @@ async fn dispatch_using(
     Ok(known)
 }
 
+fn can_query_binance_entry_now(
+    order: &JournalOrder,
+    ack: &OrderObservation,
+    peer: &OrderObservation,
+) -> bool {
+    // Do not change the first lookup time for an unknown dispatch or a
+    // second unresolved leg sharing the same polling loop.
+    peer.state.terminal()
+        && order.exchange == "binance"
+        && !order.request.reduce_only
+        && ack.state == OrderState::Submitted
+        && ack.filled_quantity == 0.0
+        && ack.order_id.as_deref().is_some_and(super::exchanges::binance::valid_order_id)
+}
+
+fn entry_poll_delay(
+    immediate: bool,
+    round: u64,
+    elapsed: std::time::Duration,
+) -> Option<std::time::Duration> {
+    use std::time::Duration;
+    let window = Duration::from_millis(ENTRY_POLL_WINDOW_MS);
+    let interval = Duration::from_millis(ENTRY_POLL_INTERVAL_MS);
+    if elapsed >= window || round >= ENTRY_POLL_ROUNDS {
+        return None;
+    }
+    // Move the first lookup forward without adding a lookup or handing
+    // unresolved exposure to the supervisor before the original window.
+    Some(if immediate && round == 0 {
+        Duration::ZERO
+    } else if immediate && round + 1 == ENTRY_POLL_ROUNDS {
+        interval.max(window - elapsed)
+    } else {
+        interval
+    })
+}
+
 pub fn propose(
     signals: Vec<TradeSignal>,
     settings: Vec<TradingSettings>,
@@ -1489,11 +1529,17 @@ async fn enter(
         // before declaring an unknown outcome.
         if !fill_a.state.terminal() || !fill_b.state.terminal() {
             let poll_start = tokio::time::Instant::now();
-            let poll_timeout = std::time::Duration::from_millis(2000);
-            while (!fill_a.state.terminal() || !fill_b.state.terminal())
-                && poll_start.elapsed() < poll_timeout
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let immediate = can_query_binance_entry_now(&order_a, &fill_a, &fill_b)
+                || can_query_binance_entry_now(&order_b, &fill_b, &fill_a);
+            let mut round = 0;
+            while !fill_a.state.terminal() || !fill_b.state.terminal() {
+                let Some(delay) = entry_poll_delay(immediate, round, poll_start.elapsed()) else {
+                    break;
+                };
+                round += 1;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 if !fill_a.state.terminal() {
                     if let Some(conn) = get_connector(&order_a.exchange) {
                         if let Ok(obs) = conn
@@ -2425,6 +2471,64 @@ mod transport_tests {
             },
         }
     }
+    #[test]
+    fn immediate_lookup_requires_a_known_binance_entry_and_terminal_peer() {
+        let mut order = order();
+        let mut ack = OrderObservation::pending(Some("8413195446".into()));
+        let peer = OrderObservation {
+            order_id: Some("peer".into()),
+            state: OrderState::Filled,
+            filled_quantity: 10.0,
+            average_price: Some(10.0),
+            fee: None,
+        };
+        assert!(can_query_binance_entry_now(&order, &ack, &peer));
+        assert!(!can_query_binance_entry_now(&order, &ack, &ack));
+        order.exchange = "kucoin".into();
+        assert!(!can_query_binance_entry_now(&order, &ack, &peer));
+        order.exchange = "binance".into();
+        order.request.reduce_only = true;
+        assert!(!can_query_binance_entry_now(&order, &ack, &peer));
+        order.request.reduce_only = false;
+        for state in [
+            OrderState::Unknown,
+            OrderState::PartiallyFilled,
+            OrderState::Filled,
+        ] {
+            ack.state = state;
+            assert!(!can_query_binance_entry_now(&order, &ack, &peer));
+        }
+        ack.state = OrderState::Submitted;
+        for id in [None, Some(""), Some("0"), Some("not-an-id")] {
+            ack.order_id = id.map(str::to_string);
+            assert!(!can_query_binance_entry_now(&order, &ack, &peer));
+        }
+    }
+
+    #[test]
+    fn immediate_first_query_preserves_the_poll_budget_and_window() {
+        use std::time::Duration;
+        let interval = Duration::from_millis(100);
+        let window = Duration::from_secs(2);
+        for immediate in [false, true] {
+            // Even instantaneous replies cannot add a 21st status request.
+            let mut elapsed = Duration::ZERO;
+            for round in 0..20 {
+                let delay = entry_poll_delay(immediate, round, elapsed).unwrap();
+                if round == 0 && immediate {
+                    assert!(delay.is_zero());
+                } else {
+                    assert!(delay >= interval);
+                }
+                elapsed += delay;
+            }
+            assert_eq!(elapsed, window);
+            assert_eq!(entry_poll_delay(immediate, 20, Duration::ZERO), None);
+            assert_eq!(entry_poll_delay(immediate, 1, window), None);
+            assert_eq!(entry_poll_delay(immediate, 1, interval), Some(interval));
+        }
+    }
+
     #[test]
     fn exit_history_excludes_unbalanced_and_already_closing_orders() {
         let mut orders = [order(), order()];

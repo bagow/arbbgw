@@ -614,26 +614,7 @@ impl ExchangeConnector for BinanceConnector {
         if v["managed_rejection"].as_bool() == Some(true) {
             return Ok(crate::engine::orders::OrderObservation::rejected());
         }
-        match parse_managed_binance(&v, r) {
-            Ok(observation) => Ok(observation),
-            Err(parse_error) => {
-                let order_id = filled_order_missing_average(&v, &parse_error);
-                let Some(order_id) = order_id else {
-                    return Err(parse_error);
-                };
-                // Do not inject a REST lookup into the dual-dispatch hot path.
-                // Preserve the exchange identity and let the independent
-                // reconciliation loop resolve the rare incomplete response.
-                tracing::warn!(
-                    "[binance] Filled order.place response omitted average price for {}; deferring orderId={} reconciliation",
-                    r.client_id,
-                    order_id,
-                );
-                Ok(crate::engine::orders::OrderObservation::pending(Some(
-                    order_id,
-                )))
-            }
-        }
+        parse_managed_binance(&v, r, BinanceReply::Placement)
     }
     async fn query_managed(
         &self,
@@ -650,7 +631,7 @@ impl ExchangeConnector for BinanceConnector {
         let v = managed_binance_get(http, keys, "/fapi/v1/order", &qs).await?;
         // Let the supervisor act on the fill immediately. Positive fills keep
         // fee=None so risk valuation reserves the taker fee until settlement.
-        parse_managed_binance(&v, r)
+        parse_managed_binance(&v, r, BinanceReply::Lookup)
     }
     async fn reconcile_managed(
         &self,
@@ -906,9 +887,19 @@ impl ExchangeConnector for BinanceConnector {
 
 }
 
+pub(crate) fn valid_order_id(id: &str) -> bool {
+    id.bytes().all(|c| c.is_ascii_digit()) && id.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
+enum BinanceReply {
+    Placement,
+    Lookup,
+}
+
 fn parse_managed_binance(
     v: &Value,
     r: &crate::engine::orders::OrderRequest,
+    reply: BinanceReply,
 ) -> Result<crate::engine::orders::OrderObservation, String> {
     use crate::engine::orders::{identity, number, OrderObservation, OrderState};
     if v["symbol"].as_str() != Some(r.pair.as_str())
@@ -925,18 +916,38 @@ fn parse_managed_binance(
         Some("NEW") => OrderState::Submitted,
         _ => return Err("Unknown Binance order status".into()),
     };
+    let order_id = identity(v, "orderId");
     let price = if qty > 0.0 {
-        let p = number(v, "avgPrice").unwrap_or(0.0);
-        Some(if p > 0.0 {
-            p
-        } else {
-            number(v, "cumQuote")? / qty
-        })
+        let price = number(v, "avgPrice")
+            .ok()
+            .filter(|p| *p > 0.0)
+            .or_else(|| {
+                let average = number(v, "cumQuote").ok()? / qty;
+                (average.is_finite() && average > 0.0).then_some(average)
+            });
+        if price.is_none() {
+            // Preserve a placement identity for reconciliation. A lookup
+            // without a price must never overwrite a previous partial fill.
+            if matches!(reply, BinanceReply::Placement)
+                && state == OrderState::Filled
+                && (qty - r.quantity).abs() <= r.quantity * 1e-8
+            {
+                if let Some(id) = order_id.as_deref().filter(|id| valid_order_id(id)) {
+                    tracing::warn!(
+                        "[binance] Filled order.place response omitted average price for {}; deferring orderId={} reconciliation",
+                        r.client_id, id,
+                    );
+                    return Ok(OrderObservation::pending(order_id));
+                }
+            }
+            return Err("Missing positive Binance execution price".into());
+        }
+        price
     } else {
         None
     };
     Ok(OrderObservation {
-        order_id: identity(v, "orderId"),
+        order_id,
         state,
         filled_quantity: qty,
         average_price: price,
@@ -1001,15 +1012,6 @@ fn parse_binance_fill_fee(
     Ok(fee)
 }
 
-fn filled_order_missing_average(v: &Value, parse_error: &str) -> Option<String> {
-    if parse_error != "Missing numeric field cumQuote"
-        || v["status"].as_str() != Some("FILLED")
-        || crate::engine::orders::number(v, "executedQty").ok()? <= 0.0
-    {
-        return None;
-    }
-    crate::engine::orders::identity(v, "orderId")
-}
 async fn managed_binance_get(
     http: &Client,
     keys: &ExchangeKeys,
@@ -1054,20 +1056,24 @@ fn parse_binance_taker_fee(value: &Value) -> Result<f64, String> {
 mod fee_tests {
     use super::*;
 
+    fn managed_request(reduce_only: bool, limit_price: f64) -> crate::engine::orders::OrderRequest {
+        crate::engine::orders::OrderRequest {
+            client_id: "managed-test".into(),
+            pair: "TESTUSDT".into(),
+            is_buy: !reduce_only,
+            quantity: 3.0,
+            limit_price,
+            reduce_only,
+            multiplier: 1.0,
+            tick_size: 0.01,
+            leverage: 1.0,
+        }
+    }
+
     #[test]
     fn order_lookup_reserves_unverified_fees_for_entry_and_all_exit_types() {
         for (reduce_only, limit_price) in [(false, 10.0), (true, 10.0), (true, 0.0)] {
-            let request = crate::engine::orders::OrderRequest {
-                client_id: "managed-test".into(),
-                pair: "TESTUSDT".into(),
-                is_buy: !reduce_only,
-                quantity: 3.0,
-                limit_price,
-                reduce_only,
-                multiplier: 1.0,
-                tick_size: 0.01,
-                leverage: 1.0,
-            };
+            let request = managed_request(reduce_only, limit_price);
             let lookup = |status: &str, qty: f64| {
                 parse_managed_binance(
                     &json!({
@@ -1075,6 +1081,7 @@ mod fee_tests {
                         "orderId": 42, "status": status, "executedQty": qty, "avgPrice": "10"
                     }),
                     &request,
+                    BinanceReply::Lookup,
                 )
                 .unwrap()
             };
@@ -1151,20 +1158,58 @@ mod fee_tests {
 
     #[test]
     fn filled_ioc_without_average_keeps_identity_for_deferred_reconciliation() {
-        let response = serde_json::json!({
+        use crate::engine::orders::OrderObservation;
+        let request = managed_request(false, 10.0);
+        let mut response = json!({
+            "symbol": "TESTUSDT", "clientOrderId": "managed-test",
             "status": "FILLED",
-            "executedQty": "2620",
-            "avgPrice": "0",
+            "executedQty": "3",
             "orderId": 8413195446_i64
         });
-        assert_eq!(
-            filled_order_missing_average(&response, "Missing numeric field cumQuote"),
-            Some("8413195446".to_string())
-        );
-        assert_eq!(
-            filled_order_missing_average(&response, "Order identity mismatch"),
-            None
-        );
+        for quote in [None, Some(json!("0")), Some(json!(-1)), Some(json!("NaN"))] {
+            if let Some(quote) = quote {
+                response["avgPrice"] = json!("0");
+                response["cumQuote"] = quote;
+            }
+            let pending =
+                parse_managed_binance(&response, &request, BinanceReply::Placement).unwrap();
+            assert_eq!(
+                pending,
+                OrderObservation::pending(Some("8413195446".into()))
+            );
+            assert!(parse_managed_binance(&response, &request, BinanceReply::Lookup).is_err());
+        }
+        response["status"] = json!("PARTIALLY_FILLED");
+        assert!(parse_managed_binance(&response, &request, BinanceReply::Placement).is_err());
+        response["status"] = json!("FILLED");
+        for bad_id in [Value::Null, json!("0"), json!(""), json!("bad")] {
+            response["orderId"] = bad_id;
+            assert!(parse_managed_binance(&response, &request, BinanceReply::Placement).is_err());
+        }
+        response["orderId"] = json!(42);
+        response["executedQty"] = json!("30");
+        assert!(parse_managed_binance(&response, &request, BinanceReply::Placement).is_err());
+        response["executedQty"] = json!("3");
+        response["clientOrderId"] = json!("other");
+        assert!(parse_managed_binance(&response, &request, BinanceReply::Placement).is_err());
+    }
+
+    #[test]
+    fn placement_and_lookup_use_positive_average_or_quote_per_unit() {
+        let request = managed_request(false, 10.0);
+        for (average, quote, expected) in [("0", "27", 9.0), ("9.5", "0", 9.5)] {
+            let response = json!({
+                "symbol": "TESTUSDT", "clientOrderId": "managed-test", "orderId": 42,
+                "status": "FILLED", "executedQty": "3", "avgPrice": average, "cumQuote": quote
+            });
+            for reply in [BinanceReply::Placement, BinanceReply::Lookup] {
+                let fill = parse_managed_binance(&response, &request, reply).unwrap();
+                fill.validate(&request).unwrap();
+                assert_eq!(fill.state, crate::engine::orders::OrderState::Filled);
+                assert_eq!(fill.average_price, Some(expected));
+                assert_eq!(fill.fee, None);
+            }
+        }
     }
 
     #[test]
