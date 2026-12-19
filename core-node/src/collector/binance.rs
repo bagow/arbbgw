@@ -51,8 +51,8 @@ const MAX_BASELINE_CONSECUTIVE_STALE_DEPTH: u32 = 10;
 // and creates a larger blind window than the rejected frames. The dynamic
 // connection multiplexes many symbols, so a frame count does not measure time:
 // one delayed update round can contain more messages than the old reconnect
-// threshold. Require a continuous wall-clock interval without any accepted
-// depth instead. Stale frames still fail closed at the 750 ms execution gate.
+// threshold. Require a continuous wall-clock interval without any fresh
+// depth on this socket, including frames already covered by a faster lane.
 const MAX_DYNAMIC_DEPTH_BACKLOG_MS: i64 = 10_000;
 const MAX_DYNAMIC_STALE_DURATION_MS: u64 = 3_000;
 const BASELINE_HEALTH_REFRESH_AGE_MS: i64 = 250;
@@ -1024,7 +1024,7 @@ async fn run_l2_depth_stream(
                             let mut received = 0u64;
                             let mut accepted = 0u64;
                             let mut stale = 0u64;
-                            let mut stale_streak = 0u32;
+                            let mut backlog = DepthBacklog::default();
                             let mut invalid = 0u64;
                             let mut last_lag_ms = 0i64;
                             let mut report_at = std::time::Instant::now();
@@ -1078,21 +1078,23 @@ async fn run_l2_depth_stream(
                                             );
                                             break;
                                         }
-                                        match apply_depth_update(
+                                        let update = apply_depth_update(
                                             &data,
                                             &l2_books_clone,
                                             &prices,
                                             &signal,
-                                        ) {
+                                        );
+                                        backlog.observe(&update);
+                                        match update {
                                             DepthUpdate::Accepted(lag_ms) => {
                                                 accepted += 1;
-                                                stale_streak = 0;
                                                 last_lag_ms = lag_ms;
                                             }
+                                            DepthUpdate::Superseded(lag_ms) => last_lag_ms = lag_ms,
                                             DepthUpdate::Stale(lag_ms) => {
                                                 stale += 1;
-                                                stale_streak += 1;
                                                 last_lag_ms = lag_ms;
+                                                let stale_streak = backlog.streak;
                                                 if depth_backlog_detected(
                                                     lag_ms,
                                                     stale_streak,
@@ -1251,19 +1253,21 @@ async fn run_dynamic_l2_depth_stream(
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut active = HashMap::new();
         let mut request_id = 1u64;
-        let mut stale_since = None;
+        let mut backlog = DepthBacklog::default();
         let mut backlog_detected = false;
         let mut planned_rotation = false;
         received += 1;
         if let Ok(data) = serde_json::from_str::<Value>(&first_text) {
-            match apply_depth_update(&data, &l2_books, &price_map, &signal) {
+            let update = apply_depth_update(&data, &l2_books, &price_map, &signal);
+            backlog.observe(&update);
+            match update {
                 DepthUpdate::Accepted(lag_ms) => {
                     accepted += 1;
                     last_lag_ms = lag_ms;
                 }
+                DepthUpdate::Superseded(lag_ms) => last_lag_ms = lag_ms,
                 DepthUpdate::Stale(lag_ms) => {
                     stale += 1;
-                    stale_since = Some(std::time::Instant::now());
                     last_lag_ms = lag_ms;
                 }
                 DepthUpdate::Invalid => invalid += 1,
@@ -1355,21 +1359,18 @@ async fn run_dynamic_l2_depth_stream(
                             warn!("[binance_l2_dynamic] Subscription rejected: {}", data);
                             break;
                         }
-                        match apply_depth_update(&data, &l2_books, &price_map, &signal) {
+                        let update = apply_depth_update(&data, &l2_books, &price_map, &signal);
+                        backlog.observe(&update);
+                        match update {
                             DepthUpdate::Accepted(lag_ms) => {
                                 accepted += 1;
-                                stale_since = None;
                                 last_lag_ms = lag_ms;
                             }
+                            DepthUpdate::Superseded(lag_ms) => last_lag_ms = lag_ms,
                             DepthUpdate::Stale(lag_ms) => {
                                 stale += 1;
                                 last_lag_ms = lag_ms;
-                                let stale_for_ms = stale_since
-                                    .get_or_insert_with(std::time::Instant::now)
-                                    .elapsed()
-                                    .as_millis()
-                                    .min(u64::MAX as u128)
-                                    as u64;
+                                let stale_for_ms = backlog.stale_for_ms();
                                 if dynamic_depth_backlog_detected(
                                     lag_ms,
                                     stale_for_ms,
@@ -1418,9 +1419,37 @@ async fn run_dynamic_l2_depth_stream(
 
 enum DepthUpdate {
     Accepted(i64),
+    /// A valid, timely frame already covered by an equal or newer shared book.
+    Superseded(i64),
     Stale(i64),
     Invalid,
     Ignored,
+}
+
+/// Track the health of one socket independently of which lane won publication.
+#[derive(Default)]
+struct DepthBacklog {
+    streak: u32,
+    since: Option<Instant>,
+}
+
+impl DepthBacklog {
+    fn observe(&mut self, update: &DepthUpdate) {
+        match update {
+            DepthUpdate::Accepted(_) | DepthUpdate::Superseded(_) => *self = Self::default(),
+            DepthUpdate::Stale(_) => {
+                self.streak = self.streak.saturating_add(1);
+                self.since.get_or_insert_with(Instant::now);
+            }
+            DepthUpdate::Invalid | DepthUpdate::Ignored => {}
+        }
+    }
+
+    fn stale_for_ms(&self) -> u64 {
+        self.since.map_or(0, |start| {
+            start.elapsed().as_millis().min(u64::MAX as u128) as u64
+        })
+    }
 }
 
 fn depth_backlog_detected(
@@ -1479,9 +1508,14 @@ fn apply_depth_update(
     }
 
     let received_ms = crate::engine::utils::now_ms();
-    let exchange_ms = depth_data["E"].as_i64().unwrap_or(0);
-    let lag_ms = received_ms.saturating_sub(exchange_ms);
-    if !(0..=750).contains(&lag_ms) || depth_data["st"].as_i64() == Some(2) {
+    let Some(exchange_ms) = depth_data["E"].as_i64() else {
+        return DepthUpdate::Invalid;
+    };
+    if exchange_ms <= 0 || exchange_ms > received_ms || depth_data["st"].as_i64() == Some(2) {
+        return DepthUpdate::Invalid;
+    }
+    let lag_ms = received_ms - exchange_ms;
+    if lag_ms > 750 {
         return DepthUpdate::Stale(lag_ms);
     }
     if !publish_depth_book(
@@ -1497,7 +1531,7 @@ fn apply_depth_update(
             received_ms,
         },
     ) {
-        return DepthUpdate::Ignored;
+        return DepthUpdate::Superseded(lag_ms);
     }
     signal.notify_one();
     DepthUpdate::Accepted(lag_ms)
@@ -1873,7 +1907,7 @@ mod tests {
             "b":[["95","2"]],"a":[["96","1"]]});
         assert!(matches!(
             apply_depth_update(&late, &books, &prices, &signal),
-            DepthUpdate::Ignored
+            DepthUpdate::Superseded(_)
         ));
         for bad_bids in [
             serde_json::json!([["99","1"],["99","2"]]),
@@ -1888,6 +1922,91 @@ mod tests {
         assert_eq!(books.get("binance:OBSERVEDUSDT").unwrap().updated_ms, now - 100);
         assert_eq!(prices.get("binance").unwrap()[pair].bid, 100.0);
         assert_eq!(ticker_source_ms(pair), Some(now - 100));
+    }
+
+    #[test]
+    fn fresh_duplicate_resets_both_backlogs_without_republishing() {
+        use futures_util::FutureExt;
+
+        let books = L2OrderbookMap::default();
+        let prices = PriceMap::default();
+        let signal = UpdateSignal::default();
+        let pair = "DUPLICATEUSDT";
+        let now = crate::engine::utils::now_ms();
+        let stamp = now - 200;
+        let message = serde_json::json!({
+            "s":pair, "E":stamp, "b":[["100","2"]], "a":[["101","1"]]
+        });
+        assert!(publish_depth_book(&books, &prices, pair, L2Snapshot {
+            bids: vec![(100.0, 2.0)],
+            asks: vec![(101.0, 1.0)],
+            updated_ms: stamp,
+            received_ms: now - 100,
+            ..Default::default()
+        }));
+        // On the old path the next delayed frame would reconnect both sockets.
+        let mut backlog = DepthBacklog {
+            streak: MAX_BASELINE_CONSECUTIVE_STALE_DEPTH - 1,
+            since: Some(Instant::now() - Duration::from_millis(MAX_DYNAMIC_STALE_DURATION_MS)),
+        };
+        let update = apply_depth_update(&message, &books, &prices, &signal);
+        assert!(matches!(update, DepthUpdate::Superseded(_)));
+        backlog.observe(&update);
+        assert_eq!(backlog.streak, 0);
+        assert!(backlog.since.is_none());
+        assert!(signal.notified().now_or_never().is_none());
+        let book = books.get("binance:DUPLICATEUSDT").unwrap();
+        assert_eq!((book.updated_ms, book.received_ms), (stamp, now - 100));
+        assert_eq!(book.bids, vec![(100.0, 2.0)]);
+        drop(book);
+
+        backlog.observe(&DepthUpdate::Stale(751));
+        assert!(!depth_backlog_detected(
+            751, backlog.streak, MAX_BASELINE_DEPTH_BACKLOG_MS, MAX_BASELINE_CONSECUTIVE_STALE_DEPTH,
+        ));
+        assert!(!dynamic_depth_backlog_detected(
+            751, backlog.stale_for_ms(), MAX_DYNAMIC_DEPTH_BACKLOG_MS, MAX_DYNAMIC_STALE_DURATION_MS,
+        ));
+    }
+
+    #[test]
+    fn control_and_invalid_frames_cannot_clear_or_extend_a_stale_streak() {
+        let books = L2OrderbookMap::default();
+        let prices = PriceMap::default();
+        let signal = UpdateSignal::default();
+        let now = crate::engine::utils::now_ms();
+        let mut backlog = DepthBacklog::default();
+        backlog.observe(&DepthUpdate::Stale(751));
+        let since = backlog.since;
+        let frame = |stamp: i64| serde_json::json!({
+            "s":"BADFRAMEUSDT", "E":stamp, "b":[["100","2"]], "a":[["101","1"]]
+        });
+        let mut suspended = frame(now);
+        suspended["st"] = serde_json::json!(2);
+        let mut missing = frame(now);
+        missing.as_object_mut().unwrap().remove("E");
+        let mut crossed = frame(now);
+        crossed["b"] = serde_json::json!([["101","1"]]);
+        for message in [
+            serde_json::json!({"id":1, "result":null}),
+            suspended,
+            missing,
+            crossed,
+            frame(0),
+            frame(now + 60_000),
+        ] {
+            let update = apply_depth_update(&message, &books, &prices, &signal);
+            assert!(matches!(update, DepthUpdate::Ignored | DepthUpdate::Invalid));
+            backlog.observe(&update);
+            assert_eq!(backlog.since, since);
+            assert_eq!(backlog.streak, 1);
+        }
+        assert!(books.is_empty());
+        let update = apply_depth_update(&frame(now), &books, &prices, &signal);
+        assert!(matches!(update, DepthUpdate::Accepted(_)));
+        backlog.observe(&update);
+        assert!(backlog.since.is_none());
+        assert_eq!(backlog.streak, 0);
     }
 
     #[test]

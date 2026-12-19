@@ -197,6 +197,30 @@ fn defer_public_recheck(ctx: &EngineContext, pair: &str, a: &str, b: &str, now: 
         && fresh.next_ts.min(stale.next_ts) > retry + FETCH_TIMEOUT_MS + CAPTURE_MIN_LEAD_MS
 }
 
+// Once an ordinary pair has a slot, a mandatory fetch can outlive the
+// opposite leg's remaining TTL. Waiting for a second slot can miss the
+// settlement cutoff. Refresh only that exact expiring observation.
+fn early_refresh_stamps(
+    ctx: &EngineContext,
+    (pair, a, b): (&str, &str, &str),
+    now: i64,
+    recheck: bool,
+) -> (Option<i64>, Option<i64>) {
+    if recheck {
+        return (None, None);
+    }
+    let stamp = |exchange| {
+        let info = ctx.funding_rates.get(&cache_key(exchange, pair))?;
+        valid_cached_timestamp(info.value(), now)?;
+        Some(info.fetched_at)
+    };
+    match (stamp(a), stamp(b)) {
+        (Some(at), None) if now - at > CACHE_TTL_MS - FETCH_TIMEOUT_MS => (Some(at), None),
+        (None, Some(at)) if now - at > CACHE_TTL_MS - FETCH_TIMEOUT_MS => (None, Some(at)),
+        _ => (None, None),
+    }
+}
+
 /// At most one public pair request per second and two concurrent pairs.
 /// Per-route retry suppression lets the next venue pair use the following slot.
 #[derive(Default)]
@@ -264,9 +288,10 @@ impl ScheduleProbes {
         tokio::spawn(async move {
             let _slot = permit;
             let started = std::time::Instant::now();
+            let (refresh_a, refresh_b) = early_refresh_stamps(&ctx, (&pair, &a, &b), now_ms(), recheck);
             let (left, right) = tokio::join!(
-                next(&http, &a, &pair, &ctx),
-                next(&http, &b, &pair, &ctx),
+                next_with_refresh(&http, &a, &pair, &ctx, refresh_a),
+                next_with_refresh(&http, &b, &pair, &ctx, refresh_b),
             );
             let metric = if left.is_ok() && right.is_ok() {
                 "funding_probes_ready_total"
@@ -535,12 +560,27 @@ pub async fn next(
     pair: &str,
     ctx: &EngineContext,
 ) -> Result<i64, FundingError> {
+    next_with_refresh(http, exchange, pair, ctx, None).await
+}
+
+// A concurrent fresh result cancels the planned fetch. Keep a valid
+// observation in place until its replacement succeeds.
+fn reusable_timestamp(info: &FundingInfo, now: i64, refresh_stamp: Option<i64>) -> Option<i64> {
+    valid_cached_timestamp(info, now).filter(|_| Some(info.fetched_at) != refresh_stamp)
+}
+
+async fn next_with_refresh(
+    http: &Client,
+    exchange: &str,
+    pair: &str,
+    ctx: &EngineContext,
+    refresh_stamp: Option<i64>,
+) -> Result<i64, FundingError> {
     let key = cache_key(exchange, pair);
-    let now = now_ms();
     if let Some(timestamp) = ctx
         .funding_rates
         .get(&key)
-        .and_then(|info| valid_cached_timestamp(info.value(), now))
+        .and_then(|info| reusable_timestamp(info.value(), now_ms(), refresh_stamp))
     {
         return Ok(timestamp);
     }
@@ -817,6 +857,69 @@ mod tests {
         assert_eq!(watch(), CaptureWatch::Probe);
         ctx.funding_rates.get_mut("kucoin:TESTUSDT").unwrap().next_ts += 3_600_000;
         assert_eq!(watch(), CaptureWatch::Probe, "both distant schedules can change");
+    }
+
+    #[test]
+    fn ordinary_probe_refreshes_both_legs_before_the_last_retry_cutoff() {
+        let ctx = EngineContext::default();
+        let route = ("TUSDT", "binance", "kucoin");
+        let now = 1_000_000;
+        let payment = now + 64_000;
+        let set = |exchange, rate, fetched_at| {
+            ctx.funding_rates.insert(cache_key(exchange, route.0), FundingInfo {
+                rate, next_ts: payment, fetched_at,
+            });
+        };
+        set("binance", 0.006, now - CACHE_TTL_MS - 1);
+        set("kucoin", 0.0, now - CACHE_TTL_MS + 100);
+        let watch = |at| capture_watch(&ctx, route.1, route.2, route.0, 600_000, at);
+        assert_eq!(watch(now), CaptureWatch::Probe);
+        let mut probes = ScheduleProbes::default();
+        let _slot = probes.reserve_route(route, &ctx, now, false).unwrap();
+        let (a, b) = early_refresh_stamps(&ctx, route, now, false);
+        assert_eq!((a, b), (None, Some(now - CACHE_TTL_MS + 100)));
+        for (exchange, refresh) in [(route.1, a), (route.2, b)] {
+            let info = ctx.funding_rates.get(&cache_key(exchange, route.0)).unwrap();
+            assert_eq!(reusable_timestamp(info.value(), now, refresh), None);
+        }
+        // The original KuCoin estimate remains usable to ordinary readers
+        // until its own expiry, even if the early request fails.
+        let old = ctx.funding_rates.get("kucoin:TUSDT").unwrap().value().clone();
+        assert_eq!(reusable_timestamp(&old, now + 100, None), Some(payment));
+        assert_eq!(reusable_timestamp(&old, now + 205, None), None);
+        set("kucoin", 0.0, now + 120);
+        set("binance", 0.006, now + 205);
+        assert_eq!(watch(now + 210), CaptureWatch::Near);
+        assert!(probes.reserve_route(route, &ctx, now + 3_999, false).is_none());
+        assert_eq!(watch(now + 4_000), CaptureWatch::Idle);
+    }
+
+    #[test]
+    fn early_refresh_respects_inclusive_ttl_and_reuses_concurrent_results() {
+        let ctx = EngineContext::default();
+        let now = 1_000_000;
+        let set = |exchange, remaining| {
+            ctx.funding_rates.insert(cache_key(exchange, "TUSDT"), FundingInfo {
+                rate: 0.0, next_ts: now + 180_000, fetched_at: now - CACHE_TTL_MS + remaining,
+            });
+        };
+        let route = ("TUSDT", "binance", "kucoin");
+        let plan = || early_refresh_stamps(&ctx, route, now, false);
+        set("kucoin", -1);
+        for remaining in [-1, 0, FETCH_TIMEOUT_MS - 1, FETCH_TIMEOUT_MS, FETCH_TIMEOUT_MS + 1] {
+            set("binance", remaining);
+            let stamp = (0..FETCH_TIMEOUT_MS).contains(&remaining)
+                .then_some(now - CACHE_TTL_MS + remaining);
+            assert_eq!(plan(), (stamp, None));
+            assert_eq!(early_refresh_stamps(&ctx, route, now, true), (None, None));
+        }
+        set("binance", 0);
+        let (stamp, _) = plan();
+        set("kucoin", 0);
+        assert_eq!(plan(), (None, None), "no mandatory request");
+        set("binance", CACHE_TTL_MS);
+        let fresh = ctx.funding_rates.get("binance:TUSDT").unwrap();
+        assert_eq!(reusable_timestamp(fresh.value(), now, stamp), Some(now + 180_000));
     }
 
     #[test]
