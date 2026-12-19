@@ -122,6 +122,25 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("отдельным публикациям сканера", books)
         self.assertNotIn("### Какие пары проверял наблюдатель", books)
 
+    def test_depth_examples_show_both_legs_and_distinguish_ticker_from_full_lot(self):
+        state = self.state
+        now = state["as_of_ms"]
+        self.assertNotIn("Хватает ли монет", results.render(state, now))
+        state["analysis"]["depth_examples"] = [
+            dict(pair="DOSUSDT", direction="binance>kucoin", recorded_ms=1_797_685_359_900,
+                 sell_quantity=1100, buy_quantity=10, quantity=110, l1_pct=1.7235,
+                 sell_vwap=0.05312, buy_vwap=0.0531563636364,
+                 hurdle_pct=1.7161235, gross_pct=-0.06840, required_pct=1.7144, net_pct=-2.0368)]
+        report = results.render(state, now)
+        live, rest = report.split("## Проверка входов на записанных стаканах")
+        books, paper = rest.split("## Виртуальные сделки")
+        self.assertNotIn("DOSUSDT", live + paper)
+        self.assertIn("Только диагностика", books)
+        self.assertIn("Актуальность комиссий, фандинг и доступность входа на счёте", books)
+        self.assertIn("Выход учитывает четыре комиссии", books)
+        self.assertIn("19.12.2026 15:02:39.900 | DOSUSDT | binance → kucoin | "
+                      "1100 / 10 | 110 | 0.05312 / 0.0531563636 | 1.7235 / 1.7161 | -0.0684 / 1.7144 | -2.0368", books)
+
     def test_min_lot_uses_profile_reserve_and_keeps_snapshot_results_separate(self):
         state = self.state
         now = state["as_of_ms"]

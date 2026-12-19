@@ -897,6 +897,102 @@ class MonitorTests(unittest.TestCase):
         self.assertAlmostEqual(result["gross_pct"], 0.56)
         self.assertFalse(a.forward.open)
 
+    def depth_sample(self, delay=0, baseline=0.85):
+        row = self.lot_sample(delay)
+        row["spread"].update(structural_spread=baseline, bidSizeAUsd=777, askSizeBUsd=888)
+        row["book_a"].update(requested=True, bids=[[101.1, 0.1], [100.5, 2]])
+        row["book_b"].update(requested=True, asks=[[100, 4]])
+        return row
+
+    def test_depth_example_uses_actual_opening_levels_in_either_direction(self):
+        for short_a in (True, False):
+            with self.subTest(short_a=short_a):
+                a = watch.Analysis()
+                row = self.depth_sample()
+                row.update(fee_a_updated_ms=None, funding_b=None)
+                if not short_a:
+                    row["book_a"], row["book_b"] = row["book_b"], row["book_a"]
+                    row["spread"].update(direction="kucoin>binance", bidA=99.99, askA=100,
+                                         bidB=101.1, askB=101.11)
+                a.sample(row, self.profile)
+                result, = a.snapshot()["depth_examples"]
+                self.assertEqual(result["direction"], row["spread"]["direction"])
+                self.assertEqual((result["sell_quantity"], result["buy_quantity"]), (0.1, 4))
+                self.assertAlmostEqual(result["sell_vwap"], 100.56)
+                self.assertAlmostEqual(result["buy_vwap"], 100)
+                self.assertEqual(result["quantity"], 1)
+                self.assertAlmostEqual(result["l1_pct"], 1.1)
+                self.assertAlmostEqual(result["gross_pct"], 0.56)
+                self.assertAlmostEqual(result["hurdle_pct"], 1.1511 if short_a else 1.15132)
+                self.assertAlmostEqual(result["required_pct"], 1.15056 if short_a else 1.150672)
+                event, _ = watch.replay.diagnose_nomination_sample(row, self.profile)
+                self.assertAlmostEqual(result["net_pct"], event["initial_liquidation_net_pct"])
+                self.assertEqual(a.counters["l1/below"], 1)
+                self.assertFalse(any(k.startswith(("l2/", "min_lot/")) for k in a.counters))
+                self.assertFalse(a.execution)
+                self.assertFalse(a.forward.open)
+
+    def test_depth_example_skips_retained_unsynchronised_and_legacy_data(self):
+        for case in ("unstable_l1_nomination", "outcome_followup", "nomination_ms", "unstable",
+                     "retained", "missing_clock", "future", "skew", "stale", "source", "thin"):
+            with self.subTest(case=case):
+                a = watch.Analysis()
+                row = self.depth_sample()
+                if case in ("unstable_l1_nomination", "outcome_followup"):
+                    row["capture_reason"] = case
+                elif case == "nomination_ms":
+                    row["nomination_ms"] = row["recorded_ms"]
+                elif case == "unstable":
+                    row["spread"]["has_structural_spread"] = False
+                elif case == "retained":
+                    row["book_b"]["requested"] = False
+                elif case == "missing_clock":
+                    del row["book_a"]["received_ms"]
+                elif case == "future":
+                    row["book_b"]["received_ms"] = row["recorded_ms"] + 1
+                elif case == "skew":
+                    row["book_b"]["received_ms"] -= 401
+                elif case == "stale":
+                    row["book_a"]["updated_ms"] -= 751
+                elif case == "source":
+                    row["spread"]["sourceMsA"] -= 2000
+                elif case == "thin":
+                    row["book_a"]["bids"] = [[101.1, 0.1]]
+                a.sample(row, self.profile)
+                self.assertEqual(a.snapshot()["depth_examples"], [])
+
+    def test_depth_example_only_reprices_improvements_and_reuses_reached_quote(self):
+        a = watch.Analysis()
+        with patch.object(watch.replay, "diagnose_nomination_sample",
+                          wraps=watch.replay.diagnose_nomination_sample) as priced:
+            self.assertFalse(a.economics(self.depth_sample(baseline=1), self.profile))
+            priced.assert_not_called()
+            for delay in (100, 200):
+                self.assertFalse(a.economics(self.depth_sample(delay), self.profile))
+            self.assertEqual(priced.call_count, 1)
+            self.assertTrue(a.economics(self.depth_sample(300, baseline=0.2), self.profile))
+            self.assertEqual(priced.call_count, 2)
+        result, = a.snapshot()["depth_examples"]
+        self.assertEqual(result["recorded_ms"], 100_300)
+        self.assertEqual(a.counters["l2/entry_budget"], 1)
+
+    def test_depth_examples_are_bounded_and_reset_per_profile_and_build(self):
+        for switch in ("build", "profile"):
+            a = watch.Analysis()
+            for i in range(8):
+                row = self.depth_sample(i, baseline=0.89 - i * 0.01)
+                row["spread"]["pair"] = f"P{i}USDT"
+                a.sample(row, self.profile)
+            self.assertEqual(len(a.depth_examples), 6)
+            self.assertEqual([x["pair"] for x in a.snapshot()["depth_examples"]],
+                             [f"P{i}USDT" for i in range(7, 1, -1)])
+            row = self.depth_sample(100, baseline=1)
+            if switch == "build":
+                row["build_sha"] = "next"
+            config = dict(self.profile, min_volume_usd=1) if switch == "profile" else self.profile
+            a.sample(row, config)
+            self.assertEqual(a.snapshot()["depth_examples"], [])
+
     def test_source_database_cannot_be_modified(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "shadow.db"

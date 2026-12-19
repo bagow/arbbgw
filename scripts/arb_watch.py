@@ -484,6 +484,10 @@ SIZE_REJECTIONS = frozenset({
 
 
 class Analysis:
+    # Reporting only. Never feed an example into confirmation or paper trading.
+    DEPTH_EXAMPLES = 6
+    NEAR_L1_PP = 0.10
+
     def __init__(self):
         self.forward = Forward()
         self.counters = Counter()
@@ -491,6 +495,7 @@ class Analysis:
         self.profile_routes = {}
         self.nearest = {}
         self.execution = {}
+        self.depth_examples = {}
         self.lot_trials = OrderedDict()
         self.last_build = None
         self.last_profile = None
@@ -549,6 +554,31 @@ class Analysis:
                 self.forward.consider(name + "_converging", row, event, model)
                 self.forward.consider(name + "_recent", row, event, model)
 
+    def depth_candidate(self, row, delta):
+        """Only spend an extra quote on a possible improvement near the hurdle."""
+        if (row.get("capture_reason") != "discovery" or row.get("nomination_ms") is not None
+                or delta < -self.NEAR_L1_PP):
+            return False
+        sp, now = row["spread"], row["recorded_ms"]
+        previous = self.depth_examples.get((sp["pair"], sp["direction"]))
+        if previous and delta <= previous["delta_pct"]:
+            return False
+        if (len(self.depth_examples) >= self.DEPTH_EXAMPLES
+                and delta <= min(x["delta_pct"] for x in self.depth_examples.values())):
+            return False
+        # Diagnostic pricing accepts frozen tickers and legacy clocks. Require
+        # an ordinary live ticker and both requested feeds for these examples.
+        for leg in "ab":
+            source = sp.get("sourceMs" + leg.upper())
+            book = row.get("book_" + leg)
+            if (type(source) is not int or source > now
+                    or not replay.fresh_timestamp(source // 1000 * 1000, now, 1999)
+                    or not isinstance(book, dict) or book.get("requested") is not True
+                    or any(type(book.get(k)) is not int or book[k] > now
+                           for k in ("received_ms", "updated_ms"))):
+                return False
+        return True
+
     def economics(self, row, config):
         """Record depth diagnostics and return whether the ticker clears the hurdle."""
         sp = row["spread"]
@@ -571,10 +601,28 @@ class Analysis:
         if pair not in self.nearest or self.nearest[pair]["delta_pct"] < delta:
             self.nearest[pair] = dict(pair=pair, recorded_ms=row["recorded_ms"],
                                       gross_pct=sp["spread"], hurdle_pct=hurdle, delta_pct=delta)
-        if delta < 0:
+        example = self.depth_candidate(row, delta)
+        if delta < 0 and not example:
             return False
         # Diagnose depth even if a fee refresh or schedule would block preflight.
         event, reason = replay.diagnose_nomination_sample(row, config)
+        if example and reason == "priced" and event["initial_liquidation_net_pct"] is not None:
+            sell, buy = ((row["book_a"], row["book_b"]) if short_a
+                         else (row["book_b"], row["book_a"]))
+            self.depth_examples[pair, sp["direction"]] = dict(
+                pair=pair, direction=sp["direction"], recorded_ms=row["recorded_ms"],
+                l1_pct=sp["spread"], hurdle_pct=hurdle, delta_pct=delta,
+                sell_quantity=sell["bids"][0][1], buy_quantity=buy["asks"][0][1],
+                sell_vwap=event["entry_a" if short_a else "entry_b"],
+                buy_vwap=event["entry_b" if short_a else "entry_a"],
+                quantity=event["quantity"], gross_pct=event["gross_pct"],
+                required_pct=event["required_pct"], net_pct=event["initial_liquidation_net_pct"],
+            )
+            if len(self.depth_examples) > self.DEPTH_EXAMPLES:
+                lowest = min(self.depth_examples, key=lambda k: self.depth_examples[k]["delta_pct"])
+                del self.depth_examples[lowest]
+        if delta < 0:
+            return False
         if reason != "priced":
             self.counters["l2/" + reason] += 1
             return True
@@ -625,6 +673,7 @@ class Analysis:
             self.profile_routes.clear()
             self.nearest.clear()
             self.execution.clear()
+            self.depth_examples.clear()
             self.lot_trials.clear()
             self.counters.clear()
             self.started_ms = now
@@ -711,6 +760,7 @@ class Analysis:
                     discovery_l1=self.discovery_l1.snapshot(),
                     lot_trials=list(self.lot_trials.values()),
                     nearest=sorted(self.nearest.values(), key=lambda p: -p["delta_pct"])[:6],
+                    depth_examples=sorted(self.depth_examples.values(), key=lambda p: -p["delta_pct"]),
                     execution=sorted(self.execution.values(), key=lambda p: -p["delta_pct"])[:6],
                     reasons=[dict(pair=pair, reason=why, count=n)
                              for (pair, why), n in self.pairs.most_common(16)],
