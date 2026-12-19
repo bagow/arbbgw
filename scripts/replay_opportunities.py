@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 import json
 import math
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 import sys
 
@@ -1359,7 +1360,7 @@ def main():
         technical = config.get("technical_settings")
         if technical is None and args.settings_db is not None:
             uri = args.settings_db.resolve().as_uri() + "?mode=ro"
-            with sqlite3.connect(uri, uri=True) as db:
+            with closing(sqlite3.connect(uri, uri=True)) as db:
                 technical = dict(db.execute(
                     "SELECT key,value FROM technical_settings WHERE key IN "
                     "('intra_spread_max_pct','vol_tolerance_pct','k_sigma','binance_min_notional')"

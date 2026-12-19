@@ -65,6 +65,12 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("1.234 | -0.00500000 | 0.01200000 | 0.00000000 | L2 | -0.3700 | -0.4100", report)
         self.assertIn("1.234 | — | — | — | — | — | —", report)
         self.assertNotIn("9.87654321", report)
+        row.update(observed_ms={"entry_a": 950, "exit_a": 614}, exchange_a="binance", exchange_b="kucoin")
+        self.state["book_capture_errors"] = 1
+        report = results.render(self.state, now)
+        self.assertIn("14 | binance | 950 | 614", report)
+        self.assertIn("14 | kucoin | — | —", report)
+        self.assertIn("Ошибок архивации стаканов — 1", report)
 
     def test_failed_notification_retries_and_blocks_completion(self):
         self.state["ledger"].update(wins=2, verified_count=2, first_win_id=14, net_usdt=0.01)

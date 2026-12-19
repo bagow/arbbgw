@@ -4,12 +4,15 @@ import argparse
 from collections import Counter, OrderedDict, deque
 from contextlib import closing
 from datetime import datetime, timezone
+import gzip
 import json
 import math
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import time
+import zlib
 
 import arb_verified
 import replay_opportunities as replay
@@ -536,6 +539,117 @@ def read_tail(db, cursor):
     return (rows[-1]["id"] if rows else cursor + skip), rows, skip
 
 
+class TradeBooks:
+    """Keep only public shadow JSONL around real trades, outside the rotating DB."""
+
+    BUFFER_BYTES = 20 * 1024**2
+    FILE_BYTES = 12 * 1024**2
+    RETAIN = 8
+
+    def __init__(self, out):
+        self.directory = out / "trade-books"
+        self.rows = deque()
+        self.used = self.errors = 0
+        self.ends = {}
+
+    def observe(self, sample, raw):
+        try:
+            ms, pair = sample["recorded_ms"], sample["spread"]["pair"]
+            if (type(ms) is not int or ms <= 0 or not isinstance(pair, str)
+                    or not isinstance(raw, str) or len(raw) > 16_384 or "\n" in raw or "\r" in raw
+                    or not isinstance(sample.get("book_a"), dict)
+                    or not isinstance(sample.get("book_b"), dict)):
+                return
+            # At 220 full-depth rows/s the uncompressed window would be too
+            # short for the next ledger poll. Preserve the exact SQLite text.
+            packed = zlib.compress(raw.encode(), 1)
+            size = sys.getsizeof(packed) + sys.getsizeof(pair) + 160
+            self.rows.append((ms, pair, packed, size))
+            self.used += size
+            while self.rows and (self.used > self.BUFFER_BYTES or self.rows[0][0] < ms - 50_000):
+                self.used -= self.rows.popleft()[3]
+        except Exception:
+            # Optional recording cannot invalidate a live verification or paper position.
+            self.errors += 1
+
+    def save(self, trades):
+        try:
+            recent = {t["id"]: t for t in trades if type(t.get("id")) is int and t["id"] > 0
+                      and t.get("pair") and t.get("entry_time") and t.get("status") != "CANCELLED"}
+            files = {int(name): p for p in self.directory.glob("*.jsonl.gz")
+                     if (name := p.name.removesuffix(".jsonl.gz")).isdecimal()}
+            keep = set(sorted(files.keys() | recent.keys(), reverse=True)[:self.RETAIN])
+            for key in files.keys() - keep:
+                files[key].unlink()
+            for key in self.ends.keys() - keep:
+                del self.ends[key]
+        except Exception:
+            self.errors += 1
+            return
+        for key in recent.keys() & keep:
+            try:
+                trade = recent[key]
+                start = trade["entry_time"] - 10_000
+                end = trade["exit_time"] + 30_000 if trade.get("exit_time") else math.inf
+                if not self.rows or end < self.rows[0][0]:
+                    continue
+                samples = dict.fromkeys((ms, packed) for ms, pair, packed, _ in self.rows
+                                        if start <= ms <= end and pair == trade["pair"])
+                if samples:
+                    self._append(key, sorted(samples, key=lambda x: x[0]))
+            except Exception:
+                self.errors += 1
+
+    def _append(self, key, samples):
+        import fcntl
+
+        self.directory.mkdir(mode=0o700, exist_ok=True)
+        path = self.directory / f"{key}.jsonl.gz"
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a+b", buffering=0) as f:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.fchmod(fd, 0o600)
+            size = os.fstat(fd).st_size
+            # Leave space for the primary status and ledger reports.
+            disk = os.fstatvfs(fd)
+            available = disk.f_bavail * disk.f_frsize - 4 * 1024**2
+            cached, last, seen = self.ends.get(key, (0, 0, set()))
+            if size != cached:
+                # Restart or failed append. A scanner pass has at most 22 rows.
+                # Keep both directions if the DB read split one timestamp.
+                f.seek(0)
+                with gzip.GzipFile(fileobj=f, mode="rb") as src:
+                    tail = deque(src, maxlen=32)
+                last = json.loads(tail[-1])["recorded_ms"] if tail else 0
+                seen = {zlib.compress(line.rstrip(b"\n"), 1) for line in tail
+                        if json.loads(line)["recorded_ms"] == last}
+            new = [(ms, data) for ms, data in samples if ms > last or (ms == last and data not in seen)]
+            for offset in range(0, len(new), 128):
+                # Concatenated complete gzip members remain readable after every poll.
+                batch = new[offset:offset + 128]
+                lines = b"".join(zlib.decompress(data) + b"\n" for _, data in batch)
+                chunk = gzip.compress(lines, 1, mtime=0)
+                if size + len(chunk) > self.FILE_BYTES:
+                    # Preserve a continuous prefix when the archive fills up.
+                    self.ends[key] = size, math.inf, set()
+                    self.errors += 1
+                    return
+                if len(chunk) > available:
+                    raise OSError("insufficient space for book archive")
+                try:
+                    if f.write(chunk) != len(chunk):
+                        raise OSError("short book archive write")
+                except OSError:
+                    f.truncate(size)
+                    raise
+                size += len(chunk)
+                available -= len(chunk)
+                if batch[-1][0] != last:
+                    last, seen = batch[-1][0], set()
+                seen.update(data for ms, data in batch if ms == last)
+            self.ends[key] = size, last, seen
+
+
 def render(state):
     book = state["ledger"]
     lines = ["# CEX arbitrage", "", "Updated " + stamp(state["as_of_ms"]),
@@ -577,6 +691,7 @@ def rolling_record(out, state):
 
 def cycle(datadir, out, after_id, profile_id, once=False):
     analysis = Analysis()
+    books = TradeBooks(out)
     started = now_ms()
     cursor = None
     last_report = last_history = last_row = 0
@@ -587,6 +702,7 @@ def cycle(datadir, out, after_id, profile_id, once=False):
         if not last_report or t - last_report >= 30_000:
             with closing(readonly(datadir / "real-trader.db")) as db:
                 ledger = arb_verified.summary(db, after_id, profile_id)
+            books.save(ledger["trades"])
             try:
                 with closing(readonly(datadir / "vps-api.db")) as db:
                     config = profile(db, profile_id)
@@ -597,6 +713,7 @@ def cycle(datadir, out, after_id, profile_id, once=False):
             state = dict(started_ms=getattr(analysis, "started_ms", started),
                          as_of_ms=t, after_id=after_id, profile_id=profile_id,
                          ledger=ledger, goal_met=target_met(ledger), profile=config,
+                         book_capture_errors=books.errors,
                          analysis=analysis.snapshot(), shadow_last_ms=last_row, data_errors=failures)
             report(out, state)
             if t - last_history >= 600_000 or state["goal_met"]:
@@ -615,6 +732,7 @@ def cycle(datadir, out, after_id, profile_id, once=False):
                 try:
                     row = json.loads(item["snapshot"])
                     last_row = row["recorded_ms"]
+                    books.observe(row, item["snapshot"])
                     if config:
                         analysis.sample(row, config)
                 except (ValueError, KeyError, TypeError, IndexError, ArithmeticError, AttributeError):

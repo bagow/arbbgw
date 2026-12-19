@@ -1,5 +1,6 @@
 """Guarded maintenance for an inactive engine; never changes trading settings."""
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 import subprocess
 import sys
@@ -9,10 +10,10 @@ ROOT = Path('/home/opc/core-node')
 
 
 def verify_inactive(root=ROOT):
-    with sqlite3.connect((root/'vps-api.db').as_uri()+'?mode=ro',uri=True,timeout=5) as db:
+    with closing(sqlite3.connect((root/'vps-api.db').as_uri()+'?mode=ro',uri=True,timeout=5)) as db:
         if db.execute('SELECT COUNT(*) FROM trading_profiles WHERE is_active != 0 OR pending_commands IS NOT NULL').fetchone()[0]:
             raise RuntimeError('Refuse maintenance: active profile or pending command')
-    with sqlite3.connect((root/'real-trader.db').as_uri()+'?mode=ro',uri=True,timeout=5) as db:
+    with closing(sqlite3.connect((root/'real-trader.db').as_uri()+'?mode=ro',uri=True,timeout=5)) as db:
         if db.execute("SELECT COUNT(*) FROM trades WHERE status NOT IN ('CLOSED','CANCELLED')").fetchone()[0]:
             raise RuntimeError('Refuse maintenance: active trade')
         # Historical terminal orders are the durable audit trail and must not

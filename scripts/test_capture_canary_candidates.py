@@ -138,6 +138,7 @@ class HealthCaptureTests(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=error):
             result = health()
         self.assertEqual(result["http_status"], 503)
+        self.assertTrue(error.closed)
         self.assertFalse(result["healthy"])
         self.assertFalse(result["market_ready"])
         self.assertEqual(result["venues"], body["venues"])

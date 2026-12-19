@@ -5,6 +5,7 @@ from collections import Counter
 import json
 import math
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 
 
@@ -71,7 +72,7 @@ def history_source(db):
 def audit(path, profile=None):
     # mode=ro refuses nonexistent files and forbids writes; do not use immutable
     # because a live database may contain committed data in its WAL.
-    with sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")

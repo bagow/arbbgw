@@ -1,12 +1,112 @@
 import copy
+import gzip
 import json
 from pathlib import Path
 import tempfile
 import sqlite3
 import unittest
+from unittest.mock import patch
 
 import arb_watch as watch
 import test_replay_opportunities as fixtures
+
+
+class TradeBookTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+        self.books = watch.TradeBooks(self.out)
+        self.trade = dict(id=100, pair="AUSDT", entry_time=100_000, exit_time=None,
+                          status="OPEN", accounting="must never be in the archive")
+        self.path = self.out / "trade-books" / "100.jsonl.gz"
+
+    def push(self, ms, pair="AUSDT", side="a>b"):
+        row = dict(recorded_ms=ms, spread=dict(pair=pair, direction=side),
+                   book_a=dict(asks=[[1.23, 4]]), book_b=dict(bids=[[1.25, 4]]))
+        raw = json.dumps(row, separators=(",", ":"))
+        self.books.observe(row, raw)
+        return raw
+
+    def lines(self):
+        with gzip.open(self.path, "rt") as f:
+            return f.read().splitlines()
+
+    def test_delayed_ledger_keeps_only_the_pair_inside_the_trade_window(self):
+        self.push(89_999)
+        expected = [self.push(90_000), self.push(94_000), self.push(100_000)]
+        self.push(100_100, "BUSDT")
+        expected.append(self.push(129_000))
+        self.books.save([self.trade])
+        self.assertEqual(self.lines(), expected)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.trade.update(exit_time=132_000, status="CLOSED")
+        expected.extend(self.push(ms) for ms in (132_000, 159_000))
+        self.books.save([self.trade])
+        expected.append(self.push(162_000))
+        self.push(162_001)
+        self.push(189_000)
+        self.books.save([self.trade])
+        self.assertEqual(self.lines(), expected)
+
+    def test_restart_skips_duplicates_but_preserves_a_split_batch(self):
+        expected = [self.push(95_000), self.push(100_000)]
+        self.books.save([self.trade])
+        self.books = watch.TradeBooks(self.out)
+        self.push(95_000)
+        self.push(100_000)
+        expected.append(self.push(100_000, side="b>a"))
+        self.push(100_000, side="b>a")
+        expected.append(self.push(100_100))
+        self.books.save([self.trade])
+        self.books.save([self.trade])
+        self.assertEqual(self.lines(), expected)
+
+    def test_bounded_memory_compressed_size_and_numeric_retention(self):
+        self.push(40_000)
+        self.push(90_001)
+        self.assertEqual(len(self.books.rows), 1)
+        self.books.BUFFER_BYTES = self.books.used + 100
+        self.push(99_000)
+        self.assertLessEqual(self.books.used, self.books.BUFFER_BYTES)
+        self.assertEqual(len(self.books.rows), 1)
+        self.books.save([self.trade])
+        existing = self.path.read_bytes()
+        self.books.FILE_BYTES = len(existing) + 1
+        self.push(100_100)
+        self.books.save([self.trade])
+        self.assertEqual(self.path.read_bytes(), existing)
+        self.books.FILE_BYTES = 12 * 1024**2
+        self.books.save([dict(self.trade, id=i) for i in range(94, 103)])
+        self.assertEqual({p.name for p in self.path.parent.iterdir()},
+                         {f"{i}.jsonl.gz" for i in range(95, 103)})
+
+    def test_archive_failure_preserves_previous_members_and_retries(self):
+        expected = [self.push(95_000)]
+        self.books.save([self.trade])
+        expected.append(self.push(100_000))
+        with patch.object(watch.gzip, "compress", side_effect=OSError("disk full")):
+            self.books.save([self.trade])
+        self.assertEqual(self.books.errors, 1)
+        self.assertEqual(self.lines(), expected[:1])
+        self.books.save([self.trade])
+        self.assertEqual(self.lines(), expected)
+
+    def test_monitor_uses_only_existing_polls_even_when_the_profile_is_missing(self):
+        snapshot = self.push(99_000)
+        first = dict(trades=[], verified_count=0, wins=0, unresolved_count=0,
+                     clean=True, net_usdt=0)
+        final = dict(first, trades=[self.trade], verified_count=2, wins=2, net_usdt=0.1)
+        with patch.object(watch, "now_ms", side_effect=[100_000, 100_000, 130_000]), \
+                patch.object(watch.time, "sleep"), patch.object(watch, "report"), \
+                patch.object(watch, "rolling_record"), patch.object(watch, "profile", side_effect=ValueError), \
+                patch.object(watch, "readonly", side_effect=lambda _: sqlite3.connect(":memory:")) as opens, \
+                patch.object(watch.arb_verified, "summary", side_effect=[first, final]), \
+                patch.object(watch, "read_tail", return_value=(1, [{"snapshot": snapshot}], 0)):
+            watch.cycle(self.out, self.out, 0, "test")
+        self.assertEqual([call.args[0].name for call in opens.call_args_list],
+                         ["real-trader.db", "vps-api.db", "shadow-books.db", "real-trader.db", "vps-api.db"])
+        self.assertEqual(self.lines(), [snapshot])
 
 
 class MonitorTests(unittest.TestCase):

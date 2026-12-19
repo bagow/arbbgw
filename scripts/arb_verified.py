@@ -229,6 +229,40 @@ def summary(db, after_id, profile_id):
             out[name] = val if type(val) in (float, int) and math.isfinite(val) else None
         return out
 
+    def describe_timing(item):
+        # Local journal clocks only. Neither an acknowledgement nor a later
+        # fee correction is evidence of when the final quantity first appeared.
+        if not item["verified"]:
+            return
+        timings = {}
+        for order in db.execute("""
+            SELECT leg,client_id,created_ms,request,observation
+            FROM execution_orders WHERE trade_id=?
+        """, (item["id"],)):
+            try:
+                obs = json.loads(order["observation"])
+                qty = obs["filled_quantity"]
+                if qty <= 0:
+                    continue
+                phase = "exit" if json.loads(order["request"])["reduce_only"] else "entry"
+                key = phase + "_" + order["leg"].lower()
+                created = order["created_ms"]
+                for row in db.execute("""
+                    SELECT observed_ms,observation FROM execution_observations
+                    WHERE client_id=? AND observed_ms>=? AND observed_ms<=? ORDER BY observed_ms
+                """, (order["client_id"], created, item["exit_time"])):
+                    first = json.loads(row["observation"])
+                    if (first.get("order_id") == obs["order_id"]
+                            and first.get("filled_quantity") == qty):
+                        elapsed = row["observed_ms"] - created
+                        if type(elapsed) is int and 0 <= elapsed <= item["exit_time"] - item["entry_time"]:
+                            timings[key] = max(timings.get(key, 0), elapsed)
+                        break
+            except (TypeError, ValueError, KeyError, AttributeError, RecursionError, OverflowError):
+                continue
+        if timings:
+            item["observed_ms"] = timings
+
     def describe_exit(item):
         # Advisory only. Never count trigger estimates as exchange receipts.
         row = db.execute("""
@@ -286,6 +320,9 @@ def summary(db, after_id, profile_id):
             item["verified"] = "issue" not in item
             unresolved += int(not item["verified"])
             recent.appendleft(item)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_observations'").fetchone():
+            for item in recent:
+                describe_timing(item)
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_events'").fetchone():
             for item in recent:
                 describe_exit(item)

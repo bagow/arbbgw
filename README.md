@@ -110,6 +110,10 @@ Each cap has two independent comparison variants. The `_converging` variant requ
 
 For any positive simulated exit, the observer checks both closing limits against the first new venue quotes within 250 ms. Missing updates, a missed limit or a one-sided exit leave the outcome incomplete. Even a passed check is a paper estimate with no guarantee of fills. The desktop report separates verified costs and actual PnL from these comparisons and from exit signal estimates.
 
+The observer keeps the public book samples it has already read for the last eight real trades in `trade-books/<trade_id>.jsonl.gz` under the report directory. Each file is limited to 12 MiB. The rolling buffer covers up to 50 seconds within 20 MiB and targets a window from 10 seconds before entry to 30 seconds after exit. Capture only covers available samples. A restart or completion before the next 30-second write can leave a gap. The `book_capture_errors` counter is independent of trade verification. Treat these archives as private because they identify which pairs were traded.
+
+The desktop timing table measures the local interval between order creation and the first observation of its final executed quantity, excluding later commission updates. This includes transport and journal delays. Multiple attempts on one leg show the longest measured interval.
+
 ### Clearing history
 
 Clear History archives completed and cancelled trades for an inactive profile without open positions. The API and performance reports read `visible_trades`. The execution journal keeps receipts, settlement checks, the rolling loss limit and the pair quarantine intact. Clearing history does not change exchange balances or reset trade IDs. New trades appear automatically.

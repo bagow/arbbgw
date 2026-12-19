@@ -186,7 +186,8 @@ def health():
         # or private-feed outage to the uninformative string "HTTPError".
         status = error.code
         try:
-            value = json.load(error)
+            with error:
+                value = json.load(error)
         except Exception as body_error:
             return {
                 "error": type(error).__name__,

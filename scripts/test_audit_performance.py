@@ -1,3 +1,4 @@
+from contextlib import closing
 import sqlite3
 import tempfile
 import unittest
@@ -42,7 +43,7 @@ class PerformanceTests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 audit(path)
             self.assertFalse(path.exists())
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute("CREATE TABLE trades(id,status,accounting_status,pnl,exit_time,profile_id)")
                 db.execute("INSERT INTO trades VALUES(1,'CLOSED','VERIFIED',2,1,'test')")
             before = path.read_bytes()
@@ -53,13 +54,13 @@ class PerformanceTests(unittest.TestCase):
     def test_archived_losses_stay_in_journal_but_leave_the_current_report(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "ledger.db"
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute("CREATE TABLE trades(id,status,accounting_status,pnl,exit_time,profile_id)")
                 db.execute("CREATE VIEW visible_trades AS SELECT * FROM trades WHERE id>1")
                 db.execute("INSERT INTO trades VALUES(1,'CLOSED','VERIFIED',-10,1,'test')")
                 self.assertEqual(db.execute("SELECT SUM(pnl) FROM trades").fetchone()[0], -10)
             self.assertIsNone(audit(path, "test")["net_pnl_usdt"])
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute("INSERT INTO trades VALUES(2,'CLOSED','VERIFIED',2,2,'test')")
             self.assertEqual(audit(path)["net_pnl_usdt"], 2)
 

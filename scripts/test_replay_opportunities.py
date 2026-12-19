@@ -1,6 +1,7 @@
 import copy
 import json
 from pathlib import Path
+from contextlib import closing
 import sqlite3
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ class ReplayOpportunityTests(unittest.TestCase):
     def test_database_grid_streams_build_filtered_samples_once(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "shadow.db"
-            with sqlite3.connect(database) as db:
+            with closing(sqlite3.connect(database)) as db, db:
                 db.execute("CREATE TABLE book_samples(id INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)")
                 for build in ("old", "new", "new"):
                     db.execute(
@@ -41,7 +42,7 @@ class ReplayOpportunityTests(unittest.TestCase):
     def test_database_grid_reopens_stream_only_for_confirmed_exit(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "shadow.db"
-            with sqlite3.connect(database) as db:
+            with closing(sqlite3.connect(database)) as db, db:
                 db.execute("CREATE TABLE book_samples(id INTEGER PRIMARY KEY, snapshot TEXT NOT NULL)")
                 for recorded_ms in (1_000, 1_250, 1_500):
                     db.execute(

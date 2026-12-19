@@ -131,6 +131,21 @@ def render(s, now, offline=False):
             lines.append(f"| {t['id']} | {stamp(start) if start else '—'} | {fmt(duration, 3)} | "
                          f"{fmt(costs[0])} | {fmt(costs[1])} | {fmt(costs[2])} | {signal.get('source', '—')} | "
                          f"{fmt(signal.get('net_pct'), 4)} | {fmt(signal.get('worst_pct'), 4)} |")
+        measured = [t for t in live["trades"] if t.get("observed_ms") and t["verified"]]
+        if measured:
+            lines += ["", "### Когда бот увидел исполненный объём", "",
+                      "Время в миллисекундах от регистрации заявки до первой записи полного фактически "
+                      "исполненного объёма. Для нескольких заявок указано максимальное измеренное время. "
+                      "Сюда входят сеть, обработка и запись в журнал. Повторная сверка комиссии исключена.", "",
+                      "| № | Биржа | Вход, мс | Выход, мс |", "|---|---|---:|---:|"]
+            for t in measured:
+                delays = t["observed_ms"]
+                for leg in "ab":
+                    lines.append(f"| {t['id']} | {t['exchange_' + leg]} | "
+                                 f"{delays.get('entry_' + leg, '—')} | {delays.get('exit_' + leg, '—')} |")
+    if s.get("book_capture_errors"):
+        lines += ["", f"> Ошибок архивации стаканов — {s['book_capture_errors']}. "
+                  "Для разбора отдельных сделок могут отсутствовать снимки."]
     lines += ["", "## Проверка входов на записанных стаканах", "",
               ("Версия движка `" + analysis["build"][:12] + "`." if analysis.get("build")
                else "Ожидается первый снимок движка."),

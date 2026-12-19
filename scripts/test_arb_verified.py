@@ -92,6 +92,23 @@ class VerifiedTest(unittest.TestCase):
         self.db.execute("UPDATE execution_events SET detail='broken'")
         self.assertEqual(self.report(), baseline)
 
+    def test_latency_uses_first_matching_quantity_and_largest_delay_per_leg(self):
+        self.add_trade()
+        for row in self.db.execute("SELECT * FROM execution_orders"):
+            obs = json.loads(row["observation"])
+            delay = 440 if row["created_ms"] == 2102 else 215
+            for dt, version in ((1, dict(obs, order_id="different")),
+                                (80, dict(obs, filled_quantity=0)),
+                                (delay, dict(obs, fee=None)), (550, obs)):
+                self.db.execute("INSERT INTO execution_observations VALUES (?,?,?)",
+                                (row["client_id"], row["created_ms"] + dt, json.dumps(version)))
+        result = self.report()
+        self.assertTrue(result["clean"])
+        self.assertEqual(result["trades"][0]["observed_ms"],
+                         dict(entry_a=215, entry_b=215, exit_a=440, exit_b=215))
+        self.db.execute("UPDATE execution_observations SET observation='broken'")
+        self.assertNotIn("observed_ms", self.report()["trades"][0])
+
     def test_scope_and_totals(self):
         self.add_trade(2049)
         self.add_trade(2050, profile="other")
