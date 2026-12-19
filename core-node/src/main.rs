@@ -261,7 +261,12 @@ fn low_volume_diagnostic_l2_profile_matches(
     .is_some()
 }
 
-fn funding_l1_unwind(row: &shared::SpreadRow, fa: f64, fb: f64) -> Option<f64> {
+fn funding_l1_estimate(
+    row: &shared::SpreadRow,
+    rates: (f64, f64),
+    fa: f64,
+    fb: f64,
+) -> Option<(engine::scanner_common::FundingTerms, f64)> {
     use engine::scanner_common as risk;
     let short_a = risk::direction_starts_at(&row.direction, &row.exchange_a);
     let (a, b, close_a, close_b) = if short_a {
@@ -269,7 +274,9 @@ fn funding_l1_unwind(row: &shared::SpreadRow, fa: f64, fb: f64) -> Option<f64> {
     } else {
         (row.ask_a, row.bid_b, row.bid_a, row.ask_b)
     };
-    risk::initial_liquidation_net_pct(short_a, a, b, close_a, close_b, 1.0, fa, fb)
+    let terms = risk::FundingTerms::at(short_a, rates, a, b)?;
+    let unwind = risk::initial_liquidation_net_pct(short_a, a, b, close_a, close_b, 1.0, fa, fb)?;
+    Some((terms, unwind))
 }
 
 /// Use the existing public schedule probe to start the depth stream up to
@@ -302,24 +309,16 @@ fn public_funding_warm_score(
     }) {
         return None;
     }
-    let raw = match funding_guard::cached_info(ctx, &row.exchange_a, &row.pair)
+    let rates = funding_guard::cached_info(ctx, &row.exchange_a, &row.pair)
         .zip(funding_guard::cached_info(ctx, &row.exchange_b, &row.pair))
-    {
-        Some((a, b)) => edge(a.rate, b.rate)?,
-        None => discovery_edge,
-    };
-    if raw < risk::FUNDING_CAPTURE_WATCH_EDGE_PCT {
-        return None;
-    }
-    let net = funding_l1_unwind(row, fa, fb)?;
+        .map_or((row.funding_a, row.funding_b), |(a, b)| (a.rate, b.rate));
+    let (terms, net) = funding_l1_estimate(row, rates, fa, fb)?;
     if profile.hard_stop_percent > 0.0 && !risk::hard_stop_entry_is_compatible(
         net, profile.hard_stop_percent, profile.slippage_percent,
     ) {
         return None;
     }
-    risk::funding_capture_budget(
-        net, risk::conservative_funding_credit_pct(raw)?, risk::FUNDING_CAPTURE_MIN_PROFIT_PCT,
-    )
+    terms.budget(net)
 }
 
 /// Rank a fully liquid public route by its distance to the complete L1
@@ -408,6 +407,59 @@ impl FundingWatch {
     }
 }
 
+fn funding_profile_matches(row: &shared::SpreadRow, p: &settings::TradingSettings) -> bool {
+    p.is_active && p.strategy_type == "ema"
+        && !p.disabled_exchanges.contains(&row.exchange_a)
+        && !p.disabled_exchanges.contains(&row.exchange_b)
+        && row.spread.abs() <= p.max_entry_spread
+        && row.vol_a.min(row.vol_b) >= p.min_volume_millions * 1_000_000.0
+}
+
+/// The public scheduler has only one start per second. Prefer routes with a
+/// usable lot within each priority class. A price move or spec refresh can
+/// make the others viable, so they remain in the queue as fallbacks.
+#[derive(Clone, Copy)]
+struct FundingProbe<'a> {
+    route: (&'a str, &'a str, &'a str),
+    score: f64,
+    recheck: bool,
+    lot_ready: bool,
+}
+
+fn public_probe<'a>(
+    row: &'a shared::SpreadRow,
+    watch: FundingWatch,
+    profiles: &[settings::TradingSettings],
+    ctx: &state::EngineContext,
+    ts: &settings::TechnicalSettings,
+    now: i64,
+) -> FundingProbe<'a> {
+    use engine::funding_guard::{capture_watch, CaptureWatch};
+    let kind = if watch.recheck { CaptureWatch::Recheck } else { CaptureWatch::Probe };
+    let lot_ready = prewarm_grids(row, ctx, now).is_some_and(|grids| {
+        profiles.iter().any(|p| {
+            funding_profile_matches(row, p)
+                && prewarm_lot_is_compatible(row, p, &grids, ts, now)
+                && capture_watch(ctx, &row.exchange_a, &row.exchange_b, &row.pair,
+                                 p.max_holding_time_ms, now) == kind
+        })
+    });
+    FundingProbe {
+        route: (&row.pair, &row.exchange_a, &row.exchange_b),
+        score: watch.score,
+        recheck: watch.recheck,
+        lot_ready,
+    }
+}
+
+fn rank_public_probes(probes: &mut [FundingProbe<'_>]) {
+    probes.sort_by(|a, b| {
+        a.recheck.cmp(&b.recheck)
+            .then_with(|| b.lot_ready.cmp(&a.lot_ready))
+            .then_with(|| b.score.total_cmp(&a.score))
+    });
+}
+
 fn funding_watch(
     row: &shared::SpreadRow,
     profiles: &[settings::TradingSettings],
@@ -431,12 +483,7 @@ fn funding_watch(
         return watch;
     }
     for p in profiles {
-        if !p.is_active || p.strategy_type != "ema"
-            || p.disabled_exchanges.contains(&row.exchange_a)
-            || p.disabled_exchanges.contains(&row.exchange_b)
-            || row.spread.abs() > p.max_entry_spread
-            || row.vol_a.min(row.vol_b) < p.min_volume_millions * 1_000_000.0
-        {
+        if !funding_profile_matches(row, p) {
             continue;
         }
         match funding_guard::capture_watch(
@@ -456,28 +503,28 @@ fn funding_watch(
     }
     let rates = funding_guard::cached_info(ctx, &row.exchange_a, &row.pair)
         .zip(funding_guard::cached_info(ctx, &row.exchange_b, &row.pair));
-    let raw = match rates {
+    let (raw, rates) = match rates {
         Some((a, b)) => {
             let Some(current) = edge(a.rate, b.rate)
                 .filter(|v| *v >= risk::FUNDING_CAPTURE_WATCH_EDGE_PCT)
             else { return FundingWatch::default(); };
-            current
+            (current, (a.rate, b.rate))
         }
         None => {
             // A leg can expire between capture_watch and cached_info. Keep
             // discovery data for a public refresh only.
             watch.near = false;
             watch.probe = true;
-            discovery_edge
+            (discovery_edge, (row.funding_a, row.funding_b))
         }
     };
+    // Retain the optimistic fee floor for preparation; only rank by the
+    // notional-adjusted economics used for executable funding captures.
     let credit = risk::conservative_funding_credit_pct(raw).unwrap_or_default();
     let fee = |exchange| engine::utils::get_exchange_fee(exchange, &row.pair, default_fee, ctx);
     let (fa, fb) = (fee(&row.exchange_a), fee(&row.exchange_b));
-    let unwind = funding_l1_unwind(row, fa, fb);
-    watch.score = unwind.map_or(f64::NEG_INFINITY, |net| {
-        net + credit - risk::FUNDING_CAPTURE_MIN_PROFIT_PCT
-    });
+    watch.score = funding_l1_estimate(row, rates, fa, fb)
+        .map_or(f64::NEG_INFINITY, |(terms, net)| terms.ranking_margin(net));
     // Public probes only need a ranking score. Avoid the fee-cache checks
     // and leave both private preparation flags disabled.
     if !watch.near {
@@ -1146,8 +1193,7 @@ async fn main() -> Result<()> {
                             row, &real_profiles, &t_e_ctx, ts.default_fee_rate, watch_ms,
                         );
                         if watch.probe && pair_block(&t_e_ctx, &deadlines, &row.pair, watch_ms).is_none() {
-                            let route = (row.pair.as_str(), row.exchange_a.as_str(), row.exchange_b.as_str());
-                            probes.push((route, watch.score, watch.recheck));
+                            probes.push(public_probe(row, watch, &real_profiles, &t_e_ctx, &ts, watch_ms));
                         }
                         if watch.near && !watch.prepare && !watch.check_fees_only {
                             fee_filtered += 1;
@@ -1157,15 +1203,27 @@ async fn main() -> Result<()> {
                         }
                     }
                     // Give ordinary probes first use of the shared request limit.
-                    probes.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.1.total_cmp(&a.1)));
+                    rank_public_probes(&mut probes);
                     // Expired signals use only spare public recheck capacity.
                     for (pair, a, b) in &expired_probes {
                         if pair_block(&t_e_ctx, &deadlines, pair, watch_ms).is_none() {
-                            probes.push(((pair.as_str(), a.as_str(), b.as_str()), f64::NEG_INFINITY, true));
+                            probes.push(FundingProbe {
+                                route: (pair, a, b), score: f64::NEG_INFINITY, recheck: true, lot_ready: false,
+                            });
                         }
                     }
-                    for (route, _, recheck) in &probes {
-                        if t_probes.schedule(*route, &t_http, &t_e_ctx, watch_ms, *recheck) {
+                    for probe in &probes {
+                        if t_probes.schedule(probe.route, &t_http, &t_e_ctx, watch_ms, probe.recheck) {
+                            // Count actual ordinary starts separately from speculative
+                            // rechecks and repeated nominations on intervening ticks.
+                            if !probe.recheck {
+                                let metric = if probe.lot_ready {
+                                    "funding_probe_lot_ready_starts_total"
+                                } else {
+                                    "funding_probe_lot_fallback_starts_total"
+                                };
+                                *t_e_ctx.scanner_status.entry(metric.into()).or_insert(0) += 1;
+                            }
                             break;
                         }
                     }
@@ -1636,6 +1694,7 @@ async fn main() -> Result<()> {
                     };
 
                     // ── EVALUATE SMART SIGNALS & RUN ENGINE ──
+                    let scan_started = std::time::Instant::now();
                     let signals = crate::engine::scanner::generate_signals(
                         &spreads,
                         &t_prices,
@@ -1715,7 +1774,7 @@ async fn main() -> Result<()> {
                         t_e_ctx.scanner_status.insert(key.to_string(), value);
                     }
 
-                    engine::managed::propose(signals, real_profiles, t_prices, t_http, t_keys, t_journal, t_e_ctx.clone(), ts);
+                    engine::managed::propose(signals, real_profiles, t_prices, t_http, t_keys, t_journal, t_e_ctx.clone(), ts, scan_started);
                     t_e_ctx.scanner_status.insert(
                         "engine_cycle_us".to_string(),
                         cycle_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
@@ -2043,6 +2102,115 @@ mod diagnostic_l2_tests {
             structural_verified: true,
             spread_sigma_pct: 0.0,
         }
+    }
+
+    #[test]
+    fn public_probe_ranks_usable_lots_ahead_of_larger_incompatible_rates() {
+        let ctx = state::EngineContext::default();
+        let now = 2_000_000;
+        let ts = settings::TechnicalSettings { vol_tolerance_pct: 15.0, ..Default::default() };
+        let p = settings::TradingSettings { trade_volume: 6.0, ..profile() };
+        let set_market = |pair: &str, kucoin_step: f64| {
+            for (ex, step) in [("kucoin", kucoin_step), ("binance", 1.0)] {
+                let key = format!("{ex}:{pair}");
+                ctx.specifications.insert(key.clone(), engine::specification::Specification {
+                    fetched_ms: now, quantity_step: step, price_tick: 0.00001,
+                    min_quantity: step, max_quantity: 1_000_000.0, min_notional: 0.0,
+                });
+                ctx.multipliers.insert(key.clone(), step);
+                ctx.tick_sizes.insert(key, 0.00001);
+            }
+        };
+        // The minimum KuCoin contract costs over 36 USDT for a 6 USDT profile.
+        let large = shared::SpreadRow {
+            pair: "PIEVERSEUSDT".into(), bid_a: 3.62986, ask_a: 3.62987,
+            bid_b: 3.6234, ask_b: 3.6235, spread: 0.1755,
+            funding_a: 0.002677, funding_b: 0.00005, ..unstable_row()
+        };
+        let small = shared::SpreadRow {
+            pair: "HANAUSDT".into(), bid_a: 0.01573, ask_a: 0.01576,
+            bid_b: 0.01580, ask_b: 0.01582, spread: 0.2538,
+            funding_a: 0.000002, funding_b: 0.00135721,
+            direction: "binance>kucoin".into(), ..unstable_row()
+        };
+        set_market(&large.pair, 10.0);
+        set_market(&small.pair, 10.0);
+        let profiles = [p.clone()];
+        let a = funding_watch(&large, &profiles, &ctx, 0.0005, now);
+        let b = funding_watch(&small, &profiles, &ctx, 0.0005, now);
+        assert!(a.probe && b.probe && a.score > b.score);
+        let big = public_probe(&large, a, &profiles, &ctx, &ts, now);
+        let viable = public_probe(&small, b, &profiles, &ctx, &ts, now);
+        assert!(!big.lot_ready && viable.lot_ready);
+        let mut probes = [big, viable];
+        rank_public_probes(&mut probes);
+        assert_eq!(probes[0].route.0, small.pair.as_str());
+        assert_eq!(probes[1].route.0, large.pair.as_str());
+
+        // A disabled or out-of-scope profile must not lend its size to another.
+        let mut larger = settings::TradingSettings { trade_volume: 36.0, ..p.clone() };
+        assert!(public_probe(&large, a, &[p.clone(), larger.clone()], &ctx, &ts, now).lot_ready);
+        larger.disabled_exchanges.push("binance".into());
+        assert!(!public_probe(&large, a, &[p.clone(), larger.clone()], &ctx, &ts, now).lot_ready);
+        larger.disabled_exchanges.clear();
+        larger.max_holding_time_ms = 60_000;
+        assert!(!public_probe(&large, a, &[p.clone(), larger.clone()], &ctx, &ts, now).lot_ready);
+        larger.max_holding_time_ms = 600_000;
+        larger.min_volume_millions = 4.0;
+        assert!(!public_probe(&large, a, &[p, larger], &ctx, &ts, now).lot_ready);
+        assert!(!public_probe(&small, b, &profiles, &ctx, &ts, now + 600_001).lot_ready);
+        ctx.tick_sizes.remove("binance:HANAUSDT");
+        assert!(!public_probe(&small, b, &profiles, &ctx, &ts, now).lot_ready);
+    }
+
+    #[test]
+    fn funding_ranking_accounts_for_both_notionals_in_either_venue_order() {
+        let ctx = state::EngineContext::default();
+        let now = engine::utils::now_ms();
+        let p = settings::TradingSettings {
+            max_holding_time_ms: 600_000, hard_stop_percent: 0.4,
+            slippage_percent: 0.05, ..profile()
+        };
+        for (venue, rate) in [("binance", 0.0034), ("kucoin", 0.0)] {
+            ctx.funding_rates.insert(format!("{venue}:MOVRUSDT"), state::FundingInfo {
+                rate, next_ts: now + 200_000, fetched_at: now - 10,
+            });
+        }
+        for first in [true, false] {
+            let mut row = shared::SpreadRow {
+                bid_a: 99.999, ask_a: 100.0, bid_b: 100.45, ask_b: 100.451,
+                direction: "binance>kucoin".into(), spread: 0.45,
+                funding_a: 0.0, funding_b: 0.0034, ..unstable_row()
+            };
+            if first {
+                std::mem::swap(&mut row.exchange_a, &mut row.exchange_b);
+                std::mem::swap(&mut row.bid_a, &mut row.bid_b);
+                std::mem::swap(&mut row.ask_a, &mut row.ask_b);
+                std::mem::swap(&mut row.funding_a, &mut row.funding_b);
+            }
+            let (fa, fb) = if first { (0.0005, 0.0006) } else { (0.0006, 0.0005) };
+            let watch = funding_watch(&row, std::slice::from_ref(&p), &ctx, 0.0005, now);
+            assert!(watch.near && watch.prepare);
+            assert!((watch.score + 0.00067188).abs() < 1e-8);
+            assert_ne!(watch.priority(row.spread, 0.4), Some(2));
+            assert_eq!(public_funding_warm_score(&row, &p, &ctx, now, fa, fb), None);
+        }
+    }
+
+    #[test]
+    fn public_probe_preserves_polling_priority_and_fallback_order() {
+        let probe = FundingProbe {
+            route: ("AUSDT", "binance", "kucoin"), score: -0.2, recheck: false, lot_ready: false,
+        };
+        let mut probes = [
+            FundingProbe { score: 0.9, recheck: true, lot_ready: true, ..probe },
+            probe,
+            FundingProbe { score: -0.1, ..probe },
+            FundingProbe { score: -0.4, lot_ready: true, ..probe },
+            FundingProbe { score: 0.3, lot_ready: true, ..probe },
+        ];
+        rank_public_probes(&mut probes);
+        assert_eq!(probes.map(|p| p.score), [0.3, -0.4, -0.1, -0.2, 0.9]);
     }
 
     #[test]

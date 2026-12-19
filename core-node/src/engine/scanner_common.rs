@@ -103,6 +103,12 @@ impl FundingTerms {
         })
     }
 
+    /// Use identical notional scaling for public ranking. A deficit can
+    /// rank a probe, while only budget() can authorize a positive margin.
+    pub fn ranking_margin(self, liquidation_pct_a: f64) -> f64 {
+        liquidation_pct_a * self.liquidation_scale + self.credit_pct - FUNDING_CAPTURE_MIN_PROFIT_PCT
+    }
+
     pub fn budget(self, liquidation_pct_a: f64) -> Option<f64> {
         funding_capture_budget(
             liquidation_pct_a * self.liquidation_scale,

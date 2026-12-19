@@ -8,8 +8,10 @@ use crate::engine::{funding_guard, scanner, scanner_common, utils};
 use crate::state::{EngineContext, PriceMap};
 use shared::{TradeSignal, TradingSettings};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 pub(super) struct Prepared {
+    pub scan_started: Instant,
     pub size_rules: EntrySizeRules,
     pub fees: (f64, f64),
     pub spread: f64,
@@ -24,6 +26,7 @@ pub(super) fn validate(
     s: &TradeSignal,
     profile: &TradingSettings,
     Prepared {
+        scan_started,
         size_rules,
         fees,
         spread,
@@ -78,7 +81,17 @@ pub(super) fn validate(
     if ctx.is_killed.load(Ordering::Acquire) {
         return Err("rejected_commit_preflight");
     }
-    Ok(())
+    // Fresh quotes cannot restore continuity across a stalled reservation.
+    // All candidates in this batch share the scan's original timestamp.
+    check_confirmation_age(scan_started, Instant::now())
+}
+
+fn check_confirmation_age(scan_started: Instant, now: Instant) -> Result<(), &'static str> {
+    let limit = Duration::from_millis(scanner::MAX_CONFIRMATION_GAP_MS as u64);
+    match now.checked_duration_since(scan_started) {
+        Some(age) if age <= limit => Ok(()),
+        _ => Err("rejected_commit_confirmation_expired"),
+    }
 }
 
 fn check_books(
@@ -248,6 +261,33 @@ mod tests {
             signal.funding_capture.then_some((0.005, 0.0)),
             10_100,
         )
+    }
+
+    #[test]
+    fn confirmation_age_has_the_scanner_boundary_without_rounding() {
+        let start = Instant::now();
+        let boundary = start + Duration::from_millis(250);
+        assert_eq!(check_confirmation_age(start, boundary), Ok(()));
+        assert_eq!(
+            check_confirmation_age(start, boundary + Duration::from_nanos(1)),
+            Err("rejected_commit_confirmation_expired")
+        );
+    }
+
+    #[test]
+    fn fresh_books_after_a_previous_candidate_do_not_restart_confirmation() {
+        let start = Instant::now();
+        let next_candidate = start + Duration::from_millis(180);
+        assert_eq!(check_confirmation_age(start, next_candidate), Ok(()));
+        let commit = next_candidate + Duration::from_millis(130);
+        for short_a in [true, false] {
+            let (ctx, s, profile) = fixture(short_a);
+            assert_eq!(evaluate(&ctx, &s, &profile), Ok(()));
+            assert_eq!(
+                check_confirmation_age(start, commit),
+                Err("rejected_commit_confirmation_expired")
+            );
+        }
     }
 
     #[test]

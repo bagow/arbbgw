@@ -44,7 +44,7 @@ static LAST_DIAG_LOG: AtomicI64 = AtomicI64::new(0);
 const ENTRY_CONFIRMATION_MS: i64 = 500;
 // Match replay_opportunities.confirmed_entry. A paused scanner cannot
 // establish that the route remained executable through the gap.
-const MAX_CONFIRMATION_GAP_MS: i64 = 250;
+pub(super) const MAX_CONFIRMATION_GAP_MS: i64 = 250;
 const ENTRY_WIDENING_EPSILON_PCT: f64 = 0.000001;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -230,7 +230,6 @@ pub(crate) fn entry_books(
 }
 
 // Confirmation must use the exact updates whose prices passed the budget.
-// A second map lookup could credit a newer, unpriced book to the old quote.
 pub(super) fn priced_books(
     ctx: &EngineContext,
     key_a: &str,
@@ -240,9 +239,26 @@ pub(super) fn priced_books(
     now: i64,
     reserve_usd: Option<f64>,
 ) -> Option<(EntryBooks, i64, i64)> {
-    // Drop each DashMap guard before acquiring the next one.
-    let leg = |key: &str, buy: bool| {
-        let book = ctx.l2_books.get(key)?;
+    priced_books_from(
+        |key| ctx.l2_books.get(key),
+        key_a, key_b, is_a_higher, quantity, now, reserve_usd,
+    )
+}
+
+fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
+    mut read: impl FnMut(&str) -> Option<B>,
+    key_a: &str,
+    key_b: &str,
+    is_a_higher: bool,
+    quantity: f64,
+    now: i64,
+    reserve_usd: Option<f64>,
+) -> Option<(EntryBooks, i64, i64)> {
+    let generation = |book: &crate::state::L2Snapshot| {
+        (book.updated_ms, book.received_ms, book.kucoin_pro, book.kucoin_pro_sequence)
+    };
+    // Each leg owns its guard and drops it before the next lookup.
+    let leg = |key: &str, buy: bool, book: B| {
         // Check the source while the exact entry and unwind levels are locked.
         // Classic and REST remain useful for discovery and risk reduction.
         if !execution_book_is_fresh(&book, now)
@@ -260,15 +276,25 @@ pub(super) fn priced_books(
                 return None;
             }
         }
-        Some((entry, quote(!buy), book.received_ms, book.updated_ms))
+        Some((entry, quote(!buy), generation(&book)))
     };
-    let (entry_a, exit_a, time_a, update_a) = leg(key_a, !is_a_higher)?;
-    let (entry_b, exit_b, time_b, update_b) = leg(key_b, is_a_higher)?;
-    let (sell, buy) = if is_a_higher { (update_a, update_b) } else { (update_b, update_a) };
-    (time_a.abs_diff(time_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some((
-        EntryBooks { entry_a, entry_b, exit_a, exit_b, is_a_higher, quantity },
-        sell, buy,
-    ))
+    for _ in 0..2 {
+        let (entry_a, exit_a, first) = leg(key_a, !is_a_higher, read(key_a)?)?;
+        let (entry_b, exit_b, second) = leg(key_b, is_a_higher, read(key_b)?)?;
+        // A must still be the generation that existed when B was priced.
+        // A change discards both valuations, including their timestamps.
+        if read(key_a).map(|book| generation(&book))? != first {
+            continue;
+        }
+        let (update_a, time_a, _, _) = first;
+        let (update_b, time_b, _, _) = second;
+        let (sell, buy) = if is_a_higher { (update_a, update_b) } else { (update_b, update_a) };
+        return (time_a.abs_diff(time_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some((
+            EntryBooks { entry_a, entry_b, exit_a, exit_b, is_a_higher, quantity },
+            sell, buy,
+        ));
+    }
+    None
 }
 
 fn funding_capture_context(
@@ -1415,6 +1441,106 @@ mod l2_gate_tests {
         assert!(execution_books_are_fresh(&ctx, a, b, now));
         assert!(priced_books(&ctx, a, b, true, 1.0, now, None).is_none());
         assert!(priced_books(&ctx, b, a, false, 1.0, now, None).is_none());
+    }
+
+    #[test]
+    fn concurrent_repricing_discards_both_legs_and_their_confirmation_times() {
+        let ctx = EngineContext::default();
+        let books = &ctx.l2_books;
+        let (a, b) = ("binance:TEST", "kucoin:TEST");
+        let venue = |time, bid: f64, pro| L2Snapshot {
+            kucoin_pro: pro,
+            kucoin_pro_sequence: if pro { time } else { 0 },
+            bids: vec![(bid, 1.0)],
+            asks: vec![(bid + 1.0, 1.0)],
+            ..book(time)
+        };
+        books.insert(a.into(), venue(9_900, 102.0, false));
+        books.insert(b.into(), venue(9_900, 104.0, true));
+        let mut reads_b = 0;
+        let read = |key: &str| {
+            if key == b {
+                reads_b += 1;
+                if reads_b == 1 {
+                    // A falls before B. The tempting 102 / 101 never coexisted.
+                    assert!(crate::state::store_newer_book(books, a.into(), venue(9_901, 99.0, false)));
+                    assert!(crate::state::store_newer_book(books, b.into(), venue(9_902, 100.0, true)));
+                } else {
+                    assert!(crate::state::store_newer_book(books, b.into(), venue(9_903, 101.0, true)));
+                }
+            }
+            books.get(key)
+        };
+        let (quotes, sell, buy) =
+            priced_books_from(read, a, b, true, 1.0, 10_000, Some(30.0)).unwrap();
+        assert_eq!(reads_b, 2);
+        assert_eq!((sell, buy), (9_901, 9_903));
+        assert_eq!((quotes.entry_a.vwap, quotes.entry_b.vwap), (99.0, 102.0));
+        assert_eq!((quotes.exit_a.unwrap().vwap, quotes.exit_b.unwrap().vwap), (100.0, 101.0));
+    }
+
+    #[test]
+    fn same_millisecond_pro_updates_force_one_retry_then_reject() {
+        let (a, b) = ("kucoin:TEST", "binance:TEST");
+        let pro = |seq: i64| L2Snapshot {
+            kucoin_pro: true,
+            kucoin_pro_sequence: seq,
+            asks: vec![(100.0 + seq as f64, 1.0)],
+            ..book(9_900)
+        };
+        for changes in [1, 2] {
+            let ctx = EngineContext::default();
+            let books = &ctx.l2_books;
+            books.insert(a.into(), pro(1));
+            books.insert(b.into(), book(9_950));
+            let mut reads_b = 0;
+            let read = |key: &str| {
+                if key == b {
+                    reads_b += 1;
+                    if reads_b <= changes {
+                        assert!(crate::state::store_newer_book(books, a.into(), pro(1 + reads_b)));
+                    }
+                }
+                books.get(key)
+            };
+            let result = priced_books_from(read, a, b, false, 1.0, 10_000, None);
+            assert_eq!(reads_b, 2);
+            if changes == 1 {
+                let (quotes, sell, buy) = result.unwrap();
+                assert_eq!((sell, buy), (9_950, 9_900));
+                assert_eq!(quotes.entry_a.vwap, 102.0);
+            } else {
+                assert!(result.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn repricing_rechecks_pro_source_and_reserve_even_for_a_fillable_lot() {
+        let (a, b) = ("kucoin:TEST", "binance:TEST");
+        for pro in [false, true] {
+            let ctx = EngineContext::default();
+            let books = &ctx.l2_books;
+            books.insert(a.into(), L2Snapshot {
+                kucoin_pro: true,
+                kucoin_pro_sequence: 1,
+                ..book(9_900)
+            });
+            books.insert(b.into(), book(9_900));
+            let read = |key: &str| {
+                if key == b {
+                    let updated = L2Snapshot {
+                        kucoin_pro: pro,
+                        kucoin_pro_sequence: if pro { 2 } else { 0 },
+                        asks: vec![(101.0, if pro { 0.2 } else { 1.0 })],
+                        ..book(9_901)
+                    };
+                    assert!(crate::state::store_newer_book(books, a.into(), updated));
+                }
+                books.get(key)
+            };
+            assert!(priced_books_from(read, a, b, false, 0.1, 10_000, Some(30.0)).is_none());
+        }
     }
 
     #[test]

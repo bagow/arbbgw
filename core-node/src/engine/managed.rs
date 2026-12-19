@@ -1094,6 +1094,7 @@ pub fn propose(
     j: Journal,
     ctx: Arc<EngineContext>,
     ts: TechnicalSettings,
+    scan_started: std::time::Instant,
 ) {
     if signals.is_empty()
         || ctx.is_killed.load(Ordering::Acquire)
@@ -1107,7 +1108,7 @@ pub fn propose(
     let busy = BusyGuard;
     tokio::spawn(async move {
         let _busy = busy;
-        if let Err(e) = enter(signals, settings, &prices, &http, &keys, &j, &ctx, &ts).await {
+        if let Err(e) = enter(signals, settings, &prices, &http, &keys, &j, &ctx, &ts, scan_started).await {
             kill(&ctx, &j, e.to_string()).await;
         }
     });
@@ -1121,6 +1122,7 @@ async fn enter(
     j: &Journal,
     ctx: &Arc<EngineContext>,
     ts: &TechnicalSettings,
+    scan_started: std::time::Instant,
 ) -> anyhow::Result<()> {
     // Existing unowned positions must be reconciled, not silently absorbed by a new trade.
     for mut s in signals.into_iter().take(3) {
@@ -1481,6 +1483,7 @@ async fn enter(
         let check_ctx = Arc::clone(ctx);
         let check_prices = Arc::clone(prices);
         let prepared = commit_check::Prepared {
+            scan_started,
             size_rules,
             fees: (fee_a, fee_b),
             spread: gross,
