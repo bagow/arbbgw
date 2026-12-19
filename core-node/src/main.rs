@@ -176,6 +176,21 @@ fn retain_diagnostic(
     true
 }
 
+// Both spread directions use the same two public books. A live nomination
+// also appears in the retained map and must consume only one refresh slot.
+fn schedule_diagnostic_books<'a>(
+    rows: &mut Vec<&'a shared::SpreadRow>,
+    row: &'a shared::SpreadRow,
+) {
+    if rows.len() < DIAGNOSTIC_L2_PAIR_LIMIT && !rows.iter().any(|old| {
+        old.pair == row.pair
+            && ((old.exchange_a == row.exchange_a && old.exchange_b == row.exchange_b)
+                || (old.exchange_a == row.exchange_b && old.exchange_b == row.exchange_a))
+    }) {
+        rows.push(row);
+    }
+}
+
 /// Select an unstable route only for passive public-book recording.
 ///
 /// This deliberately requires the full configured entry/deviation economics,
@@ -1648,9 +1663,9 @@ async fn main() -> Result<()> {
                         // either the 24h direction is unstable or volume is narrowly
                         // below the configured minimum. This lane intentionally does
                         // not call `prewarm_candidate`.
-                        let mut diagnostic_l2_pairs = 0usize;
+                        let mut diagnostic_books = Vec::new();
                         for row in &spreads {
-                            if diagnostic_l2_pairs >= DIAGNOSTIC_L2_PAIR_LIMIT {
+                            if diagnostic_books.len() >= DIAGNOSTIC_L2_PAIR_LIMIT {
                                 break;
                             }
                             let key_a = format!("{}:{}", row.exchange_a, row.pair);
@@ -1731,8 +1746,32 @@ async fn main() -> Result<()> {
                             ) {
                                 continue;
                             }
-                            wanted.insert(key_a);
-                            wanted.insert(key_b);
+                            schedule_diagnostic_books(&mut diagnostic_books, row);
+                        }
+
+                        // Keep subscriptions for a one-tick nomination after it
+                        // leaves discovery. Fill only the remaining public slots.
+                        let mut retained_diagnostics = Vec::new();
+                        if diagnostic_books.len() < DIAGNOSTIC_L2_PAIR_LIMIT {
+                            retained_diagnostics.extend(t_e_ctx.diagnostic_l2_rows
+                                .iter()
+                                .filter(|nomination| nomination.expires_ms > now_ms as i64)
+                                .map(|nomination| nomination.value().clone()));
+                            retained_diagnostics.sort_by(|left, right| {
+                                right.nominated_ms.cmp(&left.nominated_ms)
+                            });
+                            for nomination in &retained_diagnostics {
+                                let row = &nomination.row;
+                                if real_profiles.iter().any(|profile| profile.is_active
+                                    && !profile.disabled_exchanges.contains(&row.exchange_a)
+                                    && !profile.disabled_exchanges.contains(&row.exchange_b)) {
+                                    schedule_diagnostic_books(&mut diagnostic_books, row);
+                                }
+                            }
+                        }
+                        for row in diagnostic_books {
+                            wanted.insert(format!("{}:{}", row.exchange_a, row.pair));
+                            wanted.insert(format!("{}:{}", row.exchange_b, row.pair));
                             if !binance_depth_prewarm_scheduled
                                 && (row.exchange_a == "binance" || row.exchange_b == "binance")
                             {
@@ -1764,77 +1803,6 @@ async fn main() -> Result<()> {
                                             t_e_ctx.clone(),
                                         );
                                 }
-                            }
-                            diagnostic_l2_pairs += 1;
-                        }
-
-                        // A one-tick L1 spike can disappear before KuCoin's
-                        // first snapshot arrives. Keep the newest bounded
-                        // nominations subscribed for their existing retention
-                        // window and let the globally rate-limited public-depth
-                        // lane retry stale responses. This remains diagnostic
-                        // only: no private preflight or signal is created here.
-                        if diagnostic_l2_pairs < DIAGNOSTIC_L2_PAIR_LIMIT {
-                            let mut retained_diagnostics: Vec<_> = t_e_ctx
-                                .diagnostic_l2_rows
-                                .iter()
-                                .filter(|nomination| nomination.expires_ms > now_ms as i64)
-                                .map(|nomination| nomination.value().clone())
-                                .collect();
-                            retained_diagnostics.sort_by(|left, right| {
-                                right.nominated_ms.cmp(&left.nominated_ms)
-                            });
-                            for nomination in retained_diagnostics {
-                                if diagnostic_l2_pairs >= DIAGNOSTIC_L2_PAIR_LIMIT {
-                                    break;
-                                }
-                                let row = nomination.row;
-                                let key_a = format!("{}:{}", row.exchange_a, row.pair);
-                                let key_b = format!("{}:{}", row.exchange_b, row.pair);
-                                if !real_profiles.iter().any(|profile| profile.is_active
-                                    && !profile.disabled_exchanges.contains(&row.exchange_a)
-                                    && !profile.disabled_exchanges.contains(&row.exchange_b)) {
-                                    continue;
-                                }
-                                wanted.insert(key_a);
-                                wanted.insert(key_b);
-                                if !binance_depth_prewarm_scheduled
-                                    && (row.exchange_a == "binance"
-                                        || row.exchange_b == "binance")
-                                {
-                                    binance_depth_prewarm_scheduled =
-                                        engine::managed::prewarm_binance_execution_book(
-                                            &row.pair,
-                                            engine::managed::DepthPurpose::Diagnostic,
-                                            t_prices.clone(),
-                                            t_signal.clone(),
-                                            t_http.clone(),
-                                            t_e_ctx.clone(),
-                                        );
-                                }
-                                if !kucoin_depth_prewarm_scheduled
-                                    && (row.exchange_a == "kucoin"
-                                        || row.exchange_b == "kucoin")
-                                {
-                                    let kucoin_key = format!("kucoin:{}", row.pair);
-                                    if let Some(multiplier) = t_e_ctx
-                                        .multipliers
-                                        .get(&kucoin_key)
-                                        .map(|value| *value)
-                                    {
-                                        kucoin_depth_prewarm_scheduled =
-                                            engine::managed::prewarm_kucoin_execution_book(
-                                                &row.pair,
-                                                engine::managed::DepthPurpose::Diagnostic,
-                                                multiplier,
-                                                t_prices.clone(),
-                                                t_signal.clone(),
-                                                t_http.clone(),
-                                                t_e_ctx.clone(),
-                                            );
-                                    }
-                                }
-                                diagnostic_l2_pairs += 1;
                             }
                         }
                         publish_wanted(&t_e_ctx, wanted);
@@ -3258,6 +3226,29 @@ mod diagnostic_l2_tests {
         rank_public_warm_routes(&mut rows);
         assert!(rows[0].0.has_structural_spread);
         assert!(!rows[1].0.has_structural_spread);
+    }
+
+    #[test]
+    fn a_live_route_cannot_displace_the_other_retained_diagnostic_book() {
+        let first = unstable_row();
+        let mut reverse = first.clone();
+        std::mem::swap(&mut reverse.exchange_a, &mut reverse.exchange_b);
+        reverse.direction = "binance>kucoin".into();
+        let mut second = first.clone();
+        second.pair = "SECONDUSDT".into();
+        let mut third = first.clone();
+        third.exchange_a = "gate".into();
+        let mut books = Vec::new();
+        for row in [&first, &first, &reverse, &second, &third] {
+            schedule_diagnostic_books(&mut books, row);
+        }
+        assert_eq!(books.len(), 2);
+        assert_eq!(books[0].pair, first.pair);
+        assert_eq!(books[1].pair, second.pair);
+        books.clear();
+        schedule_diagnostic_books(&mut books, &first);
+        schedule_diagnostic_books(&mut books, &third);
+        assert_eq!(books.len(), 2);
     }
 
     #[test]

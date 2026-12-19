@@ -24,6 +24,13 @@ fn history_start(now: u64) -> u64 {
     (now - now % CANDLE_SECS).saturating_sub(LOOKBACK_SECS + CANDLE_SECS)
 }
 
+fn closed_window_ms(anchor: u64) -> (u64, u64) {
+    // Both APIs index candles by their opening time. An inclusive upper
+    // bound must exclude the first millisecond of the current candle.
+    let end = anchor - anchor % CANDLE_SECS;
+    (history_start(anchor) * 1_000, (end * 1_000).saturating_sub(1))
+}
+
 // All adapters return epoch seconds. BitMEX timestamps its five-minute
 // buckets at the close. Keep only the last close of each 15-minute interval.
 fn normalize_candles(exchange: &str, candles: &mut Vec<(f64, f64)>, requested_at: u64) {
@@ -110,13 +117,11 @@ async fn fetch_gate_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)>
 
 // ─── KuCoin Futures: fetch 15-min klines ──────────────────────────────────────
 
-async fn fetch_kucoin_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)>> {
+async fn fetch_kucoin_candles(http: &Client, pair: &str, anchor: u64) -> Option<Vec<(f64, f64)>> {
     let sym = crate::engine::exchanges::kucoin::managed_kucoin_symbol(pair);
-    let from = history_start(now_secs());
-    let url =
-        format!(
-        "https://api-futures.kucoin.com/api/v1/kline/query?symbol={}&granularity=15&from={}&to={}",
-        sym, from * 1000, now_secs() * 1000
+    let (start, end) = closed_window_ms(anchor);
+    let url = format!(
+        "https://api-futures.kucoin.com/api/v1/kline/query?symbol={sym}&granularity=15&from={start}&to={end}"
     );
     let v: Value = match http
         .get(&url)
@@ -288,7 +293,7 @@ async fn fetch_xt_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)>> 
 
 // ─── Binance: fetch 15-min klines ─────────────────────────────────────────────
 
-async fn fetch_binance_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)>> {
+async fn fetch_binance_candles(http: &Client, pair: &str, anchor: u64) -> Option<Vec<(f64, f64)>> {
     // Check ban + weight before REST request (each kline = weight 5)
     if crate::engine::exchanges::binance::check_before_binance_rest().is_err() {
         return None;
@@ -301,11 +306,9 @@ async fn fetch_binance_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f6
         }
     }
 
-    let from = history_start(now_secs());
+    let (start, end) = closed_window_ms(anchor);
     let url = format!(
-        "https://fapi.binance.com/fapi/v1/klines?symbol={}&interval=15m&startTime={}&limit=100",
-        pair,
-        from * 1000
+        "https://fapi.binance.com/fapi/v1/klines?symbol={pair}&interval=15m&startTime={start}&endTime={end}&limit=100"
     );
     let r = match http
         .get(&url)
@@ -423,6 +426,19 @@ fn history_jobs(prices: &PriceMap, spread_max: f64) -> Vec<(String, String)> {
         .collect()
 }
 
+// Lazily stamp each symbol when its first venue gets a fetch slot. A slow
+// peer, a weight-limit wait or a retry must use that same closed window.
+fn anchored_history_jobs(
+    jobs: Vec<(String, String)>,
+    mut clock: impl FnMut() -> u64,
+) -> impl Iterator<Item = (String, String, u64)> {
+    let mut anchors = std::collections::HashMap::new();
+    jobs.into_iter().map(move |(venue, pair)| {
+        let anchor = *anchors.entry(pair.clone()).or_insert_with(&mut clock);
+        (venue, pair, anchor)
+    })
+}
+
 async fn seed_route(
     pair: &str,
     a: &str,
@@ -506,11 +522,11 @@ pub async fn run(
     let started = std::time::Instant::now();
     // Spawn lazily. Each slot covers one venue request including retries
     // and pacing. A stalled request cannot hold the other completed symbols.
-    let mut pending = stream::iter(jobs)
-        .map(|(venue, pair)| {
+    let mut pending = stream::iter(anchored_history_jobs(jobs, now_secs))
+        .map(|(venue, pair, anchor)| {
             let client = http.clone();
             tokio::spawn(async move {
-                let candles = fetch_candles_for_with_retry(&client, &venue, &pair).await;
+                let candles = fetch_candles_for_with_retry(&client, &venue, &pair, anchor).await;
                 (venue, pair, candles)
             })
         })
@@ -602,8 +618,9 @@ async fn run_retry_unverified(
         let sem = semaphore.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.unwrap();
-            let candles_a = fetch_candles_for_with_retry(&http, &ex_a, &pair).await;
-            let candles_b = fetch_candles_for_with_retry(&http, &ex_b, &pair).await;
+            let anchor = now_secs();
+            let candles_a = fetch_candles_for_with_retry(&http, &ex_a, &pair, anchor).await;
+            let candles_b = fetch_candles_for_with_retry(&http, &ex_b, &pair, anchor).await;
             seed_route(
                 &pair, &ex_a, &candles_a, &ex_b, &candles_b, &settings,
                 &mut HistoryRejections::default(),
@@ -802,13 +819,18 @@ fn parse_iso_timestamp(s: &str) -> Option<f64> {
 
 // ─── Dispatch to the right exchange API ──────────────────────────────────────
 
-async fn fetch_candles_for(http: &Client, exchange: &str, pair: &str) -> Option<Vec<(f64, f64)>> {
-    let requested_at = now_secs();
+async fn fetch_candles_for(
+    http: &Client,
+    exchange: &str,
+    pair: &str,
+    anchor: u64,
+) -> Option<Vec<(f64, f64)>> {
+    let requested_at = if matches!(exchange, "binance" | "kucoin") { anchor } else { now_secs() };
     let mut candles = match exchange {
         "gate" => fetch_gate_candles(http, pair).await,
-        "kucoin" => fetch_kucoin_candles(http, pair).await,
+        "kucoin" => fetch_kucoin_candles(http, pair, requested_at).await,
         "htx" => fetch_htx_candles(http, pair).await,
-        "binance" => fetch_binance_candles(http, pair).await,
+        "binance" => fetch_binance_candles(http, pair, requested_at).await,
         "bybit" => fetch_bybit_candles(http, pair).await,
         "bingx" => fetch_bingx_candles(http, pair).await,
         "bitget" => fetch_bitget_candles(http, pair).await,
@@ -826,10 +848,11 @@ async fn fetch_candles_for_with_retry(
     http: &Client,
     exchange: &str,
     pair: &str,
+    anchor: u64,
 ) -> Vec<(f64, f64)> {
     // Limited retries to avoid semaphore deadlocks during API rate limits or IP bans.
     for attempt in 1..=3 {
-        if let Some(res) = fetch_candles_for(http, exchange, pair).await {
+        if let Some(res) = fetch_candles_for(http, exchange, pair, anchor).await {
             // Apply the same per-venue pacing on startup and retries, even
             // between exchanges under one permit. Errors back off longer.
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -1008,6 +1031,58 @@ mod tests {
         let mut rows = vec![(0.0, 10.0), (900.0, 0.0)];
         normalize_candles("kucoin", &mut rows, 1800);
         assert_eq!(rows, [(900.0, 10.0)]);
+    }
+
+    #[test]
+    fn first_fetch_slot_fixes_the_closed_window_for_each_symbol() {
+        let boundary = 1_800_000_000u64;
+        let now = std::cell::Cell::new(boundary - 2);
+        let mut jobs = anchored_history_jobs(vec![
+            ("binance".into(), "A".into()),
+            ("kucoin".into(), "A".into()),
+            ("binance".into(), "B".into()),
+            ("kucoin".into(), "B".into()),
+        ], || now.get());
+        now.set(boundary - 1);
+        let (_, _, first) = jobs.next().unwrap();
+        assert_eq!(first, boundary - 1);
+        now.set(boundary);
+        assert_eq!(jobs.next().unwrap().2, first);
+        let (_, _, second) = jobs.next().unwrap();
+        assert_eq!(second, boundary);
+        now.set(boundary + 30);
+        assert_eq!(jobs.next().unwrap().2, second);
+        for (anchor, close) in [(first, boundary - CANDLE_SECS), (second, boundary)] {
+            let (start_ms, end_ms) = closed_window_ms(anchor);
+            assert_eq!(start_ms, (close - LOOKBACK_SECS - CANDLE_SECS) * 1_000);
+            assert_eq!(end_ms, close * 1_000 - 1);
+        }
+    }
+
+    #[test]
+    fn shared_window_preserves_the_eightieth_close_across_a_quarter_hour() {
+        let boundary = 1_800_000_000u64;
+        let anchor = boundary - 1;
+        let opens = |at| {
+            let (start, end) = closed_window_ms(at);
+            (start..=end).step_by((CANDLE_SECS * 1_000) as usize)
+        };
+        // Seventeen isolated missing candles still meet the 30-minute gap limit.
+        let mut left: Vec<_> = opens(anchor).enumerate()
+            .filter(|(i, _)| !(2..=34).contains(i) || *i % 2 != 0)
+            .map(|(_, ms)| (ms as f64 / 1_000.0, 102.0))
+            .collect();
+        normalize_candles("binance", &mut left, anchor);
+        let merged = |at| {
+            let mut right: Vec<_> = opens(at).map(|ms| (ms as f64 / 1_000.0, 100.0)).collect();
+            normalize_candles("kucoin", &mut right, at);
+            merge_candles(&left, &right).unwrap()
+        };
+        assert_eq!(merged(boundary).len(), 79);
+        let matched = merged(anchor);
+        assert_eq!(matched.len(), 80);
+        assert_eq!(matched[79].0 - matched[0].0, LOOKBACK_SECS as f64);
+        assert!(matched.windows(2).all(|rows| rows[1].0 - rows[0].0 <= 1_800.0));
     }
 
     #[test]

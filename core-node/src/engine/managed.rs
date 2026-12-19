@@ -538,6 +538,7 @@ const BINANCE_STALE_RETRY: std::time::Duration = std::time::Duration::from_milli
 
 struct StaleBinanceRefresh {
     pair: String,
+    purpose: DepthPurpose,
     ticker_ms: Option<i64>,
     book_ms: Option<i64>,
     failed_at: std::time::Instant,
@@ -559,11 +560,16 @@ fn defer_same_binance_refresh(
         now.saturating_duration_since(r.failed_at) < BINANCE_STALE_RETRY
             && (r.pair != pair || (r.ticker_ms == ticker_ms && r.book_ms == book_ms))
     });
-    purpose != DepthPurpose::Candidate && recent.iter().any(|r| r.pair == pair)
+    // A diagnostic failure must never postpone a subsequent trading refresh.
+    recent.iter().any(|r| r.pair == pair && match purpose {
+        DepthPurpose::Candidate => false,
+        DepthPurpose::NearEntry => r.purpose == DepthPurpose::NearEntry,
+        DepthPurpose::Diagnostic => true,
+    })
 }
 
 fn record_stale_binance_refresh(purpose: DepthPurpose, rest: &str, websocket: &str) -> bool {
-    purpose == DepthPurpose::NearEntry
+    purpose != DepthPurpose::Candidate
         && [rest, websocket].iter().all(|cause| {
             binance_depth_failure_reason(cause).1.is_some_and(|ms| ms > 750)
         })
@@ -736,11 +742,15 @@ pub fn prewarm_binance_execution_book(
                         recent.retain(|r| r.pair != pair
                             && failed_at.saturating_duration_since(r.failed_at) < BINANCE_STALE_RETRY);
                         recent.push(StaleBinanceRefresh {
-                            pair: pair.clone(), ticker_ms, book_ms: updated_ms, failed_at,
+                            pair: pair.clone(), purpose, ticker_ms, book_ms: updated_ms, failed_at,
                         });
                     }
-                    *ctx.scanner_status.entry("binance_depth_near_double_stale_total".into())
-                        .or_insert(0) += 1;
+                    let key = if purpose == DepthPurpose::Diagnostic {
+                        "binance_depth_diagnostic_double_stale_total"
+                    } else {
+                        "binance_depth_near_double_stale_total"
+                    };
+                    *ctx.scanner_status.entry(key.into()).or_insert(0) += 1;
                 }
                 for (lane, cause) in [("rest", &error.rest), ("ws", &error.websocket)] {
                     if lane == "ws" && cause.starts_with("WS depth fallback skipped:") {
@@ -2716,24 +2726,52 @@ mod transport_tests {
     }
 
     #[test]
-    fn only_two_stale_near_entry_responses_defer_a_refresh() {
+    fn only_two_stale_speculative_responses_defer_a_refresh() {
         use DepthPurpose::*;
         let stale = "Stale Binance depth snapshot: 978ms";
         let other = "Stale Binance depth snapshot: 1212ms";
         assert!(record_stale_binance_refresh(NearEntry, stale, other));
-        for purpose in [Candidate, Diagnostic] {
-            assert!(!record_stale_binance_refresh(purpose, stale, other));
-        }
+        assert!(record_stale_binance_refresh(Diagnostic, stale, other));
+        assert!(!record_stale_binance_refresh(Candidate, stale, other));
         for error in [
             "Binance 429 rate limit hit",
             "Stale Binance depth snapshot: -1ms",
             "Stale Binance depth snapshot: 750ms",
+            "Binance public depth request failed",
             "WS depth fallback skipped: Binance weight 2200/2400 too high",
         ] {
-            assert!(!record_stale_binance_refresh(NearEntry, stale, error));
-            assert!(!record_stale_binance_refresh(NearEntry, error, stale));
+            for purpose in [NearEntry, Diagnostic] {
+                assert!(!record_stale_binance_refresh(purpose, stale, error));
+                assert!(!record_stale_binance_refresh(purpose, error, stale));
+            }
         }
         assert!(NearEntry.has_capacity(1) && !NearEntry.has_capacity(2));
+    }
+
+    #[test]
+    fn diagnostic_staleness_only_defers_an_unchanged_diagnostic_repeat() {
+        use DepthPurpose::*;
+        let start = std::time::Instant::now();
+        for (new_tick, new_book, elapsed_ms) in [
+            (Some(2), Some(1), 5), (Some(1), Some(2), 5), (Some(1), Some(1), 600),
+        ] {
+            let mut recent = vec![StaleBinanceRefresh {
+                pair: "A".into(), purpose: Diagnostic, ticker_ms: Some(1),
+                book_ms: Some(1), failed_at: start,
+            }];
+            let mut blocked = |pair: &str, purpose, t, b, ms| {
+                defer_same_binance_refresh(
+                    &mut recent, pair, purpose, t, b, start + std::time::Duration::from_millis(ms),
+                )
+            };
+            assert!(blocked("A", Diagnostic, Some(1), Some(1), 1));
+            assert!(!blocked("A", NearEntry, Some(1), Some(1), 2));
+            assert!(!blocked("A", Candidate, Some(1), Some(1), 3));
+            assert!(!blocked("B", Diagnostic, Some(1), Some(1), 4));
+            assert!(blocked("A", Diagnostic, Some(1), Some(1), elapsed_ms - 1));
+            assert!(!blocked("A", Diagnostic, new_tick, new_book, elapsed_ms));
+            assert!(recent.is_empty());
+        }
     }
 
     #[test]
@@ -2743,7 +2781,7 @@ mod transport_tests {
         let after = |ms| start + std::time::Duration::from_millis(ms);
         for (ticker, book) in [(Some(2), Some(1)), (Some(1), Some(2))] {
             let mut recent = vec![StaleBinanceRefresh {
-                pair: "A".into(), ticker_ms: Some(1), book_ms: Some(1), failed_at: start,
+                pair: "A".into(), purpose: NearEntry, ticker_ms: Some(1), book_ms: Some(1), failed_at: start,
             }];
             let mut blocked = |pair: &str, purpose, t, b, ms| {
                 defer_same_binance_refresh(&mut recent, pair, purpose, t, b, after(ms))
@@ -2756,11 +2794,20 @@ mod transport_tests {
             assert!(recent.is_empty());
         }
         let mut recent = vec![StaleBinanceRefresh {
-            pair: "A".into(), ticker_ms: None, book_ms: None, failed_at: start,
+            pair: "A".into(), purpose: NearEntry, ticker_ms: None, book_ms: None, failed_at: start,
         }];
         assert!(defer_same_binance_refresh(&mut recent, "A", NearEntry, None, None, after(599)));
         assert!(!defer_same_binance_refresh(&mut recent, "A", NearEntry, None, None, after(600)));
         assert!(recent.is_empty());
+        for purpose in [NearEntry, Diagnostic] {
+            for (ticker, book) in [(Some(1), None), (None, Some(1))] {
+                recent.push(StaleBinanceRefresh {
+                    pair: "A".into(), purpose, ticker_ms: None, book_ms: None, failed_at: start,
+                });
+                assert!(!defer_same_binance_refresh(&mut recent, "A", purpose, ticker, book, after(1)));
+                assert!(recent.is_empty());
+            }
+        }
     }
 
     #[test]
