@@ -356,9 +356,9 @@ def evaluate_for_confirmation(sample, profile):
     return _price_candidate(sample, profile, confirmation_stage=True)
 
 
-def evaluate_minimum_lot(sample, profile):
+def evaluate_minimum_lot(sample, profile, *, confirmation_stage=False):
     """Test a strictly smaller EMA lot with complete contemporaneous evidence."""
-    return _price_candidate(sample, profile, minimum_lot=True)
+    return _price_candidate(sample, profile, minimum_lot=True, confirmation_stage=confirmation_stage)
 
 
 def evaluate_funding(sample, profile, *, funding_audit=None):

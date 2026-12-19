@@ -888,6 +888,50 @@ class MonitorTests(unittest.TestCase):
         row["spec_a"]["quantity_step"] = step
         return row
 
+    def test_diagnostic_confirmation_matches_nomination_replay_at_rounded_limits(self):
+        fixture = fixtures.ReplayParityTests()
+        fixture.setUp()
+        rows = fixture._vwap_confirmation_samples()
+        profile = dict(self.profile, **fixture.profile)
+        for reject_last in (False, True):
+            with self.subTest(reject_last=reject_last):
+                a = watch.Analysis()
+                frozen = dict(rows[0]["spread"], has_structural_spread=False)
+                snapshots = rows[:2] + [self.next_books(rows[1], 250) if reject_last else rows[2]]
+                samples = [dict(row, spread=frozen, capture_reason="unstable_l1_nomination",
+                                nomination_ms=99_990) for row in snapshots]
+                for row in samples:
+                    a.sample(row, profile)
+                report, = watch.replay.summarize_nomination_diagnostics(
+                    samples, profile, exit_samples=lambda: iter(samples),
+                )
+                trade = report["paper_trade"]
+                self.assertEqual(trade is None, reject_last)
+                self.assertNotIn(("profile", "TESTUSDT"), a.forward.open)
+                pos = a.forward.open.get(("no_persistence", "TESTUSDT"))
+                self.assertEqual(pos is None, reject_last)
+                if pos:
+                    self.assertEqual(pos["entry"]["recorded_ms"], trade["entry_ms"])
+                    self.assertEqual(trade["entry_ms"], 100_500)
+                self.assertEqual(a.counters["paper/ioc_hard_stop"], 3 if reject_last else 2)
+
+    def test_smaller_lot_needs_admissible_limits_on_confirmation(self):
+        a = watch.Analysis()
+        for ms in (0, 250):
+            row = self.lot_sample(ms)
+            row["book_a"]["bids"][0][1] = 0.85
+            a.sample(row, self.profile)
+        self.assertFalse(a.snapshot()["lot_trials"])
+        self.assertEqual(a.counters["min_lot/ioc_entry_budget"], 2)
+        # Cover 0.86 at the best bid without widening the VWAP spread.
+        last = self.lot_sample(500)
+        last["book_a"]["bids"][0][0] = 101.09
+        last["spread"].update(bidA=101.09, spread=1.09)
+        a.sample(last, self.profile)
+        self.assertIn(("min_lot", "TESTUSDT"), a.forward.open)
+        self.assertNotIn(("profile", "TESTUSDT"), a.forward.open)
+        self.assertEqual(a.counters["min_lot/eligible"], 1)
+
     def test_minimum_lot_has_its_own_confirmation_and_cannot_change_profile_or_ledger(self):
         a = watch.Analysis()
         for ms in (0, 250, 500):

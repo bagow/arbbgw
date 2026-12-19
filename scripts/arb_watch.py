@@ -68,7 +68,7 @@ def target_met(ledger):
             and math.isfinite(ledger["net_usdt"]) and ledger["net_usdt"] > 1e-8)
 
 
-def trial_event(sample, config):
+def trial_event(sample, config, *, confirmation_stage=False):
     """Test a fixed alternative on actual prices, without any real preflight."""
     sp = sample["spread"]
     if not sp.get("structural_verified"):
@@ -91,7 +91,7 @@ def trial_event(sample, config):
         return None, "entry_budget"
     if not event["hard_stop_pass"]:
         return None, "hard_stop"
-    if event["ioc_rejection"]:
+    if event["ioc_rejection"] and not confirmation_stage:
         return None, event["ioc_rejection"]
     if not all(leg in sample and sample[leg].get("received_ms") for leg in ("book_a", "book_b")):
         return None, "missing_clock"
@@ -99,7 +99,7 @@ def trial_event(sample, config):
         not replay.fee_fresh_for_entry(sample.get("fee_" + leg + "_updated_ms"), now, config)
         for leg in "ab"
     )
-    return event, "eligible"
+    return event, event["ioc_rejection"] or "eligible"
 
 
 def check_next_quote(entry, sample, config, first=None):
@@ -588,7 +588,7 @@ class Analysis:
             if quote is not None:
                 model = dict(config, min_entry_spread=0.50, min_structural_deviation=0.10,
                              slippage_percent=min(cap, config["slippage_percent"]))
-                event, reason = trial_event(quote, model)
+                event, reason = trial_event(quote, model, confirmation_stage=True)
                 self.counters[name + "/" + reason] += 1
             if event is not None or self.forward.pending:
                 self.forward.consider(name, row, event, model)
@@ -685,10 +685,12 @@ class Analysis:
         return True
 
     def minimum_lot(self, row, config, rejection):
-        event, reason = replay.evaluate_minimum_lot(row, config)
+        event, reason = replay.evaluate_minimum_lot(row, config, confirmation_stage=True)
         self.counters["min_lot/" + reason] += 1
-        if event is None:
-            return None
+        # Only a presently executable smaller lot belongs in the examples.
+        # Earlier scanner observations can still advance its confirmation.
+        if event is None or event.get("ioc_rejection"):
+            return event
         sp = row["spread"]
         key = sp["pair"], sp["direction"]
         self.lot_trials[key] = dict(
@@ -790,7 +792,7 @@ class Analysis:
             if smaller is not None or self.forward.pending:
                 self.forward.consider("min_lot", row, smaller, config)
         # Keep the alternate model separate even when both accept the same sample.
-        event, reason = trial_event(row, config)
+        event, reason = trial_event(row, config, confirmation_stage=True)
         self.counters["paper/" + reason] += 1
         if not regular:
             self.pairs[(name, "diagnostic_" + reason)] += 1
