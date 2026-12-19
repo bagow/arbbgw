@@ -54,33 +54,54 @@ pub fn cached_info(ctx: &EngineContext, exchange: &str, pair: &str) -> Option<Fu
         .and_then(|info| valid_cached_timestamp(info.value(), now).map(|_| info.value().clone()))
 }
 
-/// Snapshot the small set of fresh, per-contract probes once per scan.
+/// Snapshot recent per-contract probes once per scan.
 /// Do not mix a single fresh leg with the other venue's slower ticker feed.
-#[derive(Default)]
-pub(crate) struct FundingSnapshot(
-    std::collections::HashMap<String, std::collections::HashMap<String, f64>>,
-);
+pub(crate) struct FundingSnapshot {
+    now: i64,
+    rates: std::collections::HashMap<String, std::collections::HashMap<String, FundingInfo>>,
+}
 
 impl FundingSnapshot {
     pub(crate) fn at(ctx: &EngineContext, now: i64) -> Self {
-        let mut rates = Self::default();
+        let mut snapshot = Self { now, rates: Default::default() };
         for row in ctx.funding_rates.iter() {
             let Some((exchange, symbol)) = row.key().split_once(':') else {
                 continue;
             };
             let info = row.value();
-            if valid_cached_timestamp(info, now).is_some()
+            let age = now.saturating_sub(info.fetched_at);
+            let recent_payment = (CACHE_TTL_MS + 1..CAPTURE_SCHEDULE_REFRESH_MS).contains(&age)
+                && capture_window(info.next_ts, info.next_ts, now, 0).is_some();
+            if (valid_cached_timestamp(info, now).is_some() || recent_payment)
                 && info.rate.is_finite() && info.rate.abs() <= 0.1
             {
-                rates.0.entry(symbol.to_owned()).or_default().insert(exchange.to_owned(), info.rate);
+                snapshot.rates.entry(symbol.to_owned()).or_default().insert(exchange.to_owned(), info.clone());
             }
         }
-        rates
+        snapshot
     }
 
     pub(crate) fn pair(&self, pair: &str, a: &str, b: &str) -> Option<(f64, f64)> {
-        let venues = self.0.get(pair)?;
-        Some((*venues.get(a)?, *venues.get(b)?))
+        let venues = self.rates.get(pair)?;
+        let (a, b) = (venues.get(a)?, venues.get(b)?);
+        valid_cached_timestamp(a, self.now)?;
+        valid_cached_timestamp(b, self.now)?;
+        Some((a.rate, b.rate))
+    }
+
+    /// An expired differential can nominate a public refresh only. Never
+    /// return its rates to price discovery or execution.
+    pub(crate) fn expired_watch(&self, pair: &str, a: &str, b: &str) -> Option<(bool, i64, i64)> {
+        let venues = self.rates.get(pair)?;
+        let (a, b) = (venues.get(a)?, venues.get(b)?);
+        if valid_cached_timestamp(a, self.now).is_some()
+            && valid_cached_timestamp(b, self.now).is_some()
+        {
+            return None;
+        }
+        let edge = (a.rate - b.rate) * 100.0;
+        (edge.abs() >= super::scanner_common::FUNDING_CAPTURE_WATCH_EDGE_PCT)
+            .then_some((edge > 0.0, a.next_ts, b.next_ts))
     }
 }
 
@@ -196,16 +217,16 @@ impl ScheduleProbes {
 
     pub fn schedule(
         &mut self,
-        row: &shared::SpreadRow,
+        (pair, a, b): (&str, &str, &str),
         http: &Client,
         ctx: &std::sync::Arc<EngineContext>,
         now: i64,
         recheck: bool,
     ) -> bool {
-        let key = format!("{}:{}:{}", row.pair, row.exchange_a, row.exchange_b);
+        let key = format!("{pair}:{a}:{b}");
         let Some(permit) = self.reserve(key, now, recheck) else { return false; };
         let (http, ctx) = (http.clone(), ctx.clone());
-        let (pair, a, b) = (row.pair.clone(), row.exchange_a.clone(), row.exchange_b.clone());
+        let (pair, a, b) = (pair.to_owned(), a.to_owned(), b.to_owned());
         tokio::spawn(async move {
             let _slot = permit;
             let started = std::time::Instant::now();
@@ -611,6 +632,19 @@ mod tests {
         }
         ctx.funding_rates.insert("kucoin:TUSDT".into(), rate(-0.002, now - CACHE_TTL_MS));
         assert_eq!(snapshot(), Some((0.0002, -0.002)));
+        let expired = || FundingSnapshot::at(&ctx, now).expired_watch("TUSDT", "binance", "kucoin");
+        assert_eq!(expired(), None);
+        ctx.funding_rates.insert("kucoin:TUSDT".into(), rate(-0.002, now - CACHE_TTL_MS - 1));
+        assert_eq!(snapshot(), None);
+        assert_eq!(expired(), Some((true, now + 90_000, now + 90_000)));
+        for bad in [
+            rate(-0.002, now - CAPTURE_SCHEDULE_REFRESH_MS),
+            rate(-0.002, now + 1), rate(f64::NAN, now - CACHE_TTL_MS - 1),
+            rate(0.0001, now - CACHE_TTL_MS - 1),
+        ] {
+            ctx.funding_rates.insert("kucoin:TUSDT".into(), bad);
+            assert_eq!(expired(), None);
+        }
     }
 
     #[test]

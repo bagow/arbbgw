@@ -113,8 +113,17 @@ def summary(db, after_id, profile_id):
                     earliest = number(settlement) - (60_000 if legacy else 0)
                     require(earliest > 0, "funding_schedule")
                     capture_evidence(t, leg, fills[leg], events[leg], earliest, settlement)
+        elif plan.get("funding_settlements_ms") is not None:
+            times = plan["funding_settlements_ms"]
+            require(isinstance(times, list) and len(times) == 2
+                    and all(type(ts) is int and ts > t["entry_time"] for ts in times)
+                    and plan.get("funding_settlement_ms") is None
+                    and min(times) - 60_000 == plan.get("funding_deadline_ms"), "funding_schedule")
+            for leg, settlement in zip("ab", times):
+                if opened[leg]:
+                    capture_evidence(t, leg, fills[leg], events[leg], settlement, settlement)
         elif plan.get("funding_deadline_ms") is not None and all(opened.values()):
-            # EMA plans persist the earlier boundary minus EXIT_BUFFER_MS,
+            # Legacy EMA plans persist the earlier boundary minus EXIT_BUFFER_MS,
             # without identifying the venue. Detect at least an empty ledger
             # when a stalled two-sided close crosses that boundary.
             earliest = number(plan["funding_deadline_ms"]) + 60_000

@@ -26,8 +26,8 @@ pub struct Plan {
     /// EMA plans leave it empty and retain pre-settlement exit semantics.
     #[serde(default)]
     pub funding_settlement_ms: Option<i64>,
-    /// Individual settlement times in leg A, B order. Older capture plans
-    /// persisted only the later boundary in `funding_settlement_ms`.
+    /// Next settlement on each venue, including ordinary EMA entries.
+    /// Legacy EMA has only a deadline and legacy captures only the later settlement.
     #[serde(default)]
     pub funding_settlements_ms: Option<[i64; 2]>,
     /// Rates observed immediately before entry, kept for audit. The ledger

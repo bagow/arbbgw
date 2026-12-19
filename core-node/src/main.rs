@@ -23,7 +23,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::info;
 
 use settings::load_all_settings;
-use spreads::{compute_spreads, discovery_spread_threshold, DISCOVERY_PREWARM_RATIO};
+use spreads::{compute_spreads_with_rechecks, discovery_spread_threshold, DISCOVERY_PREWARM_RATIO};
 use state::{PriceMap, UpdateSignal};
 
 const DIAGNOSTIC_L2_PAIR_LIMIT: usize = 2;
@@ -1080,7 +1080,9 @@ async fn main() -> Result<()> {
                     if real_profiles.iter().any(|profile| profile.is_active) {
                         discovery_ts.spread_threshold = 0.0;
                     }
-                    let observation_spreads = compute_spreads(&t_prices, 0.0, &discovery_ts, &t_e_ctx);
+                    let (observation_spreads, expired_probes) = compute_spreads_with_rechecks(
+                        &t_prices, 0.0, &discovery_ts, &t_e_ctx, &real_profiles,
+                    );
                     let watch_ms = engine::utils::now_ms();
                     let mut ranked = Vec::new();
                     let mut probes = Vec::new();
@@ -1090,7 +1092,8 @@ async fn main() -> Result<()> {
                             row, &real_profiles, &t_e_ctx, ts.default_fee_rate, watch_ms,
                         );
                         if watch.probe && pair_block(&t_e_ctx, &deadlines, &row.pair, watch_ms).is_none() {
-                            probes.push((row, watch.score, watch.recheck));
+                            let route = (row.pair.as_str(), row.exchange_a.as_str(), row.exchange_b.as_str());
+                            probes.push((route, watch.score, watch.recheck));
                         }
                         if watch.near && !watch.prepare && !watch.check_fees_only {
                             fee_filtered += 1;
@@ -1101,8 +1104,14 @@ async fn main() -> Result<()> {
                     }
                     // Give ordinary probes first use of the shared request limit.
                     probes.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.1.total_cmp(&a.1)));
-                    for (row, _, recheck) in &probes {
-                        if t_probes.schedule(row, &t_http, &t_e_ctx, watch_ms, *recheck) {
+                    // Expired signals use only spare public recheck capacity.
+                    for (pair, a, b) in &expired_probes {
+                        if pair_block(&t_e_ctx, &deadlines, pair, watch_ms).is_none() {
+                            probes.push(((pair.as_str(), a.as_str(), b.as_str()), f64::NEG_INFINITY, true));
+                        }
+                    }
+                    for (route, _, recheck) in &probes {
+                        if t_probes.schedule(*route, &t_http, &t_e_ctx, watch_ms, *recheck) {
                             break;
                         }
                     }

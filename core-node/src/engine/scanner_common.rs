@@ -67,6 +67,51 @@ pub fn conservative_funding_credit_pct(edge_pct: f64) -> Option<f64> {
         .then_some(edge_pct * FUNDING_CAPTURE_CREDIT_HAIRCUT)
 }
 
+/// Value the two projected payments at their own entry notionals. Entry prices
+/// are estimates of settlement marks, never evidence of a realized payment.
+/// Use the larger leg for both the minimum profit and the net unwind. Cap the
+/// credit in quote currency at the old rate differential on the smaller leg,
+/// so switching venue order cannot create additional spending capacity.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FundingTerms {
+    pub credit_pct: f64,
+    liquidation_scale: f64,
+}
+
+impl FundingTerms {
+    pub fn at(short_a: bool, rates: (f64, f64), a: f64, b: f64) -> Option<Self> {
+        if ![a, b].iter().all(|v| v.is_finite() && *v > 0.0)
+            || ![rates.0, rates.1].iter().all(|v| v.is_finite() && v.abs() <= 0.1)
+        {
+            return None;
+        }
+        let (short, long, sell, buy) = if short_a {
+            (rates.0, rates.1, a, b)
+        } else {
+            (rates.1, rates.0, b, a)
+        };
+        let raw_pct = (short - long) * 100.0;
+        if raw_pct < FUNDING_CAPTURE_WATCH_EDGE_PCT {
+            return None;
+        }
+        let larger = a.max(b);
+        let cap = raw_pct * (a.min(b) / larger);
+        let projected = (short * (sell / larger) - long * (buy / larger)) * 100.0;
+        Some(Self {
+            credit_pct: conservative_funding_credit_pct(projected.min(cap))?,
+            liquidation_scale: a / larger,
+        })
+    }
+
+    pub fn budget(self, liquidation_pct_a: f64) -> Option<f64> {
+        funding_capture_budget(
+            liquidation_pct_a * self.liquidation_scale,
+            self.credit_pct,
+            FUNDING_CAPTURE_MIN_PROFIT_PCT,
+        )
+    }
+}
+
 /// Remaining IOC movement budget after a synchronized funding payment covers
 /// the loss from immediately unwinding the newly opened position and the
 /// configured minimum profit. This deliberately does not count the visible
@@ -531,6 +576,35 @@ mod tests {
             0.0,
         )
         .is_none());
+    }
+
+    #[test]
+    fn asymmetric_settlement_cost_rejects_the_same_short_in_either_venue_order() {
+        let a = FundingTerms::at(true, (-0.006, -0.00962), 100.4, 100.0).unwrap();
+        let b = FundingTerms::at(false, (-0.00962, -0.006), 100.0, 100.4).unwrap();
+        let loss = initial_liquidation_net_pct(
+            true, 100.4, 100.0, 100.41, 99.99, 0.06, 0.0005, 0.0006,
+        ).unwrap();
+        assert!(funding_capture_budget(loss, 0.2896, 0.05).is_some());
+        assert_eq!(a.credit_pct, b.credit_pct);
+        assert!((a.credit_pct - 0.3596 * 0.8 / 1.004).abs() < 1e-12);
+        assert!(a.budget(loss).is_none());
+        assert!(b.budget(loss * 1.004).is_none());
+        assert!((a.budget(-0.2).unwrap() - b.budget(-0.2 * 1.004).unwrap()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn funding_credit_is_capped_even_when_the_basis_increases_expected_income() {
+        let at_par = FundingTerms::at(true, (0.005, 0.0), 100.0, 100.0).unwrap();
+        let rich = FundingTerms::at(true, (0.005, 0.0), 100.4, 100.0).unwrap();
+        let negative_basis = FundingTerms::at(false, (0.0, 0.005), 100.4, 100.0).unwrap();
+        assert_eq!(at_par.credit_pct, 0.4);
+        assert!((rich.credit_pct * 1.004 - 0.4).abs() < 1e-12);
+        assert!((negative_basis.credit_pct - rich.credit_pct).abs() < 1e-12);
+        assert!(FundingTerms::at(true, (0.005, 0.0), f64::NAN, 1.0).is_none());
+        assert!(FundingTerms::at(true, (0.0, 0.005), 1.0, 1.0).is_none());
+        assert!(FundingTerms::at(true, (0.005, 0.0), 1.0, 0.0).is_none());
+        assert!(FundingTerms::at(true, (0.105, 0.0), 1.0, 1.0).is_none());
     }
 
     #[test]

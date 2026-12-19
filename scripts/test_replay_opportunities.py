@@ -1364,12 +1364,35 @@ class ReplayParityTests(unittest.TestCase):
         for key in ("spec_a", "spec_b"):
             self.sample[key].update(price_tick=0.001, quantity_step=0.1)
 
+    def test_funding_notional_mismatch_cannot_create_credit_by_swapping_venues(self):
+        self.profile.update(notional_usdt=6, min_depth_percent=500, hard_stop_percent=0.4)
+        row = self.sample
+        row.update(funding_a=dict(rate=-0.006, next_ts=200_000),
+                   funding_b=dict(rate=-0.00962, next_ts=200_000))
+        row["spread"].update(bidA=100.40, askA=100.41, spread=0.40)
+        row["book_a"].update(bids=[[100.40, 2]], asks=[[100.41, 2]])
+        reverse = copy.deepcopy(row)
+        for key in ("exchange", "bid", "ask", "vol"):
+            a, b = key + "A", key + "B"
+            reverse["spread"][a], reverse["spread"][b] = row["spread"][b], row["spread"][a]
+        for key in ("spec", "book", "fee", "funding"):
+            a, b = key + "_a", key + "_b"
+            reverse[a], reverse[b] = row[b], row[a]
+        for book in [row, reverse]:
+            self.assertEqual(replay.evaluate_funding(book, self.profile), (None, "funding_liquidation_budget"))
+        row["funding_b"]["rate"] = -0.0105
+        a, b = [replay.evaluate_funding(book, self.profile)[0] for book in [row, reverse]]
+        self.assertAlmostEqual(a["headroom_pct"], b["headroom_pct"])
+        self.assertAlmostEqual(a["ioc_limit_a"], b["ioc_limit_b"])
+        self.assertAlmostEqual(a["ioc_limit_b"], b["ioc_limit_a"])
+
     def test_funding_counts_do_not_credit_projected_payments_to_pnl(self):
         self.funding_snapshot()
         entry, reason = replay.evaluate_funding(self.sample, self.profile)
         self.assertEqual(reason, "eligible")
         self.assertAlmostEqual(entry["initial_stop_net_pct"], -0.298990898)
-        self.assertAlmostEqual(entry["headroom_pct"], 0.027923502)
+        projected = (-0.004731 * 2.527 + 0.00944243 * 2.523) / 2.527 * 100
+        self.assertAlmostEqual(entry["headroom_pct"], projected * 0.8 - 0.298990898 - 0.05)
         report = replay.summarize([self.sample, self.sample], self.profile)
         self.assertEqual(report["funding_capture"]["eligible_samples"], 2)
         self.assertEqual(report["funding_capture"]["distinct_route_settlements"], 1)

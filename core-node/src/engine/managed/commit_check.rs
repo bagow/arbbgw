@@ -14,7 +14,8 @@ pub(super) struct Prepared {
     pub fees: (f64, f64),
     pub spread: f64,
     pub deadline: Option<i64>,
-    pub capture: Option<([i64; 2], (f64, f64))>,
+    pub settlements: Option<[i64; 2]>,
+    pub capture_rates: Option<(f64, f64)>,
 }
 
 pub(super) fn validate(
@@ -27,7 +28,8 @@ pub(super) fn validate(
         fees,
         spread,
         deadline,
-        capture,
+        settlements,
+        capture_rates,
     }: Prepared,
 ) -> Result<(), &'static str> {
     let now = utils::now_ms();
@@ -61,18 +63,18 @@ pub(super) fn validate(
         .ok_or("rejected_commit_funding")?;
     let holding = profile.max_holding_time_ms;
     let valid = if s.funding_capture {
-        capture == Some(([a.next_ts, b.next_ts], (a.rate, b.rate)))
+        capture_rates == Some((a.rate, b.rate))
             && funding_guard::capture_window(a.next_ts, b.next_ts, now, holding)
                 .is_some_and(|(_, exit)| Some(exit) == deadline)
     } else {
-        capture.is_none()
+        capture_rates.is_none()
             && deadline.is_some()
             && funding_guard::deadline(a.next_ts, b.next_ts, now, holding) == deadline
     };
-    if !valid {
+    if !valid || settlements != Some([a.next_ts, b.next_ts]) {
         return Err("rejected_commit_funding");
     }
-    check_books(ctx, s, profile, size_rules, fees, spread, utils::now_ms())?;
+    check_books(ctx, s, profile, size_rules, fees, spread, capture_rates, utils::now_ms())?;
     if ctx.is_killed.load(Ordering::Acquire) {
         return Err("rejected_commit_preflight");
     }
@@ -86,6 +88,7 @@ fn check_books(
     size_rules: EntrySizeRules,
     (fa, fb): (f64, f64),
     prepared_spread: f64,
+    capture_rates: Option<(f64, f64)>,
     now: i64,
 ) -> Result<(), &'static str> {
     let reserve =
@@ -128,12 +131,19 @@ fn check_books(
     // funding credit even if neither entry price has changed.
     for ([pa, pb], movement) in [(vwap, profile.slippage_percent), (limits, 0.0)] {
         let spread = books.spread_at(pa, pb);
+        let funding = if s.funding_capture {
+            Some(capture_rates.and_then(|rates| {
+                scanner_common::FundingTerms::at(s.is_a_higher, rates, pa, pb)
+            }).ok_or("rejected_commit_budget")?)
+        } else {
+            None
+        };
         entry_budget(
             profile,
             spread,
             s.structural_spread,
             scanner_common::directional_ioc_break_even_pct(fa, fb, s.is_a_higher, spread),
-            s.funding_capture.then_some(s.expected_funding_pct),
+            funding,
             books.liquidation_at(pa, pb, fa, fb),
             movement,
         )
@@ -233,6 +243,7 @@ mod tests {
             SIZE_RULES,
             (0.0005, 0.0006),
             signal.spread,
+            signal.funding_capture.then_some((0.005, 0.0)),
             10_100,
         )
     }
@@ -298,7 +309,7 @@ mod tests {
                 ..SIZE_RULES
             };
             assert_eq!(
-                check_books(&ctx, &s, &p, rules, (0.0005, 0.0006), s.spread, 10_100),
+                check_books(&ctx, &s, &p, rules, (0.0005, 0.0006), s.spread, None, 10_100),
                 Err("rejected_commit_specification")
             );
         }
@@ -360,7 +371,7 @@ mod tests {
     fn entry_rechecks_clocks_reserve_and_opposite_prices() {
         let (ctx, s, p) = fixture(true);
         assert_eq!(
-            check_books(&ctx, &s, &p, SIZE_RULES, (0.0005, 0.0006), s.spread, 10_751),
+            check_books(&ctx, &s, &p, SIZE_RULES, (0.0005, 0.0006), s.spread, None, 10_751),
             Err("rejected_commit_depth")
         );
         ctx.l2_books.get_mut("low:TEST").unwrap().received_ms = 9_599;
@@ -385,7 +396,7 @@ mod tests {
         ctx.l2_books.get_mut("low:TEST").unwrap().asks[0].1 = 5.0;
         assert_eq!(evaluate(&ctx, &s, &p), Ok(()));
         assert_eq!(
-            check_books(&ctx, &s, &p, SIZE_RULES, (0.0005, 0.0006), 1.28, 10_100),
+            check_books(&ctx, &s, &p, SIZE_RULES, (0.0005, 0.0006), 1.28, None, 10_100),
             Err("rejected_commit_widening")
         );
     }
@@ -399,6 +410,13 @@ mod tests {
         ctx.l2_books.get_mut("high:TEST").unwrap().bids[0].0 = 100.20;
         ctx.l2_books.get_mut("high:TEST").unwrap().asks[0].0 = 100.21;
         assert_eq!(evaluate(&ctx, &s, &profile), Ok(()));
+        // A stale signal credit cannot substitute for the revalidated pair of rates.
+        for rates in [None, Some((0.002, 0.0)), Some((0.0, 0.005))] {
+            assert_eq!(
+                check_books(&ctx, &s, &profile, SIZE_RULES, (0.0005, 0.0006), s.spread, rates, 10_100),
+                Err("rejected_commit_budget")
+            );
+        }
         // With the stop off this can only be blocked by the funding budget.
         profile.hard_stop_percent = 0.0;
         ctx.l2_books.get_mut("high:TEST").unwrap().asks[0].0 = 100.25;

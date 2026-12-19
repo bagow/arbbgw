@@ -367,7 +367,7 @@ def evaluate_funding(sample, profile):
     edge = (rate_a - rate_b if short_a else rate_b - rate_a) * 100
     if edge < FUNDING_WATCH_EDGE_PCT:
         return None, "funding_edge"
-    event, reason = _price_candidate(sample, profile, funding_credit=edge * FUNDING_HAIRCUT)
+    event, reason = _price_candidate(sample, profile, funding_rates=(rate_a, rate_b))
     if event is not None:
         event["settlement_ms"] = settlement
     return event, reason
@@ -378,7 +378,7 @@ def diagnose_nomination_sample(sample, profile, bypass_volume=False):
     return _price_candidate(sample, profile, diagnostic=True, bypass_volume=bypass_volume)
 
 
-def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, funding_credit=None,
+def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, funding_rates=None,
                      minimum_lot=False):
     spread = sample.get("spread") or {}
     exchange_a, exchange_b = spread.get("exchangeA"), spread.get("exchangeB")
@@ -394,7 +394,7 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
     rejection = book_rejection(book_a, book_b, now_ms, profile["max_book_skew_ms"])
     if rejection:
         return None, rejection
-    funding = funding_credit is not None
+    funding = funding_rates is not None
     if not funding and not diagnostic and not directional_structural_regime_is_stable(spread):
         return None, "structural_regime"
     gross_l1 = spread.get("spread")
@@ -527,12 +527,26 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
             short_a, price_a, price_b, unwind_a[level], unwind_b[level], quantity, fee_a, fee_b
         )
 
+    def capture_budget(price_a, price_b, net_a):
+        # Match FundingTerms::at for each VWAP and rounded IOC pair. Normalize
+        # the two payments and liquidation to the larger entry notional.
+        rate_a, rate_b = funding_rates
+        short, long, sell, buy = ((rate_a, rate_b, price_a, price_b) if short_a
+                                  else (rate_b, rate_a, price_b, price_a))
+        larger = max(price_a, price_b)
+        cap = (short - long) * 100 * (min(price_a, price_b) / larger)
+        projected = (short * (sell / larger) - long * (buy / larger)) * 100
+        credit = min(cap, projected) * FUNDING_HAIRCUT
+        if not math.isfinite(credit) or credit <= 0 or net_a is None:
+            return None
+        return net_a * (price_a / larger) + credit - FUNDING_MIN_PROFIT_PCT
+
     initial_net = liquidation_net(pa, pb, "vwap")
     initial_stop_net = liquidation_net(pa, pb, "worst")
     if funding:
-        if initial_net is None:
+        budget = capture_budget(pa, pb, initial_net)
+        if budget is None:
             return None, "funding_liquidation_budget"
-        budget = initial_net + funding_credit - FUNDING_MIN_PROFIT_PCT
         required = None
     else:
         required = ema_required(fixed_costs)
@@ -600,8 +614,8 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
             limit_stop_net = liquidation_net(limit_a, limit_b, "worst")
             if funding:
                 limit_avg = liquidation_net(limit_a, limit_b, "vwap")
-                if (abs(limit_gross) > basis_limit or limit_avg is None
-                        or limit_avg + funding_credit <= FUNDING_MIN_PROFIT_PCT):
+                remaining = capture_budget(limit_a, limit_b, limit_avg)
+                if abs(limit_gross) > basis_limit or remaining is None or remaining <= 0:
                     limit_rejection = "ioc_funding_budget"
             else:
                 # Each tighter pair of rounded caps changes the short notional.

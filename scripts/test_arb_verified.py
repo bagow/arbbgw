@@ -40,8 +40,9 @@ class VerifiedTest(unittest.TestCase):
               price if qty_a else None, 102 if qty_b else None, qty_a, qty_b, qty_a, qty_b,
               a, b, fee_a, fee_b, a - fee_a - funding_a, b - fee_b - funding_b,
               a + b, fee_a + fee_b, funding_a + funding_b, net))
-        plan = {"signal": {"funding_capture": capture}, "funding_settlement_ms": 2000,
-                "funding_settlements_ms": [1900, 2000], "settings": {"key": "PRIVATE_KEY"}}
+        plan = {"signal": {"funding_capture": capture}, "settings": {"key": "PRIVATE_KEY"}}
+        if capture:
+            plan.update(funding_settlement_ms=2000, funding_settlements_ms=[1900, 2000])
         self.db.execute("INSERT INTO execution_plans VALUES (?,?)", (ident, json.dumps(plan)))
         if capture:
             self.db.executemany("INSERT INTO funding_events VALUES (?,?,?,?)", [
@@ -184,7 +185,9 @@ class VerifiedTest(unittest.TestCase):
 
     def test_zero_funding_requires_receipts_for_capture(self):
         self.add_trade()
-        self.db.execute("UPDATE execution_plans SET plan=json_set(plan,'$.signal.funding_capture',1)")
+        self.db.execute("""UPDATE execution_plans SET plan=json_set(plan,
+            '$.signal.funding_capture',1,'$.funding_settlement_ms',2000,
+            '$.funding_settlements_ms',json_array(1900,2000))""")
         self.assertFalse(self.report()["clean"])
         self.db.executemany("INSERT INTO funding_events VALUES (2050,?,2000,0)", [
             ("gate",), ("binance",)])
@@ -236,6 +239,30 @@ class VerifiedTest(unittest.TestCase):
         self.db.execute("UPDATE execution_orders SET request=replace(request,'FOOUSDT','OTHERUSDT') "
                         "WHERE trade_id=2051")
         self.assertEqual(self.report()["wins"], 2)
+
+    def test_delayed_ema_exit_requires_receipts_on_each_exposed_venue(self):
+        self.add_trade()
+        self.db.execute("UPDATE trades SET exit_time=64000")
+        self.db.execute("""UPDATE execution_plans SET plan=json_set(plan,
+            '$.funding_deadline_ms',3000,'$.funding_settlements_ms',json_array(63000,63000))""")
+        self.db.execute("UPDATE execution_orders SET created_ms=63100 WHERE created_ms>2000")
+        self.db.execute("""
+            INSERT INTO execution_observations
+            SELECT client_id,created_ms+100,observation FROM execution_orders
+        """)
+        self.db.execute("INSERT INTO funding_events VALUES (2050,'gate',63000,0)")
+        self.assertEqual(self.report()["trades"][0]["issue"], "missing_settlement_b")
+        self.db.execute("INSERT INTO funding_events VALUES (2050,'binance',73000,0.07)")
+        self.db.execute("UPDATE trades SET funding_cost=.07,pnl=pnl-.07,net_pnl_b=net_pnl_b-.07")
+        self.assertTrue(self.report()["clean"])
+        self.assertAlmostEqual(self.report()["net_usdt"], 1.88)
+        self.db.execute("UPDATE execution_plans SET plan=json_set(plan,'$.funding_settlements_ms[1]',3600000)")
+        self.assertEqual(self.report()["trades"][0]["issue"], "funding_time")
+        self.db.execute("DELETE FROM funding_events WHERE exchange='binance'")
+        self.db.execute("UPDATE trades SET funding_cost=0,pnl=pnl+.07,net_pnl_b=net_pnl_b+.07")
+        self.assertTrue(self.report()["clean"])
+        self.db.execute("UPDATE execution_plans SET plan=json_set(plan,'$.funding_deadline_ms',5000)")
+        self.assertEqual(self.report()["trades"][0]["issue"], "funding_schedule")
 
     def test_ema_delayed_close_and_redaction(self):
         self.add_trade()

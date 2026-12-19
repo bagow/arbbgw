@@ -1,7 +1,7 @@
 //! Reconcile only owned orders and identified funding ledger entries. No time-window fill sums.
 use super::{
     exchanges::get_connector,
-    funding_guard::CAPTURE_MAX_SETTLEMENT_SKEW_MS,
+    funding_guard::{CAPTURE_MAX_SETTLEMENT_SKEW_MS, EXIT_BUFFER_MS},
     journal::{aggregate, FillBounds, Journal, JournalOrder, ManagedTrade},
     orders::FundingEvent,
     real::ExchangeKeys,
@@ -46,7 +46,7 @@ impl FundingWindow {
                 event.time_ms.abs_diff(settlement) <= FUNDING_EVENT_TIME_TOLERANCE_MS as u64
             }) {
                 anyhow::bail!(
-                    "Funding capture ledger for leg {leg} ({exchange}) is not visible yet"
+                    "Funding ledger for leg {leg} ({exchange}) is not visible yet"
                 );
             }
         }
@@ -63,25 +63,35 @@ fn capture_window(
     end_ms: i64,
     now_ms: i64,
 ) -> anyhow::Result<FundingWindow> {
-    let latest = t
-        .plan
-        .funding_settlement_ms
-        .ok_or_else(|| anyhow::anyhow!("Funding capture has no durable settlement"))?;
-    let (earliest, settlement) = match t.plan.funding_settlements_ms {
-        Some(times) => {
-            anyhow::ensure!(
-                times[0].max(times[1]) == latest
-                    && times[0].abs_diff(times[1]) <= CAPTURE_MAX_SETTLEMENT_SKEW_MS as u64,
-                "Inconsistent funding settlement times"
-            );
-            (times[index], times[index])
+    let (earliest, settlement) = if t.plan.signal.funding_capture {
+        let latest = t
+            .plan
+            .funding_settlement_ms
+            .ok_or_else(|| anyhow::anyhow!("Funding capture has no durable settlement"))?;
+        match t.plan.funding_settlements_ms {
+            Some(times) => {
+                anyhow::ensure!(
+                    times[0].max(times[1]) == latest
+                        && times[0].abs_diff(times[1]) <= CAPTURE_MAX_SETTLEMENT_SKEW_MS as u64,
+                    "Inconsistent funding settlement times"
+                );
+                (times[index], times[index])
+            }
+            // Older plans only saved the later of two synchronized settlements.
+            None => (latest.saturating_sub(CAPTURE_MAX_SETTLEMENT_SKEW_MS), latest),
         }
-        // Older plans only saved the later of two synchronized settlements.
-        // Conservatively require a receipt anywhere in the ambiguous interval.
-        None => (
-            latest.saturating_sub(CAPTURE_MAX_SETTLEMENT_SKEW_MS),
-            latest,
-        ),
+    } else {
+        // EMA is supposed to close before either payment. A delayed or partial
+        // close can cross one or both independent settlement clocks.
+        let times = t.plan.funding_settlements_ms
+            .ok_or_else(|| anyhow::anyhow!("Missing EMA funding schedule"))?;
+        let first = times[0].min(times[1]);
+        anyhow::ensure!(
+            first > t.created_ms && t.plan.funding_settlement_ms.is_none()
+                && first.checked_sub(EXIT_BUFFER_MS) == t.plan.funding_deadline_ms,
+            "Inconsistent EMA funding schedule"
+        );
+        (times[index], times[index])
     };
     anyhow::ensure!(earliest > 0, "Invalid funding settlement timestamp");
 
@@ -261,7 +271,7 @@ async fn project_for_settlement(
     // Persist the confirmed commissions even if a venue is unavailable or
     // has yet to publish its funding ledger. Net PnL stays pending until settle.
     j.project(t, &orders, true).await?;
-    let timing = if t.plan.signal.funding_capture {
+    let timing = if t.plan.signal.funding_capture || t.plan.funding_settlements_ms.is_some() {
         Some(j.funding_bounds(t.id, end).await?)
     } else {
         None
@@ -610,6 +620,33 @@ mod tests {
         let window = capture_window(&trade, 1, &orders, &bounds, None, end, 2_100_000).unwrap();
         assert_eq!(window.to, end);
         assert!(window.require_evidence("B", "kucoin", &[]).is_err());
+    }
+
+    #[test]
+    fn late_ema_close_checks_only_crossed_venues_and_waits_for_each_posting() {
+        let mut trade = capture_trade();
+        trade.plan.signal.funding_capture = false;
+        trade.plan.funding_settlement_ms = None;
+        trade.plan.funding_deadline_ms = Some(2_000_000 - EXIT_BUFFER_MS);
+        let end = 2_002_000;
+        for times in [[2_000_000, 2_000_000], [2_000_000, 5_600_000], [5_600_000, 2_000_000]] {
+            trade.plan.funding_settlements_ms = Some(times);
+            for (index, leg) in ["A", "B"].into_iter().enumerate() {
+                let (orders, bounds) = fills(leg, end - 100, end);
+                let ex = &orders[0].exchange;
+                let window = capture_window(&trade, index, &orders, &bounds, None, end, 2_120_000).unwrap();
+                let crossed = times[index] <= end;
+                assert_eq!(window.require_evidence(leg, ex, &[]).is_err(), crossed);
+                assert_eq!(window.to, if crossed { 2_090_000 } else { end });
+                assert_eq!(
+                    window.require_evidence(leg, ex, &[event("late", 2_010_000, 0.1)]).is_ok(),
+                    crossed
+                );
+            }
+        }
+        let (orders, bounds) = fills("A", end - 100, end);
+        trade.plan.funding_deadline_ms = Some(2_000_000);
+        assert!(capture_window(&trade, 0, &orders, &bounds, None, end, 2_120_000).is_err());
     }
 
     #[test]

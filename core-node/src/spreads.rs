@@ -354,14 +354,24 @@ fn snapshot_prices(price_map: &PriceMap) -> Vec<(String, VenueSnapshot)> {
         .collect()
 }
 
-/// Compute spread opportunities from PriceMap.
-/// Called directly by the engine loop — zero serialization/HTTP overhead.
+#[cfg(test)]
 pub fn compute_spreads(
     price_map: &PriceMap,
     min_vol_m: f64,
     ts: &TechnicalSettings,
     ctx: &EngineContext,
 ) -> Vec<SpreadRow> {
+    compute_spreads_with_rechecks(price_map, min_vol_m, ts, ctx, &[]).0
+}
+
+/// Keep public-only clock rechecks separate from scanner, UI and shadow rows.
+pub fn compute_spreads_with_rechecks(
+    price_map: &PriceMap,
+    min_vol_m: f64,
+    ts: &TechnicalSettings,
+    ctx: &EngineContext,
+    profiles: &[TradingSettings],
+) -> (Vec<SpreadRow>, Vec<(String, String, String)>) {
     use std::sync::atomic::{AtomicI64, Ordering};
     static LAST_DIAG: AtomicI64 = AtomicI64::new(0);
 
@@ -376,6 +386,7 @@ pub fn compute_spreads(
     let now_ms = (now_f64 * 1000.0) as i64;
 
     let funding = crate::engine::funding_guard::FundingSnapshot::at(ctx, now_ms);
+    let mut rechecks = Vec::new();
 
     // Diagnostic logging — throttled to once per 30s
     let last_d = LAST_DIAG.load(Ordering::Relaxed);
@@ -528,9 +539,32 @@ pub fn compute_spreads(
                 let price_a_first = a_over_b >= b_over_a;
                 // Resolve the direction before dropping the reverse price row.
                 // A later scanner check cannot recover a discarded funding route.
-                let (funding_a, funding_b) = funding.pair(sym, name_a, name_b)
-                    .unwrap_or((data_a.funding_rate, data_b.funding_rate));
+                let cached = funding.pair(sym, name_a, name_b);
+                let (funding_a, funding_b) = cached.unwrap_or((data_a.funding_rate, data_b.funding_rate));
                 let funding_a_first = funding_direction(funding_a, funding_b);
+
+                // A material ticker differential already has a normal probe.
+                // Otherwise keep the last matching schedule eligible for an
+                // idle public slot even if neither price direction is emitted.
+                if cached.is_none() && funding_a_first.is_none() {
+                    if let Some((short_a, next_a, next_b)) = funding.expired_watch(sym, name_a, name_b) {
+                        let basis = (if short_a { a_over_b } else { b_over_a }).abs();
+                        if basis <= crate::engine::scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT
+                            && basis <= ts.spread_max && profiles.iter().any(|p| {
+                                p.is_active && p.strategy_type == "ema"
+                                    && !p.disabled_exchanges.contains(name_a)
+                                    && !p.disabled_exchanges.contains(name_b)
+                                    && basis <= p.max_entry_spread
+                                    && data_a.vol.min(data_b.vol) >= p.min_volume_millions * 1_000_000.0
+                                    && crate::engine::funding_guard::capture_window(
+                                        next_a, next_b, now_ms, p.max_holding_time_ms,
+                                    ).is_some()
+                            })
+                        {
+                            rechecks.push((sym.clone(), name_a.clone(), name_b.clone()));
+                        }
+                    }
+                }
 
                 // ── STRUCTURAL SPREAD (MID-PRICE PREMIUM EMA) ──
                 let is_a_first = name_a < name_b;
@@ -719,7 +753,7 @@ pub fn compute_spreads(
             .partial_cmp(&a.spread)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    rows
+    (rows, rechecks)
 }
 
 /// Pre-seed the STRUCTURAL_EMA from historical canonical premiums.
@@ -1145,10 +1179,40 @@ mod quality_tests {
             assert_eq!(rates, (0.0, 0.005));
         }
         assert!(rows.iter().any(|r| r.direction == "kucoin>binance"));
-        set("binance", 0.0, now - 60_000);
+        set("binance", 0.0, now - 30_001);
         assert_eq!(compute_spreads(&prices, 0.0, &ts, &ctx).len(), 1);
+        // Re-run discovery with an expired leg: the UI sees only the
+        // original ticker rates, the missed direction can only be probed.
+        let profile = TradingSettings {
+            is_active: true, min_volume_millions: 0.5, max_holding_time_ms: 600_000,
+            ..Default::default()
+        };
+        let discover = |quotes: &PriceMap, profile: &TradingSettings| {
+            compute_spreads_with_rechecks(quotes, 0.0, &ts, &ctx, std::slice::from_ref(profile))
+        };
+        let (rows, probes) = discover(&prices, &profile);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.direction, "binance>kucoin");
+        assert_eq!(row.funding_a + row.funding_b, 0.0008);
+        assert_eq!(probes, vec![(pair.to_string(), row.exchange_a.clone(), row.exchange_b.clone())]);
+        let short = TradingSettings { max_holding_time_ms: 100_000, ..profile.clone() };
+        let thin = TradingSettings { min_volume_millions: 3.0, ..profile.clone() };
+        let blocked = TradingSettings { disabled_exchanges: vec!["kucoin".into()], ..profile.clone() };
+        for excluded in [short, thin, blocked] {
+            assert!(discover(&prices, &excluded).1.is_empty());
+        }
+        let hidden = TechnicalSettings { spread_threshold: 0.5, ..ts.clone() };
+        let (rows, probes) = compute_spreads_with_rechecks(
+            &prices, 0.0, &hidden, &ctx, std::slice::from_ref(&profile),
+        );
+        assert!(rows.is_empty());
+        assert_eq!(probes.len(), 1);
         let outdated = market(0.0, 0.005);
+        // A material ticker already has the ordinary public probe.
+        assert!(discover(&outdated, &profile).1.is_empty());
         set("binance", 0.0049, now);
+        assert!(discover(&prices, &profile).1.is_empty());
         let rows = compute_spreads(&outdated, 0.0, &ts, &ctx);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].direction, "binance>kucoin");

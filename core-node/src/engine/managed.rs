@@ -237,7 +237,7 @@ fn entry_budget(
     gross: f64,
     structural_spread: f64,
     break_even_pct: f64,
-    funding_credit: Option<f64>,
+    funding: Option<super::scanner_common::FundingTerms>,
     liquidation: Option<super::scanner::Liquidation>,
     movement_per_leg: f64,
 ) -> Result<f64, &'static str> {
@@ -252,15 +252,14 @@ fn entry_budget(
     }) {
         return Err("rejected_hard_stop_l2");
     }
-    if let Some(credit) = funding_credit {
+    if let Some(terms) = funding {
         if !gross.is_finite()
             || gross.abs() > profile.max_entry_spread.min(risk::FUNDING_CAPTURE_MAX_BASIS_PCT)
         {
             return Err("rejected_funding_basis");
         }
-        liquidation.and_then(|net| risk::funding_capture_budget(
-            net.average, credit, risk::FUNDING_CAPTURE_MIN_PROFIT_PCT,
-        )).ok_or("rejected_funding_liquidation_budget")
+        liquidation.and_then(|net| terms.budget(net.average))
+            .ok_or("rejected_funding_liquidation_budget")
     } else {
         risk::entry_execution_budget(
             gross, profile.min_entry_spread, profile.max_entry_spread,
@@ -1220,7 +1219,6 @@ async fn enter(
             funding_settlements_ms,
             funding_rate_a,
             funding_rate_b,
-            live_funding_edge_pct,
         ) = if s.funding_capture {
                 let Some((info_a, info_b)) = super::funding_guard::cached_info(
                     ctx,
@@ -1236,25 +1234,17 @@ async fn enter(
                     record_entry_decision(ctx, "rejected_funding_cache");
                     continue;
                 };
-                let Some(raw_edge) = super::scanner_common::directional_funding_edge_pct(
+                if !super::scanner_common::directional_funding_edge_pct(
                     &s.exchange_a,
                     &s.direction,
                     info_a.rate,
                     info_b.rate,
                 )
-                .filter(|edge| {
-                    *edge >= super::scanner_common::FUNDING_CAPTURE_WATCH_EDGE_PCT
-                })
-                else {
+                .is_some_and(|edge| edge >= super::scanner_common::FUNDING_CAPTURE_WATCH_EDGE_PCT)
+                {
                     record_entry_decision(ctx, "rejected_funding_edge");
                     continue;
-                };
-                let Some(edge) =
-                    super::scanner_common::conservative_funding_credit_pct(raw_edge)
-                else {
-                    record_entry_decision(ctx, "rejected_funding_edge");
-                    continue;
-                };
+                }
                 let Some((settlement, exit)) = super::funding_guard::capture_window(
                     info_a.next_ts,
                     info_b.next_ts,
@@ -1270,21 +1260,21 @@ async fn enter(
                     Some([info_a.next_ts, info_b.next_ts]),
                     Some(info_a.rate),
                     Some(info_b.rate),
-                    edge,
                 )
             } else {
-                let deadline = super::funding_guard::cached_next(ctx, &s.exchange_a, &s.pair)
+                let Some((a, b)) = super::funding_guard::cached_next(ctx, &s.exchange_a, &s.pair)
                     .zip(super::funding_guard::cached_next(ctx, &s.exchange_b, &s.pair))
-                    .and_then(|(a, b)| {
-                        super::funding_guard::deadline(a, b, now_ms(), p.max_holding_time_ms)
-                    });
+                else {
+                    record_entry_decision(ctx, "rejected_funding_cache");
+                    continue;
+                };
+                let deadline = super::funding_guard::deadline(a, b, now_ms(), p.max_holding_time_ms);
                 if deadline.is_none() {
                     record_entry_decision(ctx, "rejected_funding_cache");
                     continue;
                 }
-                (deadline, None, None, None, None, 0.0)
+                (deadline, None, Some([a, b]), None, None)
             };
-        s.expected_funding_pct = live_funding_edge_pct;
         let now = now_ms();
         if s.target_qty_a != s.target_qty_b
             || !ticker_is_fresh(prices, &s.exchange_a, &s.pair, now)
@@ -1340,11 +1330,20 @@ async fn enter(
         let break_even = |spread| super::scanner_common::directional_ioc_break_even_pct(
             fee_a, fee_b, s.is_a_higher, spread,
         );
+        let funding_at = |a, b| {
+            if !s.funding_capture {
+                return Ok(None);
+            }
+            funding_rate_a.zip(funding_rate_b)
+                .and_then(|rates| super::scanner_common::FundingTerms::at(s.is_a_higher, rates, a, b))
+                .map(Some)
+                .ok_or("rejected_funding_edge")
+        };
         let check_budget = |a, b, movement| {
             let spread = books.spread_at(a, b);
             entry_budget(
                 &p, spread, s.structural_spread, break_even(spread),
-                s.funding_capture.then_some(live_funding_edge_pct),
+                funding_at(a, b)?,
                 books.liquidation_at(a, b, fee_a, fee_b), movement,
             )
         };
@@ -1406,6 +1405,13 @@ async fn enter(
             record_entry_decision(ctx, "rejected_live_margin");
             continue;
         }
+        // Both prices have passed the same terms check in fit_entry_limits.
+        // Persist the funding estimate on those limits for subsequent audit.
+        let Ok(terms) = funding_at(limit_a, limit_b) else {
+            record_entry_decision(ctx, "rejected_funding_edge");
+            continue;
+        };
+        s.expected_funding_pct = terms.map_or(0.0, |terms| terms.credit_pct);
         // Persist the cost estimate for the actual pair of approved IOC limits.
         s.break_even_pct = break_even(books.spread_at(limit_a, limit_b));
         s.limit_price_a = limit_a;
@@ -1453,7 +1459,8 @@ async fn enter(
             fees: (fee_a, fee_b),
             spread: gross,
             deadline: funding_deadline_ms,
-            capture: funding_settlements_ms.zip(funding_rate_a.zip(funding_rate_b)),
+            settlements: funding_settlements_ms,
+            capture_rates: funding_rate_a.zip(funding_rate_b),
         };
         let check_started = std::time::Instant::now();
         let reservation = j.reserve_and_claim_entry(
@@ -2357,7 +2364,8 @@ mod transport_tests {
             ..Default::default()
         };
         let check = |worst, movement| entry_budget(
-            &profile, 0.15, 0.0, 0.30, Some(0.3769144),
+            &profile, 0.15, 0.0, 0.30,
+            super::super::scanner_common::FundingTerms::at(true, (0.00471143, 0.0), 1.0, 1.0),
             Some(super::super::scanner::Liquidation { average: -0.25, worst }), movement,
         );
         assert!(check(-0.26, 0.05).is_ok());

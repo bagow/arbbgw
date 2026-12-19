@@ -272,7 +272,7 @@ fn funding_capture_context(
     profile: &TradingSettings,
     e_ctx: &EngineContext,
     now_ms: i64,
-) -> Option<(f64, i64, i64)> {
+) -> Option<((f64, f64), i64, i64)> {
     if profile.strategy_type != "ema"
         || !row.spread.is_finite()
         || row.spread.abs()
@@ -293,14 +293,13 @@ fn funding_capture_context(
     if raw_edge < crate::engine::scanner_common::FUNDING_CAPTURE_WATCH_EDGE_PCT {
         return None;
     }
-    let edge = crate::engine::scanner_common::conservative_funding_credit_pct(raw_edge)?;
     let (settlement, exit) = crate::engine::funding_guard::capture_window(
         info_a.next_ts,
         info_b.next_ts,
         now_ms,
         profile.max_holding_time_ms,
     )?;
-    Some((edge, settlement, exit))
+    Some(((info_a.rate, info_b.rate), settlement, exit))
 }
 
 /// Core logic of token analysis: translates bare `SpreadRow` into ready-to-execute `TradeSignal`.
@@ -748,19 +747,13 @@ pub fn generate_signals(
             }
             let liquidation = books.liquidation_at(entry_a, entry_b, fee_a, fee_b);
             let initial_net_pct = liquidation.map(|value| value.average);
-            let minimum_capture_profit =
-                crate::engine::scanner_common::FUNDING_CAPTURE_MIN_PROFIT_PCT;
             let basis_ok = executable_spread.is_finite() && executable_spread.abs()
                 <= profile.max_entry_spread.min(super::scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT);
-            let funding_budget = capture_context.filter(|_| basis_ok).and_then(|(edge, _, _)| {
-                initial_net_pct.and_then(|initial| {
-                    crate::engine::scanner_common::funding_capture_budget(
-                        initial,
-                        edge,
-                        minimum_capture_profit,
-                    )
-                    .map(|budget| (edge, budget))
-                })
+            let funding_budget = capture_context.filter(|_| basis_ok).and_then(|(rates, _, _)| {
+                let terms = super::scanner_common::FundingTerms::at(
+                    is_a_higher, rates, entry_a, entry_b,
+                )?;
+                Some((terms.credit_pct, terms.budget(initial_net_pct?)?))
             });
             let ema_budget = ema_structural_reserve.and_then(|reserve| {
                 crate::engine::scanner_common::entry_execution_budget(
@@ -789,7 +782,7 @@ pub fn generate_signals(
                 }
                 if let Some(p) = &diag_prefix {
                     tracing::info!(
-                        "{} -> neither L2 EMA budget nor funding-covered immediate liquidation passed (L2 {:.4}%, initial_net={:?}%, funding={:?}%)",
+                        "{} -> neither L2 EMA budget nor funding-covered immediate liquidation passed (L2 {:.4}%, initial_net={:?}%, funding_rates={:?})",
                         p,
                         executable_spread,
                         initial_net_pct.map(|value| (value * 10_000.0).round() / 10_000.0),
@@ -1162,9 +1155,9 @@ mod l2_gate_tests {
             structural_verified: false,
             spread_sigma_pct: 0.0,
         };
-        let (credit, settlement, exit) =
+        let (rates, settlement, exit) =
             funding_capture_context(&row, &profile, &ctx, now).unwrap();
-        assert!((credit - 0.4).abs() < 1e-12);
+        assert_eq!(rates, (0.005, 0.0));
         assert_eq!(settlement, now + 300_000);
         assert_eq!(exit, now + 330_000);
 
