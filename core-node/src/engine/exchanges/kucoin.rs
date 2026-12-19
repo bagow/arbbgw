@@ -688,7 +688,10 @@ fn managed_kucoin_ws_observation(
     let observation = OrderObservation {
         order_id: Some(order_id.to_string()),
         state: OrderState::Filled,
-        filled_quantity: request.quantity,
+        // Use the same representation as REST dealSize * multiplier. A
+        // residual request derived by subtraction may differ by one ULP,
+        // moving the journal's first exact-size observation to fee settlement.
+        filled_quantity: contracts as f64 * request.multiplier,
         average_price: Some(average_price),
         // The private match stream identifies the fee type but does not prove
         // the complete USDT charge. Reserve until the order ledger confirms it.
@@ -976,6 +979,32 @@ mod managed_ws_tests {
     }
 
     #[test]
+    fn residual_fill_quantity_matches_later_rest_fee_lookup_exactly() {
+        let mut r = request();
+        r.multiplier = 0.1;
+        r.reduce_only = true;
+        r.quantity = 3.0 * r.multiplier - r.multiplier;
+        let mut state = KucoinOrderState::default();
+        state.record(&matched("t1", 2, "0.12"));
+        state.record(&filled(2));
+        let ws = managed_kucoin_ws_observation("order-1", &state, &r);
+        let rest = parse_managed_kucoin(
+            &json!({
+                "symbol": "NILUSDTM", "id": "order-1", "clientOid": "managed-test",
+                "isActive": false, "dealSize": "2", "dealValue": "0.024",
+                "feeCurrency": "USDT", "fee": "0.0000144"
+            }),
+            &r,
+        )
+        .unwrap();
+        assert_ne!(r.quantity, rest.filled_quantity);
+        assert_eq!(ws.state, OrderState::Filled);
+        assert_eq!(ws.filled_quantity, rest.filled_quantity);
+        assert_eq!(ws.fee, None);
+        assert!(rest.fee.is_some());
+    }
+
+    #[test]
     fn contract_rounding_accepts_binary_noise_but_never_a_missing_contract() {
         let mut r = request();
         r.multiplier = 0.1;
@@ -985,7 +1014,8 @@ mod managed_ws_tests {
         state.record(&filled(3));
         let o = managed_kucoin_ws_observation("order-1", &state, &r);
         assert_eq!(o.state, OrderState::Filled);
-        assert_eq!(o.filled_quantity, r.quantity);
+        assert_eq!(o.filled_quantity, 3.0 * r.multiplier);
+        assert!((o.filled_quantity - r.quantity).abs() < 1e-12);
 
         r.multiplier = 1.0;
         r.quantity = 1_000_000_000.0;
