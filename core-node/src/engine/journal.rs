@@ -492,7 +492,10 @@ impl Journal {
                 Ok(())
             };
 
-            let tx = c.transaction()?;
+            // Acquire the writer before reading. A concurrent manual close
+            // can otherwise commit between SELECT and UPDATE in WAL mode
+            // and invalidate the read snapshot (SQLITE_BUSY_SNAPSHOT).
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             receipt(&tx)?;
             let Some(detail) = submission else {
                 tx.commit()?;
@@ -520,7 +523,7 @@ impl Journal {
                 // An audit failure must not erase a known fill or a definite
                 // rejection. Re-read under the original identity and clock,
                 // save only the receipt, and still fail the dispatch.
-                let recovery = c.transaction()?;
+                let recovery = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 receipt(&recovery)?;
                 recovery.commit()?;
                 return Err(error);
