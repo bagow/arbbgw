@@ -340,6 +340,13 @@ fn fee_covers_window(stamp: i64, now: i64, required_ms: i64) -> bool {
         && now - stamp <= FEE_TTL_MS - required_ms
 }
 
+// Only a full preflight with a reserved retry window needs this lead.
+// Reuse the original fee deadline for admission, including during refresh.
+fn preflight_fee_coverage_ms(entry_ms: i64, now: i64, retry_at: i64) -> i64 {
+    let wait = retry_at.saturating_sub(now).clamp(0, CANDIDATE_PREWARM_RETRY_MS);
+    entry_ms.saturating_add(wait)
+}
+
 async fn actual_taker_fee(
     connector: &dyn ExchangeConnector,
     exchange: &str,
@@ -774,8 +781,9 @@ pub fn prewarm_candidate(
         return false;
     }
     let lane = CANDIDATE_PREWARM.get_or_init(Mutex::default);
+    let reserved_at = now_ms();
     let slot = match reserve_candidate(
-        lane, exchange_a, exchange_b, pair, leverage, fees_only, now_ms(),
+        lane, exchange_a, exchange_b, pair, leverage, fees_only, reserved_at,
     ) {
         PrewarmDecision::Next => return false,
         PrewarmDecision::Busy => return true,
@@ -797,6 +805,10 @@ pub fn prewarm_candidate(
                 a.and(b).map(|_| ())
             }
             (Some(ca), Some(cb)) => {
+                // If a cached leg expires while retries are suppressed, the
+                // other requests can succeed yet the pair becomes unusable.
+                let retry_at = reserved_at.saturating_add(CANDIDATE_PREWARM_RETRY_MS);
+                let coverage = preflight_fee_coverage_ms(coverage, now_ms(), retry_at);
                 let (
                     fee_a,
                     fee_b,
@@ -827,8 +839,8 @@ pub fn prewarm_candidate(
                         &keys,
                         &ctx,
                     ),
-                    super::funding_guard::next(&http, &exchange_a, &pair, &ctx),
-                    super::funding_guard::next(&http, &exchange_b, &pair, &ctx),
+                    super::funding_guard::prewarm_next(&http, &exchange_a, &pair, &ctx, retry_at),
+                    super::funding_guard::prewarm_next(&http, &exchange_b, &pair, &ctx, retry_at),
                     refresh_open_orders_clear(
                         ca.as_ref(),
                         &exchange_a,
@@ -2184,6 +2196,31 @@ mod transport_tests {
             assert_eq!(entry_fee_coverage_ms(holding), FEE_TTL_MS / 2);
             assert!(fee_covers_window(now, now, entry_fee_coverage_ms(holding)));
         }
+    }
+
+    #[test]
+    fn reserved_preflight_refreshes_fees_expiring_before_the_retry() {
+        let now = 5_000_000;
+        let retry_at = now + CANDIDATE_PREWARM_RETRY_MS;
+        let entry = entry_fee_coverage_ms(600_000);
+        let preflight = preflight_fee_coverage_ms(entry, now, retry_at);
+        let stamp_a = now - FEE_TTL_MS + entry - 1;
+        let stamp_b = stamp_a + 19;
+        assert!(!fee_covers_window(stamp_a, now, entry));
+        assert!(fee_covers_window(stamp_b, now, entry));
+        assert!(!fee_covers_window(stamp_b, now + 19, entry));
+        // Both are renewed in one slot. An entry still uses the original TTL.
+        for stamp in [stamp_a, stamp_b] {
+            assert!(!fee_covers_window(stamp, now, preflight));
+        }
+        let boundary = retry_at - FEE_TTL_MS + entry;
+        for at in [now, now + 4_999, retry_at] {
+            let required = preflight_fee_coverage_ms(entry, at, retry_at);
+            assert!(fee_covers_window(boundary, at, required));
+            assert!(!fee_covers_window(boundary - 1, at, required));
+        }
+        assert_eq!(preflight_fee_coverage_ms(entry, retry_at + 1, retry_at), entry);
+        assert_eq!(preflight_fee_coverage_ms(entry, now - 1, retry_at), preflight);
     }
 
     #[test]

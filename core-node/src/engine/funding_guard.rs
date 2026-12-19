@@ -176,7 +176,7 @@ pub fn capture_watch(
     CaptureWatch::Near
 }
 
-// A recheck cannot retry for a full TTL. If next() reuses a leg that
+// A recheck cannot retry for a full TTL. If it reuses a leg that
 // expires during the other request, successive probes can alternate legs
 // without ever making both rates available to the scanner.
 fn defer_public_recheck(ctx: &EngineContext, pair: &str, a: &str, b: &str, now: i64) -> bool {
@@ -551,16 +551,27 @@ fn store_fetched(
     Ok(timestamp)
 }
 
-/// Return an authoritative recent funding boundary. Funding schedules are public
-/// and stable for hours, but a short TTL keeps settlement changes fail-closed
-/// while allowing candidate prewarming to remove this request from the entry path.
-pub async fn next(
+fn prewarm_refresh_stamp(info: &FundingInfo, now: i64, retry_at: i64) -> Option<i64> {
+    valid_cached_timestamp(info, now)?;
+    // The final millisecond of the TTL is usable. A nearby settlement
+    // alone does not warrant a refresh.
+    (info.fetched_at.saturating_add(CACHE_TTL_MS) < retry_at).then_some(info.fetched_at)
+}
+
+/// A full preflight already owns this slot. Refresh an expiring observation
+/// before the route's retry delay can strand a confirmed candidate.
+pub(super) async fn prewarm_next(
     http: &Client,
     exchange: &str,
     pair: &str,
     ctx: &EngineContext,
+    retry_at: i64,
 ) -> Result<i64, FundingError> {
-    next_with_refresh(http, exchange, pair, ctx, None).await
+    let refresh_stamp = ctx
+        .funding_rates
+        .get(&cache_key(exchange, pair))
+        .and_then(|info| prewarm_refresh_stamp(info.value(), now_ms(), retry_at));
+    next_with_refresh(http, exchange, pair, ctx, refresh_stamp).await
 }
 
 // A concurrent fresh result cancels the planned fetch. Keep a valid
@@ -633,6 +644,54 @@ mod tests {
         // A rollback between receipt and insertion invalidates both here.
         assert_eq!(store(98, 800, 0.005, 97), Err(FundingError::StaleSchedule));
         assert_eq!(ctx.funding_rates.get(&key).unwrap().fetched_at, 99);
+    }
+
+    #[test]
+    fn full_prewarm_refreshes_only_if_the_inclusive_ttl_ends_before_retry() {
+        let now = 1_000_000;
+        let retry_at = now + 5_000;
+        let info = |remaining| FundingInfo {
+            rate: 0.0,
+            next_ts: now + 180_000,
+            fetched_at: now - CACHE_TTL_MS + remaining,
+        };
+        for remaining in [-1, 0, 4_999, 5_000, 5_001] {
+            let cached = info(remaining);
+            let expected = (0..5_000).contains(&remaining).then_some(cached.fetched_at);
+            assert_eq!(prewarm_refresh_stamp(&cached, now, retry_at), expected);
+        }
+        let expiring = info(300);
+        assert_eq!(expiring.fetched_at, now - 29_700);
+        assert_eq!(prewarm_refresh_stamp(&expiring, now, now - 1), None);
+        assert_eq!(prewarm_refresh_stamp(&expiring, now, now + 300), None);
+        let stamp = prewarm_refresh_stamp(&expiring, now, retry_at);
+        assert_eq!(stamp, Some(expiring.fetched_at));
+        assert_eq!(reusable_timestamp(&expiring, now, stamp), None);
+        assert_eq!(valid_cached_timestamp(&expiring, now + 500), None);
+        let replacement = FundingInfo { next_ts: now + 100, ..info(CACHE_TTL_MS) };
+        assert_eq!(prewarm_refresh_stamp(&replacement, now, retry_at), None);
+        assert_eq!(reusable_timestamp(&replacement, now, stamp), Some(now + 100));
+    }
+
+    #[tokio::test]
+    async fn failed_full_prewarm_preserves_the_original_observation() {
+        let http = Client::new();
+        let ctx = EngineContext::default();
+        // This venue fails locally before any HTTP request.
+        let key = cache_key("unsupported", "TUSDT");
+        let now = now_ms();
+        let fetched_at = now - CACHE_TTL_MS + 4_999;
+        ctx.funding_rates.insert(key.clone(), FundingInfo {
+            rate: 0.001, next_ts: now + 180_000, fetched_at,
+        });
+        assert_eq!(
+            prewarm_next(&http, "unsupported", "TUSDT", &ctx, now + 5_000).await,
+            Err(FundingError::UnsupportedVenue)
+        );
+        let cached = ctx.funding_rates.get(&key).unwrap();
+        assert_eq!(cached.fetched_at, fetched_at);
+        assert_eq!(valid_cached_timestamp(&cached, now + 4_999), Some(now + 180_000));
+        assert_eq!(valid_cached_timestamp(&cached, now + 5_000), None);
     }
 
     #[test]

@@ -299,6 +299,26 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("14 | kucoin | — | —", report)
         self.assertIn("Ошибок архивации стаканов — 1", report)
 
+    def test_entry_check_estimates_never_replace_actual_profit(self):
+        now = self.state["as_of_ms"]
+        value = dict(prices=[20.1, 20.0], spread_pct=0.5, budget_pct=0.125,
+                     net_pct=-0.25, worst_pct=-0.27, credit_pct=0.425)
+        check = dict(quote_ms=now-1000, updated_ms=[now-1150, now-1040], fee_rates=[0.0005, 0.0006],
+                     vwap=value, ioc=dict(value, spread_pct=0.4, budget_pct=0.025, worst_pct=-0.37))
+        row = dict(id=14, pair="TESTUSDT", entry_time=now-1200, exit_time=now, status="CLOSED",
+                   close_reason="HARD_STOP", verified=True, net_usdt=-0.017, gross_pnl=-0.005,
+                   commission_cost=0.012, funding_cost=0.0, entry_check=check)
+        self.state["ledger"].update(trades=[row, dict(row, id=13, verified=False)],
+                                    verified_count=1, unresolved_count=1, losses=1, net_usdt=-0.017)
+        report = results.render(self.state, now)
+        self.assertIn("| 14 | VWAP | 150 / 40 | 0.50000 | 0.12500 | -0.25000 | -0.27000 | 0.42500 |", report)
+        self.assertIn("| 14 | IOC | 150 / 40 | 0.40000 | 0.02500 | -0.25000 | -0.37000 | 0.42500 |", report)
+        self.assertNotIn("| 13 | IOC |", report)
+        self.assertIn("**-0.01700000 USDT**", report)
+        for mode in ("vwap", "ioc"):
+            check[mode].update(net_pct=None, worst_pct=None, credit_pct=None)
+        self.assertIn("0.12500 | — | — | — |", results.render(self.state, now))
+
     def test_failed_notification_retries_and_blocks_completion(self):
         self.state["ledger"].update(wins=2, verified_count=2, first_win_id=14, net_usdt=0.01)
         self.state["goal_met"] = True

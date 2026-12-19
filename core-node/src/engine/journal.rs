@@ -143,16 +143,20 @@ impl Journal {
     }
     #[cfg(test)]
     pub async fn reserve_and_prepare_entry(&self, plan: Plan, orders: &[JournalOrder]) -> anyhow::Result<EntryReservation> {
-        self.reserve_and_claim_entry(plan, orders, |_, _| Ok(()), Some).await
+        self.reserve_and_claim_entry(plan, orders, Self::test_entry_check, Some).await
+    }
+    #[cfg(test)]
+    fn test_entry_check(_: &TradeSignal, _: &TradingSettings) -> Result<(i64, String), &'static str> {
+        Ok((super::utils::now_ms(), r#"{"vwap_a":1.0,"vwap_b":1.1}"#.into()))
     }
     /// Validate both legs against local market data after staging the writes.
-    /// The callback runs synchronously on the SQLite worker. Acquire the owner
-    /// before publishing ENTRY and return it only after a successful commit.
+    /// The callback returns the check time and JSON for the exact books it used.
+    /// Commit the pair's check and both send intents before returning the owner.
     pub async fn reserve_and_claim_entry<Owner: Send + 'static>(
         &self,
         plan: Plan,
         orders: &[JournalOrder],
-        validate: impl FnOnce(&TradeSignal, &TradingSettings) -> Result<(), &'static str> + Send + 'static,
+        validate: impl FnOnce(&TradeSignal, &TradingSettings) -> Result<(i64, String), &'static str> + Send + 'static,
         claim: impl FnOnce(i64) -> Option<Owner> + Send + 'static,
     ) -> anyhow::Result<EntryReservation<Owner>> {
         if orders.len() != 2 { anyhow::bail!("Entry reservation requires exactly two orders"); }
@@ -222,19 +226,41 @@ impl Journal {
             tx.execute("INSERT INTO trades(pair,exchange_a,exchange_b,direction,volume,entry_price_a,entry_price_b,entry_spread,entry_time,status,profile_id,structural_spread,accounting_status,commission_cost,funding_cost,highest_spread_reached,strategy_revision) VALUES(?,?,?,?,?,0,0,?,?,'ENTRY',?,?,'PENDING',0,0,0,?)",params![s.pair,s.exchange_a,s.exchange_b,s.direction,s.actual_vol_a_usd.max(s.actual_vol_b_usd),s.spread,now,s.profile_id,s.structural_spread,RISK_STRATEGY_REVISION])?;
             let id=tx.last_insert_rowid();
             tx.execute("INSERT INTO execution_plans(trade_id,plan) VALUES(?,?)",params![id,plan_json])?;
-            for (client_id,leg,exchange,request,observation) in encoded {
+            for (client_id,leg,exchange,request,observation) in &encoded {
                 tx.execute("INSERT INTO execution_orders(client_id,trade_id,leg,exchange,request,observation,created_ms,updated_ms) VALUES(?,?,?,?,?,?,?,?)",params![client_id,id,leg,exchange,request,observation,now,now])?;
-                tx.execute("INSERT INTO execution_events(client_id,trade_id,event,at_ms,detail) VALUES(?,?,'SEND_STARTED',?,NULL)",params![client_id,id,now])?;
             }
-            if let Err(reason) = validate(&s, &settings) {
-                tx.rollback()?;
-                return Ok(EntryReservation::MarketChanged(reason));
+            // Non-null SEND_STARTED details describe exits in existing reports.
+            let first = &encoded[0].0;
+            let second = &encoded[1].0;
+            let client_a = if encoded[0].1 == "A" { first } else { second };
+            if tx.execute(
+                "INSERT INTO execution_events(client_id,trade_id,event,at_ms,detail)
+                 VALUES(?1,?3,'SEND_STARTED',?4,NULL),(?2,?3,'SEND_STARTED',?4,NULL)",
+                params![first, second, id, now],
+            )? != 2 {
+                return Err(tokio_rusqlite::Error::Other("Missing entry send intent".into()));
             }
+            let mut checked = tx.prepare_cached(
+                "INSERT INTO execution_events(client_id,trade_id,event,at_ms,detail)
+                 VALUES(?,?,'ENTRY_CHECKED',?,?)",
+            )?;
+            let (checked_ms, detail_json) = match validate(&s, &settings) {
+                Ok(check) => check,
+                Err(reason) => {
+                    drop(checked);
+                    tx.rollback()?;
+                    return Ok(EntryReservation::MarketChanged(reason));
+                }
+            };
             // Return the RAII guard through the SQLite worker's reply. A failed
             // commit or a dropped receiver releases it without an order replay.
             let owner = claim(id).ok_or_else(|| tokio_rusqlite::Error::Other(
                 "New trade already has an execution owner".into()
             ))?;
+            if checked.execute(params![client_a, id, checked_ms, detail_json])? != 1 {
+                return Err(tokio_rusqlite::Error::Other("Missing entry check".into()));
+            }
+            drop(checked);
             tx.commit()?;
             Ok(EntryReservation::Reserved(owner))
         }).await?)
@@ -1218,6 +1244,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reversed_entry_records_one_check_on_a_and_preserves_the_signal() {
+        let j = setup().await;
+        let [a, b] = new_entry_orders();
+        let candidate = plan();
+        let original = serde_json::to_string(&candidate).unwrap();
+        let checked_ms = 1_797_645_505_653_i64;
+        let detail = r#"{"vwap_a":0.99,"vwap_b":1.1,"worst_pct":-0.28}"#;
+        let result = j.reserve_and_claim_entry(
+            candidate,
+            &[b.clone(), a.clone()],
+            move |_, _| Ok((checked_ms, detail.to_owned())),
+            Some,
+        ).await.unwrap();
+        let EntryReservation::Reserved(id) = result else { panic!("entry reservation failed") };
+        let (saved, events) = j.db.call(move |c| {
+            let saved: String = c.query_row(
+                "SELECT plan FROM execution_plans WHERE trade_id=?", [id], |r| r.get(0),
+            )?;
+            let mut stmt = c.prepare(
+                "SELECT client_id,event,at_ms,detail FROM execution_events WHERE trade_id=? ORDER BY id",
+            )?;
+            let rows = stmt.query_map([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?, r.get::<_, Option<String>>(3)?))
+            })?;
+            Ok((saved, rows.collect::<rusqlite::Result<Vec<_>>>()?))
+        }).await.unwrap();
+        assert_eq!(saved, original);
+        assert_eq!(events.len(), 3);
+        for order in [&a, &b] {
+            assert!(events.iter().any(|(client, event, _, detail)| {
+                client == &order.request.client_id && event == "SEND_STARTED" && detail.is_none()
+            }));
+        }
+        let (client, event, at_ms, payload) = &events[2];
+        assert_eq!(client, &a.request.client_id);
+        assert_eq!(event, "ENTRY_CHECKED");
+        assert_eq!(*at_ms, checked_ms);
+        assert_eq!(payload.as_deref(), Some(detail));
+        let check: serde_json::Value = serde_json::from_str(payload.as_ref().unwrap()).unwrap();
+        assert_eq!(check["worst_pct"], -0.28);
+    }
+
+    #[tokio::test]
+    async fn failed_entry_check_write_rolls_back_the_pair_and_releases_ownership() {
+        let j = setup().await;
+        j.db.call(|c| {
+            c.execute_batch(
+                "CREATE TEMP TRIGGER fail_entry_check BEFORE INSERT ON execution_events
+                 WHEN NEW.event='ENTRY_CHECKED'
+                 BEGIN SELECT RAISE(ABORT, 'entry check failed'); END;",
+            )?;
+            Ok(())
+        }).await.unwrap();
+        let ctx = Arc::new(EngineContext::default());
+        let owner_ctx = Arc::clone(&ctx);
+        let result = j.reserve_and_claim_entry(
+            plan(), &new_entry_orders(), Journal::test_entry_check, move |id| claim(&owner_ctx, id),
+        ).await;
+        assert!(result.is_err());
+        let count: i64 = j.db.call(|c| {
+            c.query_row(
+                "SELECT (SELECT COUNT(*) FROM trades) + (SELECT COUNT(*) FROM execution_plans)
+                        + (SELECT COUNT(*) FROM execution_orders) + (SELECT COUNT(*) FROM execution_events)",
+                [], |r| r.get(0),
+            ).map_err(Into::into)
+        }).await.unwrap();
+        assert_eq!(count, 0);
+        assert!(claim(&ctx, 1).is_some());
+    }
+
+    #[tokio::test]
     async fn market_change_rolls_back_both_legs_without_claim_and_allows_retry() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1270,7 +1368,7 @@ mod tests {
         else {
             panic!("valid retry rejected");
         };
-        assert_eq!(counts(&j).await, [before + 12, 1, 1, 2, 2]);
+        assert_eq!(counts(&j).await, [before + 13, 1, 1, 2, 3]);
         assert_eq!(j.orders(id).await.unwrap().len(), 2);
     }
 
@@ -1281,7 +1379,7 @@ mod tests {
         let owner_ctx = Arc::clone(&ctx);
         let orders = new_entry_orders();
         let (resume, wait) = std::sync::mpsc::channel();
-        let mut reservation = Box::pin(j.reserve_and_claim_entry(plan(), &orders, |_, _| Ok(()), move |id| {
+        let mut reservation = Box::pin(j.reserve_and_claim_entry(plan(), &orders, Journal::test_entry_check, move |id| {
             // Hold the worker until the dispatch future has yielded. Queue
             // active() behind the commit, without polling the dispatch reply.
             let _ = wait.recv();
@@ -1310,7 +1408,7 @@ mod tests {
         let ctx = Arc::new(EngineContext::default());
         let owner_ctx = Arc::clone(&ctx);
         let EntryReservation::Reserved(owner) = j.reserve_and_claim_entry(
-            plan(), &new_entry_orders(), |_, _| Ok(()), move |id| claim(&owner_ctx, id)
+            plan(), &new_entry_orders(), Journal::test_entry_check, move |id| claim(&owner_ctx, id)
         ).await.unwrap() else { panic!("entry reservation failed") };
         let stale = j.active().await.unwrap().remove(0);
         assert_eq!(stale.state, "ENTRY");
@@ -1329,7 +1427,7 @@ mod tests {
         let _existing = claim(&ctx, 1).unwrap();
         let owner_ctx = Arc::clone(&ctx);
         let result = j.reserve_and_claim_entry(
-            plan(), &new_entry_orders(), |_, _| Ok(()), move |id| claim(&owner_ctx, id)
+            plan(), &new_entry_orders(), Journal::test_entry_check, move |id| claim(&owner_ctx, id)
         ).await;
         assert!(result.is_err());
         assert!(j.active().await.unwrap().is_empty());
@@ -1348,7 +1446,7 @@ mod tests {
         let ctx = Arc::new(EngineContext::default());
         let owner_ctx = Arc::clone(&ctx);
         let EntryReservation::Reserved(owner) = j.reserve_and_claim_entry(
-            plan(), &new_entry_orders(), |_, _| Ok(()), move |id| claim(&owner_ctx, id)
+            plan(), &new_entry_orders(), Journal::test_entry_check, move |id| claim(&owner_ctx, id)
         ).await.unwrap() else { panic!("entry reservation failed") };
         let task = tokio::spawn(async move {
             let _owner = owner;

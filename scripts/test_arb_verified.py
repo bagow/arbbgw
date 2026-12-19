@@ -78,6 +78,102 @@ class VerifiedTest(unittest.TestCase):
         finally:
             self.db.execute("PRAGMA query_only=OFF")
 
+    def add_entry_check(self):
+        self.db.execute("""CREATE TABLE execution_events(
+            id INTEGER PRIMARY KEY, client_id,trade_id,event,at_ms,detail)""")
+        check = dict(
+            quote_ms=1100, updated_ms=[990, 1080], fee_rates=[.0006, .0005],
+            vwap=dict(prices=[100, 101.2], spread_pct=1.2, budget_pct=.2,
+                      net_pct=-.21, worst_pct=-.27, credit_pct=None),
+            ioc=dict(prices=[100, 101.1], spread_pct=1.1, budget_pct=.1,
+                     net_pct=-.31, worst_pct=-.37, credit_pct=None),
+        )
+        self.db.execute("""
+            INSERT INTO execution_events VALUES(NULL,'PRIVATE_CLIENT_2050A0',2050,'ENTRY_CHECKED',1100,?)
+        """, (json.dumps(check),))
+        return check
+
+    def test_entry_check_is_redacted_and_separate_from_receipts_and_exit_signal(self):
+        self.add_trade(price=101)  # Losing fills despite a positive estimated budget.
+        baseline = self.report()
+        self.assertEqual((baseline["wins"], baseline["losses"]), (0, 1))
+        check = self.add_entry_check()
+        detail = dict(check, extra="PRIVATE_KEY", ioc=dict(check["ioc"], note="PRIVATE_NOTE"))
+        self.db.execute("UPDATE execution_events SET detail=?", (json.dumps(detail),))
+        self.db.execute("""
+            INSERT INTO execution_events VALUES(NULL,'PRIVATE_CLIENT_2050A1',2050,'SEND_STARTED',2101,?)
+        """, (json.dumps(dict(source="L2", net_pct=.8)),))
+        report = self.report()
+        self.assertEqual(report["trades"][0].pop("entry_check"), check)
+        self.assertEqual(report["trades"][0].pop("exit_signal"), dict(source="L2", net_pct=.8))
+        self.assertEqual(report, baseline)
+
+    def test_entry_check_keeps_nullable_fields_and_fractional_fees(self):
+        self.add_trade()
+        baseline = self.report()
+        check = self.add_entry_check()
+        check.update(quote_ms=1000, updated_ms=[250, 1000], fee_rates=[0, .01])
+        for key in ("vwap", "ioc"):
+            check[key].update(net_pct=None, worst_pct=None)
+        self.db.execute("UPDATE execution_events SET at_ms=1000,detail=?", (json.dumps(check),))
+        report = self.report()
+        self.assertEqual(report["trades"][0].pop("entry_check"), check)
+        self.assertEqual(report, baseline)
+        for key in ("vwap", "ioc"):
+            check[key].update(net_pct=-.23, worst_pct=-.27, credit_pct=.4, spread_pct=-.1)
+        self.db.execute("UPDATE execution_events SET detail=?", (json.dumps(check),))
+        report = self.report()
+        self.assertEqual(report["trades"][0].pop("entry_check"), check)
+        self.assertEqual(report, baseline)
+
+    def test_entry_check_rejects_ambiguous_or_unverified_events(self):
+        self.add_trade()
+        self.add_trade(2051)
+        baseline = self.report()
+        self.add_entry_check()
+        for client in ("PRIVATE_CLIENT_2050B0", "PRIVATE_CLIENT_2050A1",
+                       "PRIVATE_CLIENT_2051A0", None):
+            with self.subTest(client=client):
+                self.db.execute("UPDATE execution_events SET client_id=?", (client,))
+                self.assertEqual(self.report(), baseline)
+        self.db.execute("UPDATE execution_events SET client_id='PRIVATE_CLIENT_2050A0'")
+        self.db.execute("""
+            INSERT INTO execution_events VALUES(NULL,'PRIVATE_CLIENT_2050B0',2050,'ENTRY_CHECKED',1100,NULL)
+        """)
+        self.assertEqual(self.report(), baseline)
+        self.db.execute("DELETE FROM execution_events WHERE detail IS NULL")
+        self.db.execute("UPDATE trades SET pnl=999 WHERE id=2050")
+        report = self.report()
+        self.assertEqual(report["wins"], 1)
+        self.assertEqual(report["unresolved_count"], 1)
+        self.assertNotIn("entry_check", report["trades"][1])
+
+    def test_corrupt_entry_check_is_ignored_in_full(self):
+        self.add_trade()
+        baseline = self.report()
+        check = self.add_entry_check()
+        for when, body in [
+            (999, dict(check, quote_ms=999)), (3001, dict(check, quote_ms=3001, updated_ms=[3000]*2)),
+            (1101, check), (1100, dict(check, quote_ms=1100.0)),
+            (1100, dict(check, updated_ms=[349, 1100])), (1100, dict(check, updated_ms=[2101, 1100])),
+            (1100, dict(check, fee_rates=[True, 0])), (1100, dict(check, fee_rates=[-.1, 0])),
+            (1100, dict(check, fee_rates=[.0005, .0101])), (1100, dict(check, fee_rates=[0])),
+            (1100, dict(check, ioc=None)), (1100, dict(check, vwap={})),
+            (1100, dict(check, ioc=dict(check["ioc"], prices=[1, 2, 3]))),
+            (1100, dict(check, vwap=dict(check["vwap"], prices=[1, 0]))),
+            (1100, dict(check, ioc=dict(check["ioc"], budget_pct=0))),
+            (1100, dict(check, ioc=dict(check["ioc"], spread_pct=float("nan")))),
+            (1100, dict(check, vwap=dict(check["vwap"], net_pct=float("inf")))),
+            (1100, dict(check, ioc=dict(check["ioc"], credit_pct=-1))),
+            (1100, dict(check, vwap=dict(check["vwap"], worst_pct="PRIVATE_VALUE"))),
+            (1100, dict(check, vwap=dict(check["vwap"], worst_pct=10**500))),
+            (1100, None), (1100, "broken"), (1100, '{"quote_ms":1100,' + json.dumps(check)[1:]),
+        ]:
+            with self.subTest(when=when, body=body):
+                detail = json.dumps(body) if isinstance(body, dict) else body
+                self.db.execute("UPDATE execution_events SET at_ms=?,detail=?", (when, detail))
+                self.assertEqual(self.report(), baseline)
+
     def test_trigger_metadata_does_not_change_fills_and_never_exposes_arbitrary_text(self):
         self.add_trade(2050)
         baseline = self.report()

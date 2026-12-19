@@ -11,6 +11,7 @@ def summary(db, after_id, profile_id):
     import json
     import math
     import re
+    import sqlite3
     from collections import deque
 
     class Incomplete(Exception):
@@ -272,6 +273,61 @@ def summary(db, after_id, profile_id):
         if timings:
             item["observed_ms"] = timings
 
+    def describe_entry(item):
+        # One snapshot covers both legs. Keep unmatched or empty events in
+        # the count so a second, malformed record cannot hide a duplicate.
+        def unique_object(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError
+            return obj
+
+        def pair(values):
+            if not isinstance(values, list) or len(values) != 2:
+                raise ValueError
+            return [number(v) for v in values]
+
+        try:
+            rows = db.execute("""
+                SELECT e.at_ms,e.detail,o.request FROM execution_events e
+                LEFT JOIN execution_orders o ON o.trade_id=e.trade_id
+                    AND o.client_id=e.client_id AND o.leg='A'
+                WHERE e.trade_id=? AND e.event='ENTRY_CHECKED' LIMIT 2
+            """, (item["id"],)).fetchall()
+            if len(rows) != 1:
+                return
+            when, detail, request = rows[0]
+            if json.loads(request, object_pairs_hook=unique_object)["reduce_only"] is not False:
+                return
+            values = json.loads(detail, object_pairs_hook=unique_object)
+            quote = values["quote_ms"]
+            if (type(when) is not int or type(quote) is not int or quote != when
+                    or not item["entry_time"] <= quote <= item["exit_time"]):
+                return
+            # Exchange updates may predate the local reservation. Check both
+            # clocks against the quote with the same bounds as the live scanner.
+            updated = pair(values["updated_ms"])
+            fees = pair(values["fee_rates"])
+            if (any(type(t) is not int or t <= 0 or not -1_000 <= quote - t <= 750 for t in updated)
+                    or any(not 0 <= fee <= 0.01 for fee in fees)):
+                return
+            clean = dict(quote_ms=quote, updated_ms=updated, fee_rates=fees)
+            for name in ("vwap", "ioc"):
+                raw = values[name]
+                prices = pair(raw["prices"])
+                budget = number(raw["budget_pct"])
+                if min(prices) <= 0 or budget <= 0:
+                    return
+                view = dict(prices=prices, spread_pct=number(raw["spread_pct"]), budget_pct=budget)
+                for key in ("net_pct", "worst_pct", "credit_pct"):
+                    view[key] = None if raw[key] is None else number(raw[key])
+                if view["credit_pct"] is not None and view["credit_pct"] < 0:
+                    return
+                clean[name] = view
+            item["entry_check"] = clean
+        except (Incomplete, sqlite3.Error, TypeError, KeyError, ValueError, RecursionError, OverflowError):
+            return
+
     def describe_exit(item):
         # Advisory only. Never count trigger estimates as exchange receipts.
         row = db.execute("""
@@ -354,9 +410,13 @@ def summary(db, after_id, profile_id):
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_observations'").fetchone():
             for item in recent:
                 describe_timing(item)
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_events'").fetchone():
+        event_fields = {row[1] for row in db.execute("PRAGMA table_info(execution_events)")}
+        if {"trade_id", "event", "at_ms", "detail"} <= event_fields:
             for item in recent:
-                describe_exit(item)
+                if "id" in event_fields:
+                    describe_exit(item)
+                if "client_id" in event_fields and item["verified"]:
+                    describe_entry(item)
     finally:
         if own_transaction:
             db.rollback()

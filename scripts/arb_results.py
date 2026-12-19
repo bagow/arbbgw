@@ -228,6 +228,24 @@ def render(s, now, offline=False):
                 lines.append(f"| {t['id']} | {t['gross_pnl'] * scale:+.2f} | "
                              f"{t['commission_cost'] * scale:.2f} | {t['funding_cost'] * scale:.2f} | "
                              f"{t['net_usdt'] * scale:+.2f} |")
+        checked = [t for t in live["trades"] if t["verified"] and t.get("entry_check")]
+        if checked:
+            lines += ["", "### Оценки перед отправкой ордеров", "",
+                      "VWAP показывает средние цены входа на весь объём, IOC — предельные цены заявок. "
+                      "Запас отражает превышение порога входа. Расчёт немедленного выхода включает комиссии "
+                      "и приведён к номиналу первой биржи до фандинга. Прогноз выплаты указан отдельно. "
+                      "В итог сделок входят только фактические исполнения и начисления.", "",
+                      "| № | Вход | Возраст цен A / B, мс | Спред, % | Запас, п. п. | Выход по VWAP, % | "
+                      "Выход по худшим уровням, % | Зачёт фандинга, % |",
+                      "|---|---|---:|---:|---:|---:|---:|---:|"]
+            for t in checked:
+                check = t["entry_check"]
+                ages = " / ".join(str(check["quote_ms"] - ms) for ms in check["updated_ms"])
+                for kind in ("vwap", "ioc"):
+                    values = check[kind]
+                    lines.append(f"| {t['id']} | {kind.upper()} | {ages} | {fmt(values['spread_pct'], 5)} | "
+                                 f"{fmt(values['budget_pct'], 5)} | {fmt(values['net_pct'], 5)} | "
+                                 f"{fmt(values['worst_pct'], 5)} | {fmt(values['credit_pct'], 5)} |")
         with_marks = [t for t in live["trades"] if t.get("exit_signal", {}).get("exit_marks")]
         if with_marks:
             lines += ["", "### Возможные выходы во время удержания", "",

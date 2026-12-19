@@ -34,7 +34,7 @@ pub(super) fn validate(
         settlements,
         capture_rates,
     }: Prepared,
-) -> Result<(), &'static str> {
+) -> Result<(i64, String), &'static str> {
     let now = utils::now_ms();
     if ctx.is_killed.load(Ordering::Acquire)
         || !candidate_is_prepared(
@@ -77,13 +77,15 @@ pub(super) fn validate(
     if !valid || settlements != Some([a.next_ts, b.next_ts]) {
         return Err("rejected_commit_funding");
     }
-    check_books(ctx, s, profile, size_rules, fees, spread, capture_rates, utils::now_ms())?;
+    let checked = check_books(ctx, s, profile, size_rules, fees, spread, capture_rates, utils::now_ms())?;
+    let detail = serde_json::to_string(&checked).map_err(|_| "rejected_commit_evidence")?;
     if ctx.is_killed.load(Ordering::Acquire) {
         return Err("rejected_commit_preflight");
     }
     // Fresh quotes cannot restore continuity across a stalled reservation.
     // All candidates in this batch share the scan's original timestamp.
-    check_confirmation_age(scan_started, Instant::now())
+    check_confirmation_age(scan_started, Instant::now())?;
+    Ok((checked.quote_ms, detail))
 }
 
 fn check_confirmation_age(scan_started: Instant, now: Instant) -> Result<(), &'static str> {
@@ -92,6 +94,28 @@ fn check_confirmation_age(scan_started: Instant, now: Instant) -> Result<(), &'s
         Some(age) if age <= limit => Ok(()),
         _ => Err("rejected_commit_confirmation_expired"),
     }
+}
+
+// The persisted signal describes discovery. Record the final two valuations
+// separately, using only the exact books which passed the transaction check.
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct EntryCheck {
+    quote_ms: i64,
+    updated_ms: [i64; 2],
+    fee_rates: [f64; 2],
+    vwap: Valuation,
+    ioc: Valuation,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct Valuation {
+    prices: [f64; 2],
+    spread_pct: f64,
+    budget_pct: f64,
+    // Immediate unwind on venue A's notional, before any funding payment.
+    net_pct: Option<f64>,
+    worst_pct: Option<f64>,
+    credit_pct: Option<f64>,
 }
 
 fn check_books(
@@ -103,10 +127,10 @@ fn check_books(
     prepared_spread: f64,
     capture_rates: Option<(f64, f64)>,
     now: i64,
-) -> Result<(), &'static str> {
+) -> Result<EntryCheck, &'static str> {
     let reserve =
         scanner_common::required_depth_usd(profile.trade_volume, profile.min_depth_percent);
-    let (books, _, _) = scanner::priced_books(
+    let (books, sell_ms, buy_ms) = scanner::priced_books(
         ctx,
         &utils::exchange_pair_key(&s.exchange_a, &s.pair),
         &utils::exchange_pair_key(&s.exchange_b, &s.pair),
@@ -142,7 +166,7 @@ fn check_books(
     }
     // A move on the *opposite* sides can consume the stop buffer or the
     // funding credit even if neither entry price has changed.
-    for ([pa, pb], movement) in [(vwap, profile.slippage_percent), (limits, 0.0)] {
+    let value = |[pa, pb]: [f64; 2], movement| -> Result<Valuation, &'static str> {
         let spread = books.spread_at(pa, pb);
         let funding = if s.funding_capture {
             Some(capture_rates.and_then(|rates| {
@@ -151,18 +175,33 @@ fn check_books(
         } else {
             None
         };
-        entry_budget(
+        let liquidation = books.liquidation_at(pa, pb, fa, fb);
+        let budget_pct = entry_budget(
             profile,
             spread,
             s.structural_spread,
             scanner_common::directional_ioc_break_even_pct(fa, fb, s.is_a_higher, spread),
             funding,
-            books.liquidation_at(pa, pb, fa, fb),
+            liquidation,
             movement,
         )
         .map_err(|_| "rejected_commit_budget")?;
-    }
-    Ok(())
+        Ok(Valuation {
+            prices: [pa, pb],
+            spread_pct: spread,
+            budget_pct,
+            net_pct: liquidation.map(|v| v.average),
+            worst_pct: liquidation.map(|v| v.worst),
+            credit_pct: funding.map(|v| v.credit_pct),
+        })
+    };
+    Ok(EntryCheck {
+        quote_ms: now,
+        updated_ms: if s.is_a_higher { [sell_ms, buy_ms] } else { [buy_ms, sell_ms] },
+        fee_rates: [fa, fb],
+        vwap: value(vwap, profile.slippage_percent)?,
+        ioc: value(limits, 0.0)?,
+    })
 }
 
 #[cfg(test)]
@@ -260,7 +299,45 @@ mod tests {
             signal.spread,
             signal.funding_capture.then_some((0.005, 0.0)),
             10_100,
-        )
+        ).map(|_| ())
+    }
+
+    #[test]
+    fn entry_evidence_keeps_venue_order_and_the_actual_commit_prices() {
+        for short_a in [true, false] {
+            let (ctx, mut s, profile) = fixture(short_a);
+            ctx.l2_books.get_mut("low:TEST").unwrap().updated_ms = 9_900;
+            // Do not copy the nominal discovery price into the final evidence.
+            s.entry_a = 102.0;
+            let check = check_books(
+                &ctx, &s, &profile, SIZE_RULES, (0.0005, 0.0006), s.spread, None, 10_100,
+            ).unwrap();
+            let prices = if short_a { [101.3, 100.0] } else { [100.0, 101.3] };
+            let times = if short_a { [10_000, 9_900] } else { [9_900, 10_000] };
+            assert_eq!(check.updated_ms, times);
+            assert_eq!(check.fee_rates, [0.0005, 0.0006]);
+            assert_eq!(check.vwap.prices, prices);
+            assert_eq!(check.ioc.prices, [s.limit_price_a, s.limit_price_b]);
+            assert!(check.vwap.budget_pct > check.ioc.budget_pct && check.ioc.budget_pct > 0.0);
+            assert!(check.vwap.worst_pct.unwrap() > check.ioc.worst_pct.unwrap());
+            assert_eq!(check.vwap.net_pct, check.vwap.worst_pct);
+            let event = serde_json::to_value(check).unwrap();
+            assert_eq!(event["quote_ms"], 10_100);
+            assert!(event["ioc"]["credit_pct"].is_null());
+        }
+    }
+
+    #[test]
+    fn missing_unwind_without_stop_has_no_estimated_pnl() {
+        let (ctx, s, mut profile) = fixture(false);
+        profile.hard_stop_percent = 0.0;
+        ctx.l2_books.get_mut("high:TEST").unwrap().asks[0].1 = 0.5;
+        let check = check_books(
+            &ctx, &s, &profile, SIZE_RULES, (0.0005, 0.0006), s.spread, None, 10_100,
+        ).unwrap();
+        for price in [check.vwap, check.ioc] {
+            assert!(price.net_pct.is_none() && price.worst_pct.is_none());
+        }
     }
 
     #[test]
@@ -452,6 +529,11 @@ mod tests {
         ctx.l2_books.get_mut("high:TEST").unwrap().bids[0].0 = 100.20;
         ctx.l2_books.get_mut("high:TEST").unwrap().asks[0].0 = 100.21;
         assert_eq!(evaluate(&ctx, &s, &profile), Ok(()));
+        let check = check_books(
+            &ctx, &s, &profile, SIZE_RULES, (0.0005, 0.0006), s.spread, Some((0.005, 0.0)), 10_100,
+        ).unwrap();
+        assert!(check.ioc.credit_pct.unwrap() < s.expected_funding_pct);
+        assert!(check.ioc.budget_pct > 0.0 && check.ioc.net_pct.unwrap() < 0.0);
         // A stale signal credit cannot substitute for the revalidated pair of rates.
         for rates in [None, Some((0.002, 0.0)), Some((0.0, 0.005))] {
             assert_eq!(
