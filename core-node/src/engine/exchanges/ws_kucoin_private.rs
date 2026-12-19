@@ -177,6 +177,46 @@ async fn get_bullet_private(api_key: &str, api_secret: &str, passphrase: &str) -
     Ok((token, endpoint))
 }
 
+// A graceful close and EOF both end the subscription immediately. Keep
+// any matches already observed for their original order across reconnects.
+fn handle_private_frame(
+    cache: &OrderCache,
+    frame: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+) -> bool {
+    let text = match frame {
+        None | Some(Ok(Message::Close(_))) => return false,
+        Some(Err(e)) => {
+            tracing::error!("[kucoin_ws_private] Read error: {}", e);
+            return false;
+        }
+        Some(Ok(Message::Text(text))) => text,
+        Some(Ok(_)) => return true,
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return true;
+    };
+    match val["type"].as_str() {
+        Some("error") => {
+            tracing::warn!("[kucoin_ws_private] Private report stream rejected a request");
+            return false;
+        }
+        Some("welcome") => tracing::info!("[kucoin_ws_private] Received welcome message"),
+        Some("message")
+            if val["topic"].as_str() == Some("/contractMarket/tradeOrders")
+                && val["subject"].as_str() == Some("orderChange") =>
+        {
+            let data = &val["data"];
+            if let Some(id) = crate::engine::orders::identity(data, "orderId")
+                .filter(|id| !id.is_empty())
+            {
+                cache.record(id, data);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 async fn kucoin_private_ws_loop(api_key: String, api_secret: String, passphrase: String) {
     let cache = KUCOIN_ORDER_CACHE.get_or_init(OrderCache::default);
     
@@ -231,36 +271,11 @@ async fn kucoin_private_ws_loop(api_key: String, api_secret: String, passphrase:
             }
         });
 
-        let mut _read_failed = false;
-
         loop {
             tokio::select! {
-                Some(msg_res) = read.next() => {
-                    match msg_res {
-                        Ok(Message::Text(t)) => {
-                            if let Ok(val) = serde_json::from_str::<Value>(&t) {
-                                if val["type"].as_str() == Some("message") && val["topic"].as_str() == Some("/contractMarket/tradeOrders") {
-                                    let subject = val["subject"].as_str().unwrap_or("");
-                                    if subject == "orderChange" {
-                                        let data = &val["data"];
-                                        if let Some(id) = crate::engine::orders::identity(data, "orderId")
-                                            .filter(|id| !id.is_empty())
-                                        {
-                                            cache.record(id, data);
-                                        }
-                                    }
-                                } else if val["type"].as_str() == Some("welcome") {
-                                    tracing::info!("[kucoin_ws_private] Received welcome message");
-                                }
-                            }
-                        }
-                        Ok(Message::Ping(_)) => {} // tungstenite handles pong
-                        Err(e) => {
-                            tracing::error!("[kucoin_ws_private] Read error: {}", e);
-                            _read_failed = true;
-                            break;
-                        }
-                        _ => {}
+                frame = read.next() => {
+                    if !handle_private_frame(cache, frame) {
+                        break;
                     }
                 }
                 Some(()) = ping_rx.recv() => {
@@ -270,22 +285,17 @@ async fn kucoin_private_ws_loop(api_key: String, api_secret: String, passphrase:
                     });
                     if let Err(e) = write.send(Message::Text(ping_msg.to_string())).await {
                         tracing::error!("[kucoin_ws_private] Ping failed: {}", e);
-                        _read_failed = true;
                         break;
                     }
-                }
-                else => {
-                    _read_failed = true;
-                    break;
                 }
             }
         }
 
         ping_handle.abort();
-        if _read_failed {
-            tracing::warn!("[kucoin_ws_private] Connection dropped. Reconnecting in 2s...");
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
+        drop(read);
+        drop(write);
+        tracing::warn!("[kucoin_ws_private] Connection dropped. Reconnecting in 2s...");
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -299,6 +309,31 @@ mod tests {
             "type": "match", "status": "done", "tradeId": "trade-1",
             "matchSize": contracts, "matchPrice": "12.5", "filledSize": contracts
         })
+    }
+
+    #[test]
+    fn close_eof_and_stream_errors_reconnect_without_consuming_a_fill() {
+        let cache = OrderCache::default();
+        let text = |value: Value| Some(Ok(Message::Text(value.to_string().into())));
+        let mut data = fill(3);
+        data["orderId"] = serde_json::json!("own");
+        let report = serde_json::json!({
+            "type": "message", "topic": "/contractMarket/tradeOrders",
+            "subject": "orderChange", "data": data
+        });
+        assert!(handle_private_frame(&cache, text(report)));
+        assert!(!handle_private_frame(&cache, Some(Ok(Message::Close(None)))));
+        assert!(!handle_private_frame(&cache, None));
+        assert!(!handle_private_frame(&cache, text(serde_json::json!({"type":"error"}))));
+        assert!(!handle_private_frame(
+            &cache, Some(Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed)),
+        ));
+        assert!(handle_private_frame(&cache, text(serde_json::json!({"type":"welcome"}))));
+        assert!(matches!(
+            cache.take_ready("own"),
+            Some(KucoinOrderState::Filled { contracts: 3, average_price }) if average_price == 12.5
+        ));
+        assert!(cache.take_ready("own").is_none());
     }
 
     #[tokio::test]

@@ -1249,6 +1249,13 @@ async fn main() -> Result<()> {
         real_settings_cache.clone(),
     );
 
+    // Open both Binance lanes during KuCoin authentication. A recovered
+    // position can need a reduce-only order as soon as supervision starts.
+    if exchange_keys.supports("binance") {
+        info!("[startup] Pre-initializing Binance query and order WS APIs...");
+        engine::exchanges::ws_trader::prewarm_ws_connections();
+    }
+
     // ── Pre-init KuCoin Private WS so execution reports arrive for the first trade ──
     // Without this, first IOC order's fill is missed because WS connects AFTER the order.
     if exchange_keys.supports("kucoin") {
@@ -1279,12 +1286,6 @@ async fn main() -> Result<()> {
         // yet; give its subscription a short head start without delaying the
         // already-authenticated Pro order lane.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-
-    // ── Pre-init Binance Trading WebSocket ───────────────────────────────────
-    if exchange_keys.supports("binance") {
-        info!("[startup] Pre-initializing Binance query and order WS APIs...");
-        engine::exchanges::ws_trader::prewarm_ws_connections();
     }
 
     // ── Spawn collectors ─────────────────────────────────────────────────────
