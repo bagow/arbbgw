@@ -205,6 +205,32 @@ def render(s, now, offline=False):
     if s.get("book_capture_errors"):
         lines += ["", f"> Ошибок архивации стаканов — {s['book_capture_errors']}. "
                   "Для разбора отдельных сделок могут отсутствовать снимки."]
+    discovery = analysis.get("discovery_l1")
+    if discovery and (discovery["snapshots"] or discovery["errors"]):
+        lines += ["", "## Первые цены на биржах", "",
+                  f"Снимков сканера в выборке — {discovery['snapshots']}. "
+                  f"Наблюдений в диапазоне спреда и оборота профиля — {discovery['rows']}. "
+                  f"Ошибок чтения котировок — {discovery['errors']}.",
+                  "Наблюдатель выборочно читает лучшие цены, включая пары на паузе или в карантине. "
+                  "Здесь могут встречаться и пары без записанного стакана. "
+                  "Выборка может пересекаться с проверкой на полном объёме."]
+        if discovery["latest_ms"]:
+            lines.append(f"Время последнего снимка сканера — {stamp(discovery['latest_ms'])} по Киеву.")
+        if discovery["top"]:
+            lines += ["", "В таблице до десяти направлений с наибольшим спредом. "
+                      "Состояние истории относится к моменту максимума. Один сигнал может повторяться. "
+                      "Эти данные не подтверждают готовность к входу, доступный объём и доход после комиссий.",
+                      "", "| Пара | Продажа → покупка | Максимум, % | Резерв по истории, % | История | Наблюдений | Время по Киеву |",
+                      "|---|---|---:|---:|---|---:|---|"]
+            names = {"unverified": "EMA не подтверждена", "direction": "направление не подтверждено",
+                     "invalid_range": "ошибка диапазона", "stable": "направление подтверждено"}
+            for q in discovery["top"][:10]:
+                label = names.get(q["reason"], "нет данных")
+                reserve = (f"{q['structural_spread']:.4f}"
+                           if q["reason"] in ("stable", "direction") else "—")
+                lines.append(f"| {q['pair']} | {q['direction'].replace('>', ' → ')} | "
+                             f"{q['spread']:.4f} | {reserve} | {label} | {q['count']} | "
+                             f"{stamp(q['recorded_ms'])} |")
     lines += ["", "## Проверка входов на записанных стаканах", "",
               ("Версия движка `" + analysis["build"][:12] + "`." if analysis.get("build")
                else "Ожидается первый снимок движка."),

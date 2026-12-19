@@ -60,6 +60,24 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("разница ставок в выбранном направлении ниже порога | 3", report)
         self.assertIn("время стаканов расходится | 1", report)
 
+    def test_discovery_is_separate_from_book_coverage_and_real_fills(self):
+        state = self.state
+        t = state["as_of_ms"]
+        self.assertNotIn("Первые цены на биржах", results.render(state, t))
+        q = dict(pair="ZKPUSDT", direction="kucoin>binance", count=3, spread=1.0079,
+                 structural_spread=0.1234, reason="unverified", recorded_ms=t)
+        state["analysis"]["discovery_l1"] = dict(
+            snapshots=4, rows=4, errors=1, latest_ms=t, top=[q, dict(
+                q, pair="ABCUSDT", count=1, reason="stable", spread=1.001)])
+        report = results.render(state, t)
+        live, rest = report.split("## Первые цены на биржах")
+        best, books = rest.split("## Проверка входов на записанных стаканах")
+        self.assertNotIn("ZKPUSDT", live + books)
+        self.assertIn("ZKPUSDT | kucoin → binance | 1.0079 | — | EMA не подтверждена | 3", best)
+        self.assertIn("0.1234 | направление подтверждено | 1", best)
+        self.assertIn("Ошибок чтения котировок — 1", best)
+        self.assertIn("стакан устарел или не прошёл проверку | 5", books)
+
     def test_profile_breakdown_survives_diagnostic_top_and_warns_for_old_snapshots(self):
         analysis = self.state["analysis"]
         analysis["counts"] = {"profile/book_freshness": 614, "profile/book_skew": 22,

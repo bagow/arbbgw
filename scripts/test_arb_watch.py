@@ -103,10 +103,12 @@ class TradeBookTests(unittest.TestCase):
                 patch.object(watch, "profile", return_value={"enabled": True}), \
                 patch.object(watch, "readonly", side_effect=lambda _: sqlite3.connect(":memory:")), \
                 patch.object(watch.arb_verified, "summary", side_effect=[first, final]), \
+                patch.object(watch.DiscoveryL1, "poll") as poll, \
                 patch.object(watch, "read_tail", return_value=(640, [row] * 640, 0)):
             analysis.return_value.forward.open = {"example": True}
             watch.cycle(self.out, self.out, 0, "test")
             analysis.return_value.forward.advance.assert_not_called()
+            poll.assert_not_called()
             pause.assert_called_once_with(0.1)
 
     def test_monitor_uses_only_existing_polls_even_when_the_profile_is_missing(self):
@@ -124,6 +126,32 @@ class TradeBookTests(unittest.TestCase):
         self.assertEqual([call.args[0].name for call in opens.call_args_list],
                          ["real-trader.db", "vps-api.db", "shadow-books.db", "real-trader.db", "vps-api.db"])
         self.assertEqual(self.lines(), [snapshot])
+
+    def test_discovery_only_polls_idle_batches_after_profile_and_build_start(self):
+        first = dict(trades=[], verified_count=0, wins=0, unresolved_count=0, clean=True, net_usdt=0)
+        final = dict(first, verified_count=2, wins=2, net_usdt=0.1)
+        def batch(stamp, build="one"):
+            raw = json.loads(self.push(stamp))
+            raw.update(capture_reason="outcome_followup", build_sha=build)
+            return [dict(snapshot=json.dumps(raw))]
+
+        old, new = dict(enabled=True, min_entry_spread=1), dict(enabled=True, min_entry_spread=2)
+        reads = [(0, [], 0), (1, batch(99_900), 0), (2, batch(101_500), 3),
+                 (3, batch(105_500, "two"), 0), (4, batch(129_900, "two"), 0)]
+        with patch.object(watch, "now_ms", side_effect=[100_000, 100_000, 102_000, 104_000,
+                                                         106_000, 130_000, 160_000]), \
+                patch.object(watch.time, "sleep") as pause, patch.object(watch, "report"), \
+                patch.object(watch, "rolling_record"), patch.object(watch, "profile", side_effect=[old, new, new]), \
+                patch.object(watch, "readonly", side_effect=lambda _: sqlite3.connect(":memory:")), \
+                patch.object(watch.arb_verified, "summary", side_effect=[first, first, final]), \
+                patch.object(watch.DiscoveryL1, "poll") as poll, \
+                patch.object(watch, "read_tail", side_effect=reads):
+            watch.cycle(self.out, self.out, 0, "test")
+        self.assertEqual([call.args for call in poll.call_args_list], [
+            (self.out / "vps-api.db", old, 100_000),
+            (self.out / "vps-api.db", old, 105_500),
+            (self.out / "vps-api.db", new, 130_000)])
+        self.assertEqual([call.args[0] for call in pause.call_args_list], [2] * len(reads))
 
 
 class MonitorTests(unittest.TestCase):
@@ -537,6 +565,92 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(a.counters["l1/unstable"], 3)
         for k in ("unverified", "direction", "invalid_range"):
             self.assertEqual(a.counters["history/" + k], 1)
+
+    def test_discovery_uses_the_profile_and_peak_without_touching_book_results(self):
+        a = watch.Analysis()
+        config = dict(self.profile, min_entry_spread=1, disabled_exchanges=["gate"])
+        a.sample(dict(self.samples[0], capture_reason="outcome_followup", build_sha="one"), config)
+        before = a.snapshot()
+        row = dict(self.samples[0]["spread"], pair="ZKPUSDT", spread=1.0079,
+                   structural_verified=False, volA=1_190_000)
+        reverse = dict(row, direction="kucoin>binance", structural_verified=True)
+        stable = dict(reverse, pair="ABCUSDT", has_structural_spread=True)
+        invalid = dict(stable, pair="BADUSDT", structural_max=-2)
+        excluded = [dict(row, pair="SMALL", spread=0.99), dict(row, pair="BIG", spread=5.1),
+                    dict(row, pair="LOW", volB=499_999), dict(row, pair="LOW2", volA=499_999),
+                    dict(row, pair="OTHER", exchangeA="gate", direction="gate>kucoin")]
+        for ts, data in (
+                (99_999, [dict(row, spread=3)]),
+                (100_100, [row, reverse, stable, invalid, *excluded]),
+                (100_100, [dict(row, spread=3)]),
+                (100_050, [dict(row, spread=4)]),
+                (100_200, [dict(row, spread=1.01), dict(row, spread=1.02, structural_spread=0.31)]),
+                (100_300, [dict(row, structural_verified=True, has_structural_spread=True)]),
+                (100_400, [])):
+            a.discovery_l1.observe(dict(ts=ts, data=data), 110_000, 100_500, config, a.started_ms)
+        a.discovery_l1.observe(dict(ts=100_600, data=[row]), 110_000, 100_600,
+                               dict(config, enabled=False), a.started_ms)
+        after = a.snapshot()
+        result = after.pop("discovery_l1")
+        before.pop("discovery_l1")
+        self.assertEqual(after, before)
+        self.assertEqual(result["snapshots"], 4)
+        self.assertEqual(result["latest_ms"], 100_400)
+        self.assertEqual(result["rows"], 6)
+        self.assertEqual(result["top"][0], dict(pair="ZKPUSDT", direction="binance>kucoin",
+                         spread=1.02, structural_spread=0.31, recorded_ms=100_200,
+                         count=3, reason="unverified"))
+        self.assertCountEqual([row["reason"] for row in result["top"]],
+                              ["unverified", "direction", "stable", "invalid_range"])
+
+    def test_discovery_counts_routes_before_they_reach_the_top_and_resets_per_segment(self):
+        for change in ("profile", "build"):
+            with self.subTest(change=change):
+                a = watch.Analysis()
+                base = dict(self.samples[0], capture_reason="outcome_followup", build_sha="one")
+                a.sample(base, self.profile)
+                rows = [dict(base["spread"], pair=f"P{i}USDT", spread=1 + i * 0.1) for i in range(12)]
+                a.discovery_l1.observe(dict(ts=100_100, data=rows), 110_000, 100_500, self.profile, 100_000)
+                top = a.snapshot()["discovery_l1"]["top"]
+                self.assertEqual(len(top), 10)
+                self.assertNotIn("P0USDT", [row["pair"] for row in top])
+                a.discovery_l1.observe(dict(ts=100_200, data=[dict(rows[0], spread=3)]),
+                                       110_000, 100_500, self.profile, 100_000)
+                peak = a.snapshot()["discovery_l1"]["top"][0]
+                self.assertEqual((peak["pair"], peak["count"]), ("P0USDT", 2))
+                config = dict(self.profile, min_entry_spread=1) if change == "profile" else self.profile
+                a.sample(dict(base, recorded_ms=100_600, build_sha="two" if change == "build" else "one"),
+                         config)
+                self.assertEqual(a.snapshot()["discovery_l1"],
+                                 dict(snapshots=0, rows=0, errors=0, latest_ms=None, top=[]))
+
+    def test_discovery_cache_is_read_only_bounded_and_isolates_failures(self):
+        cache = watch.DiscoveryL1()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(watch, "now_ms", return_value=105_000):
+            path = Path(tmp) / "vps-api.db"
+            cache.poll(path, self.profile, 100_000)
+            self.assertFalse(path.exists())
+            good = dict(ts=104_000, data=[self.samples[0]["spread"]])
+            with watch.closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE server_cache(key TEXT PRIMARY KEY, value TEXT, expires_at INTEGER)")
+                for payload, expiry in (("{", 110_000), (" " * 1048576 + "{}", 110_000),
+                                        (json.dumps(dict(good, ts=101_999)), 110_000),
+                                        (json.dumps(dict(good, ts=105_001)), 110_000),
+                                        (json.dumps(good), 105_000),
+                                        (json.dumps(dict(good, data=[{}])), 110_000),
+                                        (json.dumps(good), 110_000)):
+                    db.execute("INSERT OR REPLACE INTO server_cache VALUES('snapshot',?,?)", (payload, expiry))
+                    db.commit()
+                    cache.poll(path, self.profile, 100_000)
+                with patch.object(watch.sqlite3, "connect", wraps=sqlite3.connect) as connect:
+                    cache.poll(path, self.profile, 100_000)
+                    self.assertEqual(connect.call_count, 1)
+                    self.assertIn("mode=ro", connect.call_args.args[0])
+                    self.assertLess(connect.call_args.kwargs["timeout"], 0.1)
+        result = cache.snapshot()
+        self.assertEqual(result["errors"], 7)
+        self.assertEqual(result["snapshots"], 1)
+        self.assertEqual(result["rows"], 1)
 
     def test_diagnostics_cannot_displace_profile_pairs_from_their_ranking(self):
         a = watch.Analysis()

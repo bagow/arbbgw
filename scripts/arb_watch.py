@@ -375,6 +375,97 @@ class Forward:
                               pending_fill=True, first_quotes={})
 
 
+def history_reason(spread):
+    if spread.get("structural_verified") is not True:
+        return "unverified"
+    if spread.get("has_structural_spread") is not True:
+        return "direction"
+    return "stable" if replay.directional_structural_regime_is_stable(spread) else "invalid_range"
+
+
+class DiscoveryL1:
+    """Sample the public ranking independently of which L2 books were retained."""
+    MAX_AGE_MS = 3000
+    MAX_ROUTES = 4096
+
+    def __init__(self):
+        self.snapshots = self.rows = self.errors = 0
+        self.latest_ms = None
+        self.peaks = {}
+
+    def poll(self, path, config, since_ms):
+        try:
+            # One indexed row, bounded even if the cache format changes. Close
+            # the reader before decoding so no read transaction spans analysis.
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.025)) as db:
+                cached = db.execute("""
+                    SELECT value,expires_at FROM server_cache
+                    WHERE key='snapshot' AND length(CAST(value AS BLOB)) <= 1048576
+                """).fetchone()
+            if not cached:
+                raise ValueError("missing or oversized snapshot")
+            value, expires = cached
+            self.observe(json.loads(value), expires, now_ms(), config, since_ms)
+        except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            # Cache availability never interrupts verification or paper positions.
+            self.errors += 1
+
+    def observe(self, snapshot, expires, now, config, since_ms):
+        if not config["enabled"]:
+            return
+        if not isinstance(snapshot, dict) or type(snapshot.get("ts")) is not int:
+            raise ValueError("missing snapshot time")
+        ts = snapshot["ts"]
+        if ts < since_ms or (self.latest_ms is not None and ts <= self.latest_ms):
+            return
+        data = snapshot.get("data")
+        if (type(expires) is not int or expires <= now or not 0 <= now - ts <= self.MAX_AGE_MS
+                or not isinstance(data, list) or len(data) > 500):
+            raise ValueError("invalid or stale snapshot")
+
+        # Count a route once per publication, even if a duplicate row appears.
+        selected = {}
+        for sp in data:
+            if not isinstance(sp, dict):
+                raise ValueError("invalid discovery row")
+            a, b = sp["exchangeA"], sp["exchangeB"]
+            if a in config["disabled_exchanges"] or b in config["disabled_exchanges"]:
+                continue
+            pair, direction = sp["pair"], sp["direction"]
+            if (not all(isinstance(s, str) and 0 < len(s) <= 80 and s.isprintable()
+                        for s in (pair, a, b)) or a == b or direction not in (f"{a}>{b}", f"{b}>{a}")):
+                raise ValueError("invalid discovery route")
+            if not all(type(sp[k]) in (int, float) and math.isfinite(sp[k])
+                       for k in ("spread", "volA", "volB", "structural_spread")):
+                raise ValueError("invalid discovery values")
+            if (not config["min_entry_spread"] <= sp["spread"] <= config["max_entry_spread"]
+                    or min(sp["volA"], sp["volB"]) < config["min_volume_usd"]):
+                continue
+            key = pair, direction
+            if key not in selected or sp["spread"] > selected[key]["spread"]:
+                selected[key] = sp
+
+        # Track counts outside the top ten so a later peak keeps its full history.
+        if len(self.peaks) + len(selected.keys() - self.peaks.keys()) > self.MAX_ROUTES:
+            raise ValueError("too many discovery routes")
+        for key, sp in selected.items():
+            peak = self.peaks.get(key)
+            if peak is None or sp["spread"] > peak["spread"]:
+                peak = self.peaks[key] = dict(
+                    pair=sp["pair"], direction=sp["direction"], spread=float(sp["spread"]),
+                    structural_spread=float(sp["structural_spread"]), recorded_ms=ts,
+                    reason=history_reason(sp), count=peak["count"] if peak else 0)
+            peak["count"] += 1
+        self.latest_ms = ts
+        self.snapshots += 1
+        self.rows += len(selected)
+
+    def snapshot(self):
+        top = sorted(self.peaks.values(), key=lambda row: -row["spread"])[:10]
+        return dict(snapshots=self.snapshots, rows=self.rows, errors=self.errors,
+                    latest_ms=self.latest_ms, top=[row.copy() for row in top])
+
+
 class Analysis:
     def __init__(self):
         self.forward = Forward()
@@ -384,6 +475,7 @@ class Analysis:
         self.execution = {}
         self.last_build = None
         self.last_profile = None
+        self.discovery_l1 = DiscoveryL1()
 
     def research(self, row, config):
         """Compare two price caps with and without the unwind confirmation.
@@ -422,14 +514,9 @@ class Analysis:
     def economics(self, row, config):
         """Check the price hurdle independently of fee refresh and L2 availability."""
         sp = row["spread"]
-        if not replay.directional_structural_regime_is_stable(sp):
+        reason = history_reason(sp)
+        if reason != "stable":
             self.counters["l1/unstable"] += 1
-            if sp.get("structural_verified") is not True:
-                reason = "unverified"
-            elif sp.get("has_structural_spread") is not True:
-                reason = "direction"
-            else:
-                reason = "invalid_range"
             self.counters["history/" + reason] += 1
             return
         cost = replay.break_even_pct(*replay.sample_fees(row, config))
@@ -475,6 +562,7 @@ class Analysis:
             # Compare paper outcomes only within the same engine and settings.
             # Live ledger reconciliation always keeps its original baseline.
             self.forward = Forward()
+            self.discovery_l1 = DiscoveryL1()
             self.pairs.clear()
             self.nearest.clear()
             self.execution.clear()
@@ -551,6 +639,7 @@ class Analysis:
         profile_pairs = Counter({key: n for key, n in self.pairs.items()
                                  if not key[1].startswith("diagnostic_")})
         return dict(build=self.last_build, counts=dict(self.counters),
+                    discovery_l1=self.discovery_l1.snapshot(),
                     nearest=sorted(self.nearest.values(), key=lambda p: -p["delta_pct"])[:6],
                     execution=sorted(self.execution.values(), key=lambda p: -p["delta_pct"])[:6],
                     reasons=[dict(pair=pair, reason=why, count=n)
@@ -744,6 +833,7 @@ def cycle(datadir, out, after_id, profile_id, once=False):
     analysis = Analysis()
     books = TradeBooks(out)
     started = now_ms()
+    profile_since = started
     cursor = None
     last_report = last_history = last_row = 0
     failures = 0
@@ -761,6 +851,10 @@ def cycle(datadir, out, after_id, profile_id, once=False):
                 config = None
                 analysis.forward.interrupt(t, "MISSING_CONFIG")
                 failures += 1
+            if config and config != analysis.last_profile:
+                # The next batch may contain rows from before this profile was read.
+                profile_since = t
+                analysis.discovery_l1 = DiscoveryL1()
             state = dict(started_ms=getattr(analysis, "started_ms", started),
                          as_of_ms=t, after_id=after_id, profile_id=profile_id,
                          ledger=ledger, goal_met=target_met(ledger), profile=config,
@@ -796,8 +890,14 @@ def cycle(datadir, out, after_id, profile_id, once=False):
             if len(rows) == READ_BATCH_SIZE:
                 delay = 0.1
                 analysis.counters["full_reads"] += 1
-            elif analysis.forward.open:
-                analysis.forward.advance(max(last_row, now_ms() - 5000))
+            else:
+                if analysis.forward.open:
+                    analysis.forward.advance(max(last_row, now_ms() - 5000))
+                # Idle passes sleep for two seconds. Skip catch-up passes and
+                # wait for a build boundary from shadow, absent in server_cache.
+                if not lost and config and config["enabled"] and config == analysis.last_profile:
+                    analysis.discovery_l1.poll(datadir / "vps-api.db", config,
+                                               max(profile_since, analysis.started_ms))
         except sqlite3.Error:
             failures += 1
         time.sleep(delay)
