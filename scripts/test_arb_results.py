@@ -21,6 +21,25 @@ class ResultsTests(unittest.TestCase):
                                         paper_totals={"profile": dict(wins=2, losses=0, incomplete=0,
                                                                       net_usdt=4.2)}))
 
+    def test_book_failure_breakdown_and_single_retry_for_timeout_only(self):
+        self.state["analysis"]["counts"].update({"invalid_book/kucoin": 3, "invalid_book/not_requested": 2})
+        report = results.render(self.state, self.state["as_of_ms"])
+        self.assertIn("Проверку не прошёл только KuCoin | 3", report)
+        self.assertIn("хотя бы один из стаканов | 2", report)
+        err = results.subprocess.CalledProcessError
+        ok = results.subprocess.CompletedProcess([], 0, stdout=b"{}")
+        with patch.dict(results.os.environ, ARB_OBSERVER_HOST="192.0.2.1"), patch.object(
+                results.time, "sleep") as pause, patch.object(results.subprocess, "run") as call:
+            call.side_effect = [err(255, [], stderr=b"Connection timed out during banner exchange"), ok]
+            self.assertEqual(results.fetch(12), {})
+            self.assertEqual(call.call_count, 2)
+            pause.assert_called_once_with(3)
+            call.reset_mock()
+            call.side_effect = [err(255, [], stderr=b"Host key verification failed")]
+            with self.assertRaises(err):
+                results.fetch(12)
+            self.assertEqual(call.call_count, 1)
+
     def test_paper_only_then_first_and_final_real_alert_once(self):
         with patch.object(results, "fetch", return_value=self.state), patch.object(results, "notify") as alert:
             self.assertFalse(results.sync(self.out, 12))
@@ -100,4 +119,4 @@ class ResultsTests(unittest.TestCase):
             self.assertFalse(results.sync(self.out, 12))
         report = (self.out / "report.md").read_text()
         self.assertIn("задерживается", report)
-        self.assertIn("устарел стакан", report)
+        self.assertIn("стакан устарел или не прошёл проверку | 5", report)

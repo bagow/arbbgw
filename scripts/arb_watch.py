@@ -512,6 +512,19 @@ class Analysis:
             self.economics(row, config)
             event, reason = replay.evaluate(row, config) if funded is None else (None, "funding_priority")
             self.counters["profile/" + reason] += 1
+            if reason == "book_freshness":
+                # Separate unavailable retained books from failures on a route
+                # where the engine currently requests both feeds.
+                a, b = row.get("book_a") or {}, row.get("book_b") or {}
+                if any(not isinstance(book, dict) or type(book.get("requested")) is not bool for book in (a, b)):
+                    cause = "unknown"
+                elif not (a["requested"] and b["requested"]):
+                    cause = "not_requested"
+                else:
+                    invalid = [sp["exchange" + leg] for leg, book in (("A", a), ("B", b))
+                               if not replay.valid_book(book, now)]
+                    cause = ("both" if len(invalid) == 2 else invalid[0] if invalid else "clock")
+                self.counters["invalid_book/" + cause] += 1
             self.pairs[(name, reason)] += 1
             self.forward.consider("profile", row, event, config, next_quote=True)
         # Keep the alternate model separate even when both accept the same sample.

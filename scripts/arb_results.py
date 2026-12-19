@@ -28,7 +28,17 @@ def fetch(after):
            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
            "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=10",
            "opc@" + host, f"cat /home/opc/cex-arb-observe-{int(after)}/reports/status.json"]
-    return json.loads(subprocess.run(cmd, check=True, capture_output=True, timeout=30).stdout)
+    try:
+        result = subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+        # Retry a timed-out report read once. Authentication and host key
+        # errors must be surfaced on the first failure.
+        if (isinstance(error, subprocess.CalledProcessError)
+                and b"timed out" not in (error.stderr or b"").lower()):
+            raise
+        time.sleep(3)
+        result = subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+    return json.loads(result.stdout)
 
 
 def validate(s, after):
@@ -45,7 +55,7 @@ def validate(s, after):
 
 
 CHECKS = {
-    "book_freshness": "устарел стакан",
+    "book_freshness": "стакан устарел или не прошёл проверку",
     "book_skew": "время стаканов расходится",
     "l2_entry_window": "спред на нужном объёме вне диапазона",
     "intra_spread": "широкий спред внутри биржи",
@@ -222,6 +232,20 @@ def render(s, now, offline=False):
         lines += ["| Первое условие при проверке профиля | Снимков |", "|---|---:|"]
         for reason, n in sorted(reasons, key=lambda x: -x[1]):
             lines.append(f"| {CHECKS.get(reason, reason)} | {n} |")
+    rejected = {key.split("/", 1)[1]: n for key, n in counts.items() if key.startswith("invalid_book/")}
+    if rejected:
+        lines += ["", "### Почему не подошли стаканы", "",
+                  "Здесь учтены только отклонения при проверке стаканов в ценовом окне профиля. "
+                  "Один и тот же рынок мог проверяться несколько раз. Запрос подписки не гарантирует "
+                  "получения свежих цен.", "", "| Условие | Снимков |", "|---|---:|"]
+        for code, name in (("binance", "Проверку не прошёл только Binance"),
+                           ("kucoin", "Проверку не прошёл только KuCoin"),
+                           ("both", "Проверку не прошли обе биржи"),
+                           ("clock", "Разные типы отметок времени"),
+                           ("not_requested", "Бот не запрашивал хотя бы один из стаканов"),
+                           ("unknown", "Статус подписки неизвестен")):
+            if rejected.get(code):
+                lines.append(f"| {name} | {rejected[code]} |")
     funding = [(k.split("/", 1)[1], n) for k, n in counts.items() if k.startswith("funding/")]
     if funding:
         lines += ["", f"Фандинг проверен на {sum(n for _, n in funding)} снимках с двумя расписаниями. "

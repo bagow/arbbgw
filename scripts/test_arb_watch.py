@@ -464,6 +464,24 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(a.snapshot()["execution"][0]["quantity"], 1)
         self.assertFalse(a.forward.open)
 
+    def test_book_rejections_distinguish_requested_and_retained_depth(self):
+        for first, second, requested, expected in (
+                (True, True, True, "both"), (True, False, True, "binance"),
+                (False, True, True, "kucoin"), (True, True, False, "not_requested"),
+                (False, True, None, "unknown")):
+            a = watch.Analysis()
+            row = self.samples[0]
+            row["capture_reason"] = "discovery"
+            for leg in ("a", "b"):
+                book = row["book_" + leg]
+                book["requested"] = requested
+                is_binance = row["spread"]["exchange" + leg.upper()] == "binance"
+                bad = first if is_binance else second
+                book["updated_ms"] = 0 if bad else row["recorded_ms"]
+            a.sample(row, self.profile)
+            self.assertEqual(a.counters["profile/book_freshness"], 1)
+            self.assertEqual(a.counters["invalid_book/" + expected], 1)
+
     def test_headline_spread_can_disappear_at_full_size(self):
         a = watch.Analysis()
         row = self.samples[0]
