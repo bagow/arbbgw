@@ -29,7 +29,7 @@ fn both_vetoed(prior: [i64; 2], live: [i64; 2], now: i64) -> bool {
     })
 }
 
-/// Download order only. Missing evidence never verifies a direction.
+/// History and public depth ranking only. Missing evidence never verifies a direction.
 pub(crate) fn both_directions_blocked(key: &str, now: i64) -> bool {
     let live = STRUCTURAL_EMA.get()
         .and_then(|rows| rows.get(key).map(|slot| slot.crossings()))

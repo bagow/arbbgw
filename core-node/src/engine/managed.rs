@@ -14,21 +14,19 @@ use dashmap::{DashMap, DashSet};
 use reqwest::Client;
 use shared::{TechnicalSettings, TradeSignal, TradingSettings};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
 };
 
 static ENTRY_BUSY: AtomicBool = AtomicBool::new(false);
 static CANDIDATE_PREWARM: OnceLock<Mutex<CandidatePrewarm>> = OnceLock::new();
 static BINANCE_DEPTH_PREWARM_INFLIGHT: OnceLock<DashSet<String>> = OnceLock::new();
-static LAST_BINANCE_DEPTH_PREWARM: std::sync::atomic::AtomicI64 =
-    std::sync::atomic::AtomicI64::new(0);
+static LAST_BINANCE_DEPTH_PREWARM: AtomicI64 = AtomicI64::new(0);
 static BINANCE_DEPTH_REST_FALLBACK_SUCCESS: AtomicU64 = AtomicU64::new(0);
 static BINANCE_DEPTH_REST_FALLBACK_FAILURE: AtomicU64 = AtomicU64::new(0);
 static KUCOIN_DEPTH_PREWARM_INFLIGHT: OnceLock<DashSet<String>> = OnceLock::new();
 static KUCOIN_DEPTH_PREWARM_RETRY_AFTER: OnceLock<DashMap<String, i64>> = OnceLock::new();
-static LAST_KUCOIN_DEPTH_PREWARM: std::sync::atomic::AtomicI64 =
-    std::sync::atomic::AtomicI64::new(0);
+static LAST_KUCOIN_DEPTH_PREWARM: AtomicI64 = AtomicI64::new(0);
 const FEE_TTL_MS: i64 = super::utils::FEE_TTL_MS;
 const OPEN_ORDERS_CLEAR_TTL_MS: i64 = 5_000;
 const CANDIDATE_PREWARM_INTERVAL_MS: i64 = 1_000;
@@ -568,6 +566,45 @@ impl DepthPurpose {
     }
 }
 
+struct DepthReservation<'a> {
+    last: &'a AtomicI64,
+    previous: i64,
+    scheduled: i64,
+}
+
+impl<'a> DepthReservation<'a> {
+    fn reserve(
+        last: &'a AtomicI64,
+        previous: i64,
+        scheduled: i64,
+        inflight: &DashSet<String>,
+        pair: &str,
+    ) -> Option<Self> {
+        // Claim the pair first. Losing to its current owner costs no interval.
+        if !inflight.insert(pair.to_owned()) {
+            return None;
+        }
+        if last.compare_exchange(previous, scheduled, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            inflight.remove(pair);
+            return None;
+        }
+        Some(Self { last, previous, scheduled })
+    }
+
+    // Consume the reservation before I/O. Even a failed request costs its
+    // interval. A late cancellation cannot roll back a newer reservation.
+    fn start_if_needed(self, needed: bool) -> bool {
+        if !needed {
+            // The previous interval had already elapsed when we reserved it,
+            // even if that earlier task has since cancelled too.
+            let _ = self.last.compare_exchange(
+                self.scheduled, self.previous, Ordering::AcqRel, Ordering::Acquire,
+            );
+        }
+        needed
+    }
+}
+
 // A liquid peer can keep waking discovery while Binance returns the
 // same old book through both request transports. Only delay speculative
 // repeats. Full EMA budgets and time-sensitive funding skip this delay.
@@ -720,13 +757,11 @@ pub fn prewarm_binance_execution_book(
             return false;
         }
     }
-    if LAST_BINANCE_DEPTH_PREWARM
-        .compare_exchange(previous, now, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-        || !inflight.insert(pair.to_string())
-    {
+    let Some(reservation) = DepthReservation::reserve(
+        &LAST_BINANCE_DEPTH_PREWARM, previous, now, inflight, pair,
+    ) else {
         return false;
-    }
+    };
     let metric = match purpose {
         DepthPurpose::Candidate | DepthPurpose::NearEntry => "binance_depth_candidate_scheduled_total",
         DepthPurpose::Diagnostic => "binance_depth_diagnostic_scheduled_total",
@@ -737,7 +772,7 @@ pub fn prewarm_binance_execution_book(
         // WS may have caught up after scheduling. Drop the book guard
         // before any network operation or concurrent publication.
         let updated_ms = ctx.l2_books.get(&key).map(|book| book.updated_ms);
-        if !execution_depth_needs_prewarm(updated_ms, now_ms()) {
+        if !reservation.start_if_needed(execution_depth_needs_prewarm(updated_ms, now_ms())) {
             inflight.remove(&pair);
             *ctx.scanner_status.entry("binance_depth_skipped_fresh_total".into()).or_insert(0) += 1;
             return;
@@ -852,21 +887,21 @@ pub fn prewarm_kucoin_execution_book(
         return false;
     }
     let previous = LAST_KUCOIN_DEPTH_PREWARM.load(Ordering::Acquire);
-    if now - previous < KUCOIN_DEPTH_PREWARM_INTERVAL_MS
-        || LAST_KUCOIN_DEPTH_PREWARM
-            .compare_exchange(previous, now, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        || !inflight.insert(pair.to_string())
-    {
+    if now - previous < KUCOIN_DEPTH_PREWARM_INTERVAL_MS {
         return false;
     }
+    let Some(reservation) = DepthReservation::reserve(
+        &LAST_KUCOIN_DEPTH_PREWARM, previous, now, inflight, pair,
+    ) else {
+        return false;
+    };
     *ctx.scanner_status
         .entry("kucoin_depth_prewarm_scheduled".to_string())
         .or_insert(0) += 1;
     let pair = pair.to_string();
     tokio::spawn(async move {
         let started_ms = now_ms();
-        if !kucoin_depth_needs_prewarm(&ctx, &key, started_ms) {
+        if !reservation.start_if_needed(kucoin_depth_needs_prewarm(&ctx, &key, started_ms)) {
             inflight.remove(&pair);
             *ctx.scanner_status
                 .entry("kucoin_depth_prewarm_skipped_fresh".to_string())
@@ -2829,6 +2864,57 @@ mod transport_tests {
         assert!(!Diagnostic.has_capacity(1));
         assert!(Candidate.has_capacity(1));
         assert!(!Diagnostic.has_capacity(2) && !Candidate.has_capacity(2));
+    }
+
+    #[test]
+    fn only_depth_work_skipped_before_io_releases_the_interval() {
+        for interval in [BINANCE_DEPTH_PREWARM_INTERVAL_MS, KUCOIN_DEPTH_PREWARM_INTERVAL_MS] {
+            let now = 10_000;
+            let last = AtomicI64::new(now - interval);
+            let inflight = DashSet::new();
+            let a = DepthReservation::reserve(&last, now - interval, now, &inflight, "A").unwrap();
+            assert!(!a.start_if_needed(false)); // stream caught up before the fetch
+            inflight.remove("A");
+            let previous = last.load(Ordering::Acquire);
+            assert_eq!(previous, now - interval);
+            let sent = now + 5;
+            let b = DepthReservation::reserve(&last, previous, sent, &inflight, "B").unwrap();
+            assert!(b.start_if_needed(true));
+            inflight.remove("B"); // success and failure both keep the interval
+            assert_eq!(last.load(Ordering::Acquire), sent);
+        }
+    }
+
+    #[test]
+    fn depth_reservation_races_preserve_the_existing_pair_and_newer_request() {
+        let last = AtomicI64::new(10_000);
+        let inflight = DashSet::new();
+        inflight.insert("A".to_owned());
+        assert!(DepthReservation::reserve(&last, 10_000, 11_000, &inflight, "A").is_none());
+        assert!(inflight.contains("A"));
+        assert_eq!(last.load(Ordering::Acquire), 10_000);
+        inflight.remove("A");
+        let a = DepthReservation::reserve(&last, 10_000, 11_000, &inflight, "A").unwrap();
+        assert!(DepthReservation::reserve(&last, 10_000, 12_000, &inflight, "B").is_none());
+        assert!(!inflight.contains("B"));
+        let b = DepthReservation::reserve(&last, 11_000, 12_000, &inflight, "B").unwrap();
+        assert!(b.start_if_needed(true));
+        assert!(!a.start_if_needed(false));
+        assert_eq!(last.load(Ordering::Acquire), 12_000);
+    }
+
+    #[test]
+    fn overlapping_unsent_depth_requests_leave_no_delay_in_either_order() {
+        for oldest_first in [false, true] {
+            let last = AtomicI64::new(10_000);
+            let inflight = DashSet::new();
+            let a = DepthReservation::reserve(&last, 10_000, 11_000, &inflight, "A").unwrap();
+            let b = DepthReservation::reserve(&last, 11_000, 12_000, &inflight, "B").unwrap();
+            let (first, second) = if oldest_first { (a, b) } else { (b, a) };
+            assert!(!first.start_if_needed(false));
+            assert!(!second.start_if_needed(false));
+            assert!(12_000 - last.load(Ordering::Acquire) >= KUCOIN_DEPTH_PREWARM_INTERVAL_MS);
+        }
     }
 
     #[test]

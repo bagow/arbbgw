@@ -803,6 +803,7 @@ fn publish_wanted(ctx: &state::EngineContext, wanted: std::collections::HashSet<
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum WarmPriority {
     TickCost,
+    Crossed,
     Ordinary,
     Funding,
 }
@@ -855,6 +856,29 @@ fn stable_warm_route(row: &shared::SpreadRow) -> bool {
     engine::scanner_common::directional_structural_regime_is_stable(
         row.structural_verified, row.has_structural_spread, row.structural_min, row.structural_max,
     )
+}
+
+// Freeze the veto before sorting. Both directions share a subscription and
+// a canonical history key. No history is needed to keep an ordinary slot.
+fn public_crossing_priority(
+    row: &shared::SpreadRow,
+    priority: WarmPriority,
+    now: i64,
+    both_blocked: impl FnOnce(&str, i64) -> bool,
+) -> WarmPriority {
+    if priority != WarmPriority::Ordinary || stable_warm_route(row) {
+        return priority;
+    }
+    let (a, b) = if row.exchange_a < row.exchange_b {
+        (&row.exchange_a, &row.exchange_b)
+    } else {
+        (&row.exchange_b, &row.exchange_a)
+    };
+    if both_blocked(&format!("{}|{a}|{b}", row.pair), now) {
+        WarmPriority::Crossed
+    } else {
+        priority
+    }
 }
 
 fn rank_public_warm_routes(rows: &mut Vec<WarmRoute<'_>>) {
@@ -1482,7 +1506,7 @@ async fn main() -> Result<()> {
                     let spreads: Vec<_> = ranked.iter().map(|(row, _, _)| (*row).clone()).collect();
 
                     // ── UPDATE L2 WANTED SET (demand-driven subscriptions) ──
-                    let (diagnostic_l2_pairs, public_l2_warm_pairs, ranked_rows, tick_cost_rows) = {
+                    let (diagnostic_l2_pairs, public_l2_warm_pairs, ranked_rows, tick_cost_rows, crossed_rows) = {
                         let mut wanted: std::collections::HashSet<String> =
                             t_e_ctx.owned_l2_wanted.read().await.iter().cloned().collect();
                         // Outcome capture owns these public subscriptions until
@@ -1667,12 +1691,18 @@ async fn main() -> Result<()> {
                                         Some(score)
                                     })
                                     .max_by(f64::total_cmp)?;
+                                let priority = public_crossing_priority(
+                                    row, priority, now_ms as i64, spreads::crossings::both_directions_blocked,
+                                );
                                 Some((row, score, priority))
                             })
                             .collect();
                         let ranked_rows = public_warm_rows.len() as u64;
                         let tick_cost_rows = public_warm_rows.iter()
                             .filter(|(_, _, priority)| *priority == WarmPriority::TickCost)
+                            .count() as u64;
+                        let crossed_rows = public_warm_rows.iter()
+                            .filter(|(_, _, priority)| *priority == WarmPriority::Crossed)
                             .count() as u64;
                         rank_public_warm_routes(&mut public_warm_rows);
                         prune_invalid_public_grids(&t_e_ctx, &real_profiles, &ts, now_ms as i64);
@@ -1830,7 +1860,7 @@ async fn main() -> Result<()> {
                             }
                         }
                         publish_wanted(&t_e_ctx, wanted);
-                        (t_e_ctx.diagnostic_l2_rows.len(), public_l2_warm_pairs, ranked_rows, tick_cost_rows)
+                        (t_e_ctx.diagnostic_l2_rows.len(), public_l2_warm_pairs, ranked_rows, tick_cost_rows, crossed_rows)
                     };
 
                     // ── EVALUATE SMART SIGNALS & RUN ENGINE ──
@@ -1849,6 +1879,7 @@ async fn main() -> Result<()> {
                         ("pair_cooldown_rows", "pair_cooldown_rows_total", cooldown_rows),
                         ("public_l2_ranked_rows", "public_l2_ranked_rows_total", ranked_rows),
                         ("public_l2_tick_cost_rows", "public_l2_tick_cost_rows_total", tick_cost_rows),
+                        ("public_l2_crossed_rows", "public_l2_crossed_rows_total", crossed_rows),
                     ] {
                         t_e_ctx.scanner_status.insert(metric.into(), count);
                         if count > 0 {
@@ -3051,6 +3082,60 @@ mod diagnostic_l2_tests {
         let expired = select(61_000, true);
         assert!(expired.contains("kucoin:P0USDT") && !ctx.public_l2_warm_rows.contains_key(key));
         assert!(expired.contains("kucoin:P16USDT"));
+    }
+
+    #[test]
+    fn public_crossing_priority_uses_both_venues_and_keeps_unknown_history() {
+        use WarmPriority::*;
+        let mut row = unstable_row();
+        row.structural_verified = false;
+        for _ in 0..2 {
+            assert_eq!(public_crossing_priority(&row, Ordinary, 123, |key, now| {
+                assert_eq!(key, "MOVRUSDT|binance|kucoin");
+                assert_eq!(now, 123);
+                true
+            }), Crossed);
+            assert_eq!(public_crossing_priority(&row, Ordinary, 124, |_, _| false), Ordinary);
+            std::mem::swap(&mut row.exchange_a, &mut row.exchange_b);
+        }
+        for tier in [Funding, TickCost] {
+            assert_eq!(public_crossing_priority(&row, tier, 123, |_, _| unreachable!()), tier);
+        }
+        row.structural_verified = true;
+        row.has_structural_spread = true;
+        assert_eq!(public_crossing_priority(&row, Ordinary, 123, |_, _| unreachable!()), Ordinary);
+    }
+
+    #[test]
+    fn crossed_depth_remains_a_fallback_until_a_slot_can_rotate() {
+        use WarmPriority::*;
+        let ctx = state::EngineContext::default();
+        let route = |name: &str| shared::SpreadRow { pair: name.into(), ..unstable_row() };
+        let (a, b, tick, lead) = (route("A"), route("B"), route("T"), route("F"));
+        let crossed = (&a, 0.7, Crossed);
+        let other = (&b, -0.8, Ordinary);
+        let mut rows = vec![crossed, other, (&tick, 0.9, TickCost), (&lead, 0.01, Funding)];
+        rank_public_warm_routes(&mut rows);
+        assert_eq!(
+            rows.iter().map(|row| row.0.pair.as_str()).collect::<Vec<_>>(),
+            ["F", "B", "A", "T"]
+        );
+        let select = |now, rows: &[WarmRoute<'_>]| {
+            let mut wanted = (0..37).map(|i| format!("binance:OWNED{i}")).collect();
+            assert_eq!(public_warm_slots(&wanted), 1);
+            refresh_public_warm_routes(
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], rows, now,
+            );
+            wanted
+        };
+        let first = select(1_000, &[crossed]);
+        assert!(first.contains("binance:A"));
+        assert_eq!(select(10_999, &[other, crossed]), first);
+        let next = select(11_000, &[other, crossed]);
+        assert!(next.contains("binance:B") && !next.contains("binance:A"));
+        assert_eq!(select(21_000, &[other, crossed]), next);
+        // A new scan can clear the veto. A can then compete on price again.
+        assert_eq!(select(21_001, &[(&a, 0.7, Ordinary), other]), first);
     }
 
     #[test]
