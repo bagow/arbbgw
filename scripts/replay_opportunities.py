@@ -351,6 +351,11 @@ def evaluate(sample, profile):
     return _price_candidate(sample, profile)
 
 
+def evaluate_for_confirmation(sample, profile):
+    """Keep an EMA scanner observation even if its immediate IOC would fail."""
+    return _price_candidate(sample, profile, confirmation_stage=True)
+
+
 def evaluate_minimum_lot(sample, profile):
     """Test a strictly smaller EMA lot with complete contemporaneous evidence."""
     return _price_candidate(sample, profile, minimum_lot=True)
@@ -399,7 +404,7 @@ def diagnose_nomination_sample(sample, profile, bypass_volume=False):
 
 
 def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, funding_rates=None,
-                     minimum_lot=False, funding_audit=None):
+                     minimum_lot=False, funding_audit=None, confirmation_stage=False):
     spread = sample.get("spread") or {}
     exchange_a, exchange_b = spread.get("exchangeA"), spread.get("exchangeB")
     if {exchange_a, exchange_b} != {"binance", "kucoin"}:
@@ -684,7 +689,7 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
                     selected = tighter
                     break
         limit_rejection, limit_a, limit_b, limit_gross, limit_stop_net, limit_movement = selected
-    if not diagnostic and limit_rejection:
+    if not diagnostic and limit_rejection and not confirmation_stage:
         return None, limit_rejection
 
     crossing = None
@@ -736,6 +741,9 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
             "ioc_rejection": limit_rejection,
             "both_pass": budget_pass and stop_pass and limit_rejection is None,
         }, "priced"
+    if limit_rejection:
+        event["ioc_rejection"] = limit_rejection
+        return event, limit_rejection
     return event, "eligible"
 
 
@@ -827,7 +835,7 @@ def summarize_nomination_diagnostics(
             bypass_volume=capture_reason == "low_volume_l1_nomination",
         )
         group["reasons"][reason] += 1
-        if reason == "priced" and event["both_pass"]:
+        if reason == "priced" and event["budget_pass"] and event["hard_stop_pass"]:
             event["reset_at_ms"] = group["reset_count"]
         else:
             group["reset_count"] += 1
@@ -879,7 +887,8 @@ def summarize_nomination_diagnostics(
         group.pop("reset_count")
         if exit_samples is not None:
             entry = confirmed_entry(
-                (event for event in events if event["both_pass"]), confirmation_ms,
+                (event for event in events if event["budget_pass"] and event["hard_stop_pass"]),
+                confirmation_ms,
             )
             group["paper_trade"] = (
                 nomination_paper_trade(entry, exit_samples(), profile, group["nomination_ms"])
@@ -908,6 +917,14 @@ def group_windows(events, gap_ms):
 
 
 def confirmed_entry(rows, confirmation_ms, max_observation_gap_ms=250, *, require_convergence=False):
+    """Return the first scanner confirmation with two admissible IOC limits."""
+    signals = scanner_confirmations(
+        rows, confirmation_ms, max_observation_gap_ms, require_convergence=require_convergence,
+    )
+    return next((event for event in signals if not event.get("ioc_rejection")), None)
+
+
+def scanner_confirmations(rows, confirmation_ms, max_observation_gap_ms=250, *, require_convergence=False):
     """Model the non-blocking production confirmation state machine.
 
     Require one eligible quantity throughout the window, monotone clocks
@@ -969,9 +986,12 @@ def confirmed_entry(rows, confirmation_ms, max_observation_gap_ms=250, *, requir
             and observed["book_a_updated_ms"] > initial["book_a_updated_ms"]
             and observed["book_b_updated_ms"] > initial["book_b_updated_ms"]
         ):
-            return observed
+            # Rust consumes the confirmation before managed entry checks
+            # the rounded limits. A rejected signal also needs a new window.
+            yield observed
+            initial = previous = None
+            continue
         previous = observed
-    return None
 
 
 def books_for_route(sample, route):
@@ -1234,7 +1254,7 @@ def observe_sample(sample, profile, state):
         state["funding_routes"].add((pair, direction, funding["settlement_ms"]))
         event, reason = None, "funding_priority"
     else:
-        event, reason = evaluate(sample, profile)
+        event, reason = evaluate_for_confirmation(sample, profile)
     state["reasons"][reason] += 1
     if event is not None:
         event["reset_at_ms"] = state["reset_at_ms"].get(key)
@@ -1307,7 +1327,8 @@ def summarize_evaluated(
             "eligible_samples": state["funding_reasons"]["eligible"],
             "distinct_route_settlements": len(state["funding_routes"]),
         },
-        "eligible_samples": len(events),
+        "eligible_samples": state["reasons"]["eligible"],
+        "scanner_samples": len(events),
         "independent_windows": len(windows),
         "durable_windows": durable,
         "confirmed_cycle_outcomes": dict(outcome_counts),
@@ -1325,7 +1346,7 @@ def summarize_evaluated(
             "Snapshots omit account preflight, listing age and some settlement deadlines.",
             "Without a full exit quote, a discovery L1 stop or unverifiable ticker leaves PnL unresolved. Unlabelled legacy rows use L2 only.",
             "Windows are independent. UNRESOLVED has null PnL. Observation gaps over 750 ms end the exit scan.",
-            "Confirmation resets after a gap over 250 ms between eligible observations.",
+            "Confirmation uses scanner observations at most 250 ms apart. Rounded IOC limits must pass on the confirming observation. A rejected signal starts a new wait.",
         ],
     }
 

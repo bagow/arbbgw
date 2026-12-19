@@ -359,14 +359,16 @@ class Forward:
         seq.append(event)
         if len(seq) > 24:
             del seq[:-24]
-        confirmed = replay.confirmed_entry(
+        confirmed = next(replay.scanner_confirmations(
             seq, 500, require_convergence=lane.endswith("_converging"),
-        )
+        ), None)
         if confirmed is None:
             return
         # Both opposing legs must fit the limits. Use the actual rounded caps,
         # not a mid-price or a hindsight-picked best entry.
         self.pending.pop(route, None)
+        if confirmed.get("ioc_rejection"):
+            return
         entry = dict(confirmed, entry_a=confirmed["ioc_limit_a"], entry_b=confirmed["ioc_limit_b"])
         if lane.endswith("_recent") and not self.history.supports(entry, config):
             return
@@ -762,7 +764,8 @@ class Analysis:
             return
         if regular:
             clears_l1 = self.economics(row, config)
-            event, reason = replay.evaluate(row, config) if funded is None else (None, "funding_priority")
+            event, reason = (replay.evaluate_for_confirmation(row, config)
+                             if funded is None else (None, "funding_priority"))
             self.counters["profile/" + reason] += 1
             if reason == "book_freshness":
                 # Separate unavailable retained books from failures on a route

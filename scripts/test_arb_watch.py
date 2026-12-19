@@ -320,6 +320,25 @@ class MonitorTests(unittest.TestCase):
         self.assertIsNone(a.forward.closed[0]["net_usdt"])
         self.assertEqual(a.forward.totals["no_persistence"]["wins"], 0)
 
+    def test_profile_waits_for_limits_only_on_the_confirmation_snapshot(self):
+        fixture = fixtures.ReplayParityTests()
+        fixture.setUp()
+        rows = fixture._vwap_confirmation_samples()
+        profile = dict(self.profile, **fixture.profile)
+        key = ("profile", "TESTUSDT")
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                analysis = watch.Analysis()
+                samples = rows[:2] + [self.next_books(rows[1], 250) if failed else rows[2]]
+                for row in samples:
+                    analysis.sample(dict(row, capture_reason="discovery"), profile)
+                self.assertEqual(analysis.counters["profile/ioc_hard_stop"], 3 if failed else 2)
+                self.assertFalse(any(k[:2] == key for k in analysis.forward.pending))
+                self.assertEqual(key in analysis.forward.open, not failed)
+                if failed:
+                    analysis.sample(dict(self.next_books(rows[2], 90), capture_reason="discovery"), profile)
+                    self.assertNotIn(key, analysis.forward.open)
+
     def test_l1_stop_or_missing_ticker_prevents_a_confirmed_paper_win(self):
         fixture = fixtures.ReplayParityTests()
         fixture.setUp()

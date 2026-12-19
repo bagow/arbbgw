@@ -32,7 +32,7 @@ class ReplayOpportunityTests(unittest.TestCase):
                 "a": {"label": "a", "max_holding_time_ms": 1_000},
                 "b": {"label": "b", "max_holding_time_ms": 1_000},
             }
-            with mock.patch.object(replay, "evaluate", side_effect=reject):
+            with mock.patch.object(replay, "evaluate_for_confirmation", side_effect=reject):
                 report = replay.summarize_database_profiles(database, "new", profiles)
 
             self.assertEqual(seen, [(1, "a"), (1, "b"), (2, "a"), (2, "b")])
@@ -78,7 +78,7 @@ class ReplayOpportunityTests(unittest.TestCase):
 
             profile = {"max_holding_time_ms": 1_000}
             with (
-                mock.patch.object(replay, "evaluate", side_effect=eligible),
+                mock.patch.object(replay, "evaluate_for_confirmation", side_effect=eligible),
                 mock.patch.object(replay, "simulate_exit", side_effect=exit_result) as simulated,
             ):
                 report = replay.summarize_database_profiles(
@@ -980,6 +980,52 @@ class ReplayParityTests(unittest.TestCase):
                         # Even zero movement gives -0.396822% on the sell
                         # notional and -0.401147% on the buy notional.
                         self.assertEqual((event, reason), (None, "ioc_hard_stop"))
+
+    def _vwap_confirmation_samples(self):
+        self.profile.update(notional_usdt=6, min_depth_percent=500, min_entry_spread=1,
+                            min_structural_deviation=0.35, hard_stop_percent=0.4)
+        self.sample["spec_a"]["quantity_step"] = 0.001
+        self.sample["book_b"]["bids"] = [[99.97, 2]]
+        rows = []
+        for ms in (100_000, 100_250, 100_500):
+            row = copy.deepcopy(self.sample)
+            row["recorded_ms"] = ms
+            for book in (row["book_a"], row["book_b"]):
+                book.update(updated_ms=ms, received_ms=ms)
+            # Only the last snapshot covers all 0.06 coins at the best bid.
+            bids = [[101.18, 2]] if ms == 100_500 else [[101.20, 0.059], [101.09, 2]]
+            bid = bids[0][0]
+            row["book_a"].update(bids=bids, asks=[[bid + 0.04, 2]])
+            row["spread"].update(bidA=bid, askA=bid + 0.04, bidB=99.97, spread=bid - 100)
+            rows.append(row)
+
+        return rows
+
+    def test_vwap_confirmation_precedes_ioc_limit_checks(self):
+        rows = self._vwap_confirmation_samples()
+        priced = [replay.diagnose_nomination_sample(row, self.profile)[0] for row in rows]
+        self.assertTrue(all(e["budget_pass"] and e["hard_stop_pass"] for e in priced))
+        self.assertEqual([e["ioc_rejection"] for e in priced], ["ioc_hard_stop", "ioc_hard_stop", None])
+        self.assertIs(replay.confirmed_entry(priced, 500), priced[-1])
+        report = replay.summarize(rows, self.profile)
+        self.assertEqual([e["entry_ms"] for e in report["confirmed_cycles"]], [100_500])
+        self.assertEqual(report["reasons"], {"ioc_hard_stop": 2, "eligible": 1})
+        self.assertEqual((report["scanner_samples"], report["eligible_samples"]), (3, 1))
+        self.assertEqual(replay.evaluate(rows[0], self.profile), (None, "ioc_hard_stop"))
+
+    def test_failed_limits_consume_confirmation_and_require_another_full_window(self):
+        first, _, last = self._vwap_confirmation_samples()
+        rows = []
+        for i in range(6):
+            row = copy.deepcopy(first if i < 3 else last)
+            stamp = 100_000 + 250 * i
+            row["recorded_ms"] = stamp
+            for key in ("book_a", "book_b"):
+                row[key].update(updated_ms=stamp, received_ms=stamp)
+            rows.append(row)
+        self.assertFalse(replay.summarize(rows[:5], self.profile)["confirmed_cycles"])
+        report = replay.summarize(rows, self.profile)
+        self.assertEqual([e["entry_ms"] for e in report["confirmed_cycles"]], [101_250])
 
     def test_missing_reverse_liquidation_cannot_pass_the_stop_check(self):
         original = replay.initial_liquidation_net_pct
