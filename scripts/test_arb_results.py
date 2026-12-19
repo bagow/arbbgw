@@ -27,6 +27,7 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("Проверку не прошёл только KuCoin | 3", report)
         self.assertIn("хотя бы один из стаканов | 2", report)
         self.assertIn("до его обновления в текущем цикле", report)
+        self.assertNotIn("L1 выше порога", report)
         err = results.subprocess.CalledProcessError
         ok = results.subprocess.CompletedProcess([], 0, stdout=b"{}")
         with patch.dict(results.os.environ, ARB_OBSERVER_HOST="192.0.2.1"), patch.object(
@@ -40,6 +41,24 @@ class ResultsTests(unittest.TestCase):
             with self.assertRaises(err):
                 results.fetch(12)
             self.assertEqual(call.call_count, 1)
+
+    def test_profile_table_separates_l1_budget_from_rejection_and_keeps_all_counts(self):
+        counts = self.state["analysis"]["counts"]
+        counts.update({"profile/book_skew": 2, "profile/eligible": 1, "l1/reached": 6,
+                       "profile_l1/above/book_freshness": 1, "profile_l1/insufficient/book_freshness": 2,
+                       "profile_l1/unknown/book_freshness": 2, "profile_l1/unknown/book_skew": 2,
+                       "profile_l1/above/eligible": 1})
+        report = results.render(self.state, self.state["as_of_ms"])
+        self.assertIn("L1 выше порога | L1 на пороге или ниже | Недостаточно данных |", report)
+        self.assertIn("актуальные комиссии обеих бирж", report)
+        self.assertIn("стакан устарел или не прошёл проверку | 5 | 1 | 2 | 2 |", report)
+        self.assertIn("время стаканов расходится | 2 | 0 | 0 | 2 |", report)
+        self.assertIn("требуется подтверждение | 1 | 1 | 0 | 0 |", report)
+        self.assertIn("| Всего | 8 | 2 | 2 | 4 |", report)
+        del counts["profile_l1/unknown/book_skew"]
+        report = results.render(self.state, self.state["as_of_ms"])
+        self.assertNotIn("L1 выше порога", report)
+        self.assertIn("время стаканов расходится | 2 |", report)
 
     def test_distinguishes_funding_checks_archive_skips_and_live_routes(self):
         analysis = self.state["analysis"]

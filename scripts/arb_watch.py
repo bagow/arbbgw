@@ -392,6 +392,29 @@ def history_reason(spread):
     return "stable" if replay.directional_structural_regime_is_stable(spread) else "invalid_range"
 
 
+def profile_l1_group(row, config, delta):
+    """Compare observed L1 economics independently of the first profile rejection."""
+    sp, now = row["spread"], row["recorded_ms"]
+    if delta is None or not math.isfinite(delta) or row.get("nomination_ms") is not None:
+        return "unknown"
+    sigma = sp.get("spread_sigma_pct")
+    if config.get("k_sigma", 0) > 0 and (
+            type(sigma) not in (float, int) or not math.isfinite(sigma) or sigma < 0):
+        return "unknown"
+    overrides = config.get("fee_overrides") or {}
+    for leg in "AB":
+        source = sp.get("sourceMs" + leg)
+        fee = "fee_" + leg.lower()
+        if (type(source) is not int or source > now
+                or not replay.fresh_timestamp(source // 1000 * 1000, now, 1999)
+                or type(row.get(fee)) not in (float, int)
+                or sp.get("exchange" + leg) in overrides
+                or not replay.fee_fresh_for_entry(row.get(fee + "_updated_ms"), now, config)):
+            return "unknown"
+    # The estimate counter also includes equality. A positive budget requires more.
+    return "above" if delta > 0 else "insufficient"
+
+
 class DiscoveryL1:
     """Sample the public ranking independently of which L2 books were retained."""
     MAX_AGE_MS = 3000
@@ -657,28 +680,41 @@ class Analysis:
                 return False
         return True
 
-    def economics(self, row, config):
-        """Record depth diagnostics and return whether the ticker clears the hurdle."""
+    def estimate_l1(self, row, config):
         sp = row["spread"]
         reason = history_reason(sp)
         if reason != "stable":
             self.counters["l1/unstable"] += 1
             self.counters["history/" + reason] += 1
-            return False
+            return None
         short_a = sp["direction"].partition(">")[0] == sp["exchangeA"]
         cost = replay.directional_ioc_break_even_pct(*replay.sample_fees(row, config), short_a, sp["spread"])
-        if cost is None:
+        reserve = sp.get("structural_spread")
+        if cost is None or type(reserve) not in (float, int) or not math.isfinite(reserve):
             self.counters["l1/no_estimate"] += 1
-            return False
+            return None
         deviation = max(config["min_structural_deviation"],
                         config.get("k_sigma", 0) * (sp.get("spread_sigma_pct") or 0))
-        hurdle = max(config["min_entry_spread"], max(0, sp["structural_spread"]) + cost + deviation)
+        hurdle = max(config["min_entry_spread"], max(0, reserve) + cost + deviation)
         delta = sp["spread"] - hurdle
         self.counters["l1/below" if delta < 0 else "l1/reached"] += 1
         pair = sp["pair"]
         if pair not in self.nearest or self.nearest[pair]["delta_pct"] < delta:
             self.nearest[pair] = dict(pair=pair, recorded_ms=row["recorded_ms"],
                                       gross_pct=sp["spread"], hurdle_pct=hurdle, delta_pct=delta)
+        return delta, hurdle, short_a
+
+    def economics(self, row, config, *, profile_reason=None):
+        """Record depth diagnostics and return whether the ticker clears the hurdle."""
+        estimate = self.estimate_l1(row, config)
+        if profile_reason is not None:
+            group = profile_l1_group(row, config, estimate[0] if estimate else None)
+            self.counters[f"profile_l1/{group}/{profile_reason}"] += 1
+        if estimate is None:
+            return False
+        delta, hurdle, short_a = estimate
+        sp = row["spread"]
+        pair = sp["pair"]
         example = self.depth_candidate(row, delta)
         if delta < 0 and not example:
             return False
@@ -805,9 +841,9 @@ class Analysis:
                 self.forward.consider("no_persistence", row, None, config)
             return
         if regular:
-            clears_l1 = self.economics(row, config)
             event, reason = (replay.evaluate_for_confirmation(row, config)
                              if funded is None else (None, "funding_priority"))
+            clears_l1 = self.economics(row, config, profile_reason=reason)
             self.counters["profile/" + reason] += 1
             if reason == "book_freshness":
                 # Separate unavailable retained books from failures on a route

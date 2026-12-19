@@ -175,7 +175,16 @@ def bounded_ioc_price(worst, buy, movement_pct, tick):
         return None
 
     def bounded(price):
-        steps = math.floor(price / tick + 1e-10) if buy else math.ceil(price / tick - 1e-10)
+        ratio = price / tick
+        nearest = round(ratio)
+        # Match orders::bounded_price without expanding the movement cap.
+        if abs(ratio - nearest) > 1e-10 and nearest >= 1 and tick < 100_000_000:
+            units = round(tick * 100_000_000)
+            total = nearest * units
+            if (units >= 1 and total < 2**53 and units / 100_000_000 == tick
+                    and total / 100_000_000 == price):
+                return price
+        steps = math.floor(ratio + 1e-10) if buy else math.ceil(ratio - 1e-10)
         return steps * tick
 
     limit = bounded(raw)

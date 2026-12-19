@@ -668,8 +668,61 @@ class MonitorTests(unittest.TestCase):
         best, = a.snapshot()["nearest"]
         self.assertAlmostEqual(best["delta_pct"], 0.2)
         self.assertEqual(a.counters["l2/priced"], 1)
+        self.assertEqual(a.counters["profile_l1/unknown/book_freshness"], 1)
+        self.assertEqual(a.counters["profile_l1/unknown/fee_freshness"], 1)
         self.assertEqual(a.snapshot()["execution"][0]["quantity"], 1)
         self.assertFalse(a.forward.open)
+
+    def test_profile_rejections_keep_their_independent_l1_budget(self):
+        a = watch.Analysis()
+        for i, baseline in enumerate((0.2, 1.0, 0.2, 0.2)):
+            row = self.depth_sample(100 * i, baseline)
+            if i == 2:
+                row["spread"]["has_structural_spread"] = False
+            if i == 3:
+                row["book_a"]["received_ms"] -= 450
+            else:
+                row["book_a"]["updated_ms"] = 0
+            a.sample(row, self.profile)
+        counts = a.snapshot()["counts"]
+        self.assertEqual(counts["profile/book_freshness"], 3)
+        self.assertEqual(counts["profile/book_skew"], 1)
+        self.assertEqual(counts["profile_l1/above/book_skew"], 1)
+        for group in ("above", "insufficient", "unknown"):
+            self.assertEqual(counts[f"profile_l1/{group}/book_freshness"], 1)
+        self.assertEqual(counts["l1/reached"], 2)
+        self.assertEqual(counts["l1/below"], 1)
+        self.assertEqual(counts["l1/unstable"], 1)
+        a.sample(dict(row, build_sha="next", capture_reason="outcome_followup"), self.profile)
+        self.assertFalse(any(k.startswith("profile_l1/") for k in a.counters))
+
+    def test_l1_groups_require_both_live_quotes_and_confirmed_fees(self):
+        row = self.depth_sample(baseline=0.2)
+        now = row["recorded_ms"]
+        self.assertEqual(watch.profile_l1_group(row, self.profile, 0), "insufficient")
+        for leg in "ab":
+            for change in ("missing", "expired", "future", "override", "undated", "old", "no_rate"):
+                with self.subTest(leg=leg, change=change):
+                    a = watch.Analysis()
+                    sample = copy.deepcopy(row)
+                    sample["book_a"]["updated_ms"] = 0
+                    config = dict(self.profile)
+                    if change == "override":
+                        config["fee_overrides"] = {sample["spread"]["exchange" + leg.upper()]: 0.0004}
+                    elif change in ("undated", "old"):
+                        sample["spread"]["sourceMs" + leg.upper()] = None if change == "undated" else now - 2000
+                    elif change == "no_rate":
+                        sample.pop("fee_" + leg)
+                    else:
+                        sample["fee_" + leg + "_updated_ms"] = dict(
+                            missing=None, expired=1, future=now + 1)[change]
+                        if change == "expired":
+                            sample["recorded_ms"] = 3_000_000
+                            sample["spread"].update(sourceMsA=3_000_000, sourceMsB=3_000_000)
+                    a.sample(sample, config)
+                    self.assertEqual(a.counters["profile_l1/unknown/book_freshness"], 1)
+                    self.assertEqual(a.counters["profile_l1/above/book_freshness"], 0)
+                    self.assertEqual(a.counters["l1/no_estimate" if change == "no_rate" else "l1/reached"], 1)
 
     def test_l1_hurdle_reserves_the_short_fee_for_each_direction(self):
         config = dict(self.profile, min_entry_spread=1, min_structural_deviation=0.35)

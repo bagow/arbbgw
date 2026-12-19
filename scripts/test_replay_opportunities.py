@@ -1187,6 +1187,33 @@ class ReplayParityTests(unittest.TestCase):
             self.assertLessEqual(sell, 101.05)
             self.assertGreaterEqual(buy, 100)
 
+    def test_exact_decimal_limits_remain_reachable_above_a_million_ticks(self):
+        for price, tick in [(1.048577, 1e-6), (10.4858, 1e-5)]:
+            for buy in (True, False):
+                self.assertEqual(replay.bounded_ioc_price(price, buy, 0, tick), price)
+                for offset in (-0.0001, 0.0001):
+                    self.assertIsNone(replay.bounded_ioc_price(price + offset * tick, buy, 0, tick))
+
+    def test_full_lot_can_reach_the_exact_last_tick_without_extra_slippage(self):
+        self.profile.update(notional_usdt=6, min_depth_percent=500, min_entry_spread=1,
+                            min_structural_deviation=0.35, hard_stop_percent=0.4)
+        row = self.sample
+        for key in ("spec_a", "spec_b"):
+            row[key].update(quantity_step=1, price_tick=1e-6)
+        row["spread"].update(spread=(1.049 / 1.036 - 1) * 100, structural_spread=0.56,
+                             bidA=1.049, askA=1.049001, bidB=1.035999, askB=1.036)
+        row["book_a"].update(bids=[[1.049, 5], [1.048577, 100]], asks=[[1.049001, 100]])
+        row["book_b"].update(bids=[[1.035999, 100]], asks=[[1.036, 100]])
+        event, reason = replay.evaluate(row, self.profile)
+        self.assertEqual(reason, "eligible")
+        self.assertEqual(event["quantity"], 6)
+        self.assertEqual(event["ioc_movement_pct"], 0)
+        self.assertEqual(event["ioc_limit_a"], 1.048577)
+        self.assertEqual(event["ioc_limit_b"], 1.036)
+        self.assertGreater(event["ioc_limit_spread_pct"], event["required_pct"])
+        row["spread"]["structural_spread"] += 0.004
+        self.assertEqual(replay.evaluate(row, self.profile)[1], "ioc_entry_budget")
+
     def test_rounding_keeps_the_last_consumed_level_reachable(self):
         for buy in (True, False):
             self.assertIsNone(replay.bounded_ioc_price(100.005, buy, 0, 0.01))

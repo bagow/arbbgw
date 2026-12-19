@@ -208,6 +208,8 @@ pub struct EngineContext {
     pub closing_in_flight: Arc<DashMap<i64, bool>>,
     pub owned_l2_wanted: Arc<tokio::sync::RwLock<Vec<String>>>,
     pub supervisor_tick_ms: Arc<std::sync::atomic::AtomicI64>,
+    /// A completed entry can interrupt the supervisor's periodic wait.
+    pub supervisor_wake: Arc<Notify>,
     /// Risk Kill-Switch: Number of consecutive delta trims. Reset on successful symmetric execution.
     pub consecutive_trims: Arc<std::sync::atomic::AtomicU32>,
     /// Risk exits since the last operator reset (process-local). A successful
@@ -261,6 +263,7 @@ impl Default for EngineContext {
             closing_in_flight: Arc::new(DashMap::new()),
             owned_l2_wanted: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             supervisor_tick_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            supervisor_wake: Arc::new(Notify::new()),
             consecutive_trims: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             consecutive_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             is_killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),

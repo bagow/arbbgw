@@ -276,6 +276,15 @@ pub(super) struct TradeGuard {
     ctx: Arc<EngineContext>,
     id: i64,
 }
+impl TradeGuard {
+    fn finish_entry(self) {
+        let wake = Arc::clone(&self.ctx.supervisor_wake);
+        drop(self);
+        // The supervisor can now claim the trade. A permit survives the gap
+        // between its last journal snapshot and the start of its wait.
+        wake.notify_one();
+    }
+}
 impl Drop for TradeGuard {
     fn drop(&mut self) {
         self.ctx.closing_in_flight.remove(&self.id);
@@ -1932,6 +1941,7 @@ async fn enter(
         }
         ctx.pair_cooldown
             .insert(s.pair.clone(), now_ms() + ts.pair_cooldown_ms);
+        guard.finish_entry();
         return Ok(());
     }
     Ok(())
@@ -1999,6 +2009,10 @@ fn fit_entry_limits(
     Err(first_error.unwrap_or("rejected_ioc_limits"))
 }
 
+async fn wait_for_supervisor_tick(ctx: &EngineContext, delay: std::time::Duration) {
+    let _ = tokio::time::timeout(delay, ctx.supervisor_wake.notified()).await;
+}
+
 pub fn supervise(
     j: Journal,
     http: Client,
@@ -2064,7 +2078,7 @@ pub fn supervise(
             } else {
                 std::time::Duration::from_millis(100)
             };
-            tokio::time::sleep(cadence.saturating_sub(cycle_started.elapsed())).await;
+            wait_for_supervisor_tick(&ctx, cadence.saturating_sub(cycle_started.elapsed())).await;
         }
     });
 }
@@ -2507,6 +2521,37 @@ async fn manage(
 mod transport_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn entry_finishing_between_snapshot_and_wait_wakes_the_supervisor_once() {
+        use futures_util::FutureExt;
+        let ctx = Arc::new(EngineContext::default());
+        let guard = claim(&ctx, 42).unwrap();
+        // The previous snapshot saw the entry while dispatch still owned it.
+        assert!(claim(&ctx, 42).is_none());
+        guard.finish_entry();
+        let wait = || wait_for_supervisor_tick(&ctx, std::time::Duration::from_secs(60));
+        assert!(wait().now_or_never().is_some());
+        drop(claim(&ctx, 42).unwrap());
+        assert!(wait().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn completed_entry_interrupts_an_active_wait_and_periodic_ticks_continue() {
+        use std::time::Duration;
+        let ctx = Arc::new(EngineContext::default());
+        let wait = wait_for_supervisor_tick(&ctx, Duration::from_secs(60));
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        claim(&ctx, 42).unwrap().finish_entry();
+        assert!(futures_util::poll!(wait.as_mut()).is_ready());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_supervisor_tick(&ctx, Duration::ZERO),
+        )
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn entry_fees_must_cover_the_position_and_exit_window() {
         let now = 5_000_000;
@@ -2796,6 +2841,15 @@ mod transport_tests {
             assert!(reachable_entry_price(quote(0.123456789), 1e-9, buy, 0.0).is_none());
             assert!(reachable_entry_price(quote(0.04006), 0.00001, buy, 0.0).is_some());
             assert!(reachable_entry_price(quote(100.0), 0.0, buy, 0.0).is_none());
+            for (price, tick) in [(1.048577, 1e-6), (10.4858, 1e-5)] {
+                assert_eq!(reachable_entry_price(quote(price), tick, buy, 0.0), Some(price));
+                for offset in [-0.0001, 0.0001] {
+                    let off_grid = price + offset * tick;
+                    assert!(reachable_entry_price(quote(off_grid), tick, buy, 0.0).is_none());
+                    let limit = super::super::orders::bounded_price(off_grid, tick, buy);
+                    assert!(if buy { limit <= off_grid } else { limit >= off_grid });
+                }
+            }
         }
     }
 

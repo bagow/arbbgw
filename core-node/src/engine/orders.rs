@@ -125,10 +125,25 @@ impl OrderObservation {
 
 /// Round towards safety: a buy cannot exceed its price cap; a sell cannot go below its floor.
 pub fn bounded_price(price: f64, tick: f64, buy: bool) -> f64 {
+    let steps = price / tick;
+    let nearest = steps.round();
+    // Above a million ticks, division of two exact decimal inputs can
+    // miss the integer by more than 1e-10. Keep the original limit only
+    // if the wire grid reconstructs it exactly using safe integer units.
+    if (steps - nearest).abs() > 1e-10 && nearest >= 1.0 {
+        const SCALE: f64 = 100_000_000.0;
+        let units = (tick * SCALE).round();
+        let total = nearest * units;
+        if units >= 1.0 && total < (1u64 << 53) as f64
+            && units / SCALE == tick && total / SCALE == price
+        {
+            return price;
+        }
+    }
     if buy {
-        ((price / tick) + 1e-10).floor() * tick
+        (steps + 1e-10).floor() * tick
     } else {
-        ((price / tick) - 1e-10).ceil() * tick
+        (steps - 1e-10).ceil() * tick
     }
 }
 

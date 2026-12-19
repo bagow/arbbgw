@@ -141,6 +141,30 @@ def stop_estimate(row):
     return f"{value:+.4f}" if type(value) in (float, int) and math.isfinite(value) else "—"
 
 
+def profile_checks(reasons, counts):
+    groups = ("above", "insufficient", "unknown")
+    split = {reason: [counts.get(f"profile_l1/{group}/{reason}", 0) for group in groups]
+             for reason, _ in reasons}
+    # Older observers retained only marginal totals. Never infer their overlap.
+    complete = any(n for _, n in reasons) and all(n == sum(split[reason]) for reason, n in reasons)
+    header = "| Первое условие при проверке профиля | Снимков |"
+    if complete:
+        lines = ["Спред по лучшим ценам (L1) должен превышать порог с учётом затрат и запаса профиля. "
+                 "Для сравнения нужны подтверждённая история спреда, свежие котировки "
+                 "и актуальные комиссии обеих бирж.", "",
+                 header + " L1 выше порога | L1 на пороге или ниже | Недостаточно данных |",
+                 "|---|---:|---:|---:|---:|"]
+    else:
+        lines = [header, "|---|---:|"]
+    for reason, n in sorted(reasons, key=lambda x: -x[1]):
+        detail = "".join(f" {v} |" for v in split[reason]) if complete else ""
+        lines.append(f"| {CHECKS.get(reason, reason)} | {n} |{detail}")
+    if complete:
+        totals = [sum(column) for column in zip(*split.values())]
+        lines.append(f"| Всего | {sum(totals)} |" + "".join(f" {v} |" for v in totals))
+    return lines
+
+
 def lot_comparison(analysis, profile):
     results = {key.split("/", 1)[1]: n for key, n in analysis["counts"].items()
                if key.startswith("min_lot/") and n}
@@ -404,7 +428,7 @@ def render(s, now, offline=False):
     reached = counts.get("l1/reached", 0)
     if "l1/below" in counts or reached:
         lines += [f"Из {counts.get('l1/below', 0) + reached} обычных снимков с устойчивой EMA "
-                  f"и достаточным объёмом в окне входа порог на лучших ценах достигнут {reached} раз.",
+                  f"и достаточным объёмом в окне входа оценочный порог на лучших ценах достигнут {reached} раз.",
                   "Расчёт использует доступные оценки комиссий до проверки свежести данных. "
                   "Для каждой пары ниже приведено наибольшее превышение порога или наименьшая нехватка.",
                   "", "| Пара | Лучшие цены, % | Порог, % | Разница, п. п. | Время по Киеву |",
@@ -451,7 +475,7 @@ def render(s, now, offline=False):
                          f"{p['gross_pct']:.4f} | {p['required_pct']:.4f} | {stop_estimate(p)} |")
         lines.append("")
     if reached:
-        lines += ["Для снимков, достигших порога на лучших ценах, отдельно проверена глубина стаканов.", ""]
+        lines += ["Для снимков, достигших оценочного порога на лучших ценах, отдельно проверена глубина стаканов.", ""]
         for k, n in sorted(counts.items()):
             if k.startswith("l2/"):
                 name = k.split("/", 1)[1]
@@ -464,9 +488,7 @@ def render(s, now, offline=False):
     if reasons:
         if comparison:
             lines += ["### Проверка стандартного лота", ""]
-        lines += ["| Первое условие при проверке профиля | Снимков |", "|---|---:|"]
-        for reason, n in sorted(reasons, key=lambda x: -x[1]):
-            lines.append(f"| {CHECKS.get(reason, reason)} | {n} |")
+        lines += profile_checks(reasons, counts)
     routes = analysis.get("profile_reasons")
     total = sum(n for _, n in reasons)
     if routes is None:
