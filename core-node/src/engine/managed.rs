@@ -1,4 +1,5 @@
 //! Order ownership, bounded entries and independent position supervision.
+mod commit_check;
 mod exit_marks;
 
 use super::{
@@ -907,10 +908,13 @@ async fn dispatch_using(
     transport: &dyn OrderTransport,
 ) -> anyhow::Result<OrderObservation> {
     let mut known = o.observation.clone();
-    match transport.submit(&o.request).await {
+    let submit_start = std::time::Instant::now();
+    let result = transport.submit(&o.request).await;
+    let submit_us = submit_start.elapsed().as_micros();
+    match result {
         Ok(v) => {
             j.observe(o, v.clone()).await?;
-            j.execution_event(o.trade_id, &o.request.client_id, "SUBMIT_RETURNED", Some(format!("state={:?};filled={}", v.state, v.filled_quantity))).await?;
+            j.execution_event(o.trade_id, &o.request.client_id, "SUBMIT_RETURNED", Some(format!("state={:?};filled={};submit_us={submit_us}", v.state, v.filled_quantity))).await?;
             known = v;
         }
         Err(e) => {
@@ -974,7 +978,7 @@ async fn enter(
 ) -> anyhow::Result<()> {
     // Existing unowned positions must be reconciled, not silently absorbed by a new trade.
     for mut s in signals.into_iter().take(3) {
-        let signal_received_ms = now_ms();
+        let entry_clock = std::time::Instant::now();
         record_entry_decision(ctx, "signal_received");
         if ctx.is_killed.load(Ordering::Acquire) {
             record_entry_decision(ctx, "rejected_kill_switch");
@@ -1237,7 +1241,7 @@ async fn enter(
             tracing::info!(
                 "[managed] Direction confirmation rejected {} after {}ms: executable L2 widened {:.4}% -> {:.4}%",
                 s.pair,
-                now_ms().saturating_sub(signal_received_ms),
+                entry_clock.elapsed().as_millis(),
                 s.spread,
                 gross,
             );
@@ -1320,13 +1324,34 @@ async fn enter(
         let mut order_a = request(&t, "A", s.target_qty_a, limit_a, false);
         let mut order_b = request(&t, "B", s.target_qty_b, limit_b, false);
         let owner_ctx = Arc::clone(ctx);
+        let check_ctx = Arc::clone(ctx);
+        let check_prices = Arc::clone(prices);
+        let prepared = commit_check::Prepared {
+            fees: (fee_a, fee_b),
+            spread: gross,
+            deadline: funding_deadline_ms,
+            capture: funding_settlements_ms.zip(funding_rate_a.zip(funding_rate_b)),
+        };
+        let check_started = std::time::Instant::now();
         let reservation = j.reserve_and_claim_entry(
             plan,
             &[order_a.clone(), order_b.clone()],
+            move |signal, profile| commit_check::validate(
+                &check_ctx, &check_prices, signal, profile, prepared,
+            ),
             move |id| claim(&owner_ctx, id),
         ).await?;
+        let reservation_us = check_started.elapsed().as_micros();
         let guard = match reservation {
             EntryReservation::Reserved(guard) => guard,
+            EntryReservation::MarketChanged(reason) => {
+                record_entry_decision(ctx, reason);
+                tracing::info!(
+                    "[managed] {} entry rolled back before dispatch: {} reservation_us={}",
+                    s.pair, reason, reservation_us,
+                );
+                continue;
+            }
             EntryReservation::DailyLossLimit(daily) => {
                 kill(ctx,j,format!("Daily VERIFIED loss limit reached for {}: {:.4} <= -{:.4} USDT",p.id,daily,p.daily_loss_limit_usdt)).await;
                 return Ok(());
@@ -1355,23 +1380,21 @@ async fn enter(
         let id = guard.id;
         t.id=id; order_a.trade_id=id; order_b.trade_id=id;
         record_entry_decision(ctx, "trade_reserved_and_prepared");
-        let dispatch_clock = std::time::Instant::now();
         let (fill_a, fill_b) = tokio::join!(
             async {
-                let offset_ns = dispatch_clock.elapsed().as_nanos();
+                let offset_ns = entry_clock.elapsed().as_nanos();
                 (offset_ns, dispatch_prepared(j, &order_a, http, keys).await)
             },
             async {
-                let offset_ns = dispatch_clock.elapsed().as_nanos();
+                let offset_ns = entry_clock.elapsed().as_nanos();
                 (offset_ns, dispatch_prepared(j, &order_b, http, keys).await)
             },
         );
         let dispatch_gap_ns = fill_a.0.abs_diff(fill_b.0);
         tracing::info!(
-            "[managed] Dual WS IOC tasks started for {} {}ms after signal; local task-start gap={}ns",
-            s.pair,
-            now_ms().saturating_sub(signal_received_ms),
-            dispatch_gap_ns,
+            "[managed] Dual WS IOC trade={} pair={} reservation_us={} entry_to_start_a_us={} entry_to_start_b_us={} start_gap_ns={} entry_to_join_us={}",
+            id, s.pair, reservation_us, fill_a.0 / 1_000, fill_b.0 / 1_000, dispatch_gap_ns,
+            entry_clock.elapsed().as_micros(),
         );
         let mut fill_a = fill_a.1?;
         let mut fill_b = fill_b.1?;

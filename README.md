@@ -43,6 +43,8 @@ The scanner confirms updates from the same books it priced. The full stop buffer
 
 In `/health`, `scanner_status` separates public funding probes, funding basis failures, uncovered liquidation costs and ordinary EMA budget failures. Observation totals count repeated ticks. `entry_decisions.tightened_ioc_limits` counts times the price allowance was reduced before reservation. Check the execution journal for actual submissions and fills.
 
+The entry transaction stages the trade and both orders, then rechecks local readiness, fees, funding clocks, fresh depth, both fixed IOC limits and the cost of closing. A failed check rolls back both intents before dispatch. Look for `rejected_commit_*` in `entry_decisions`. Prices can still move between commit and execution. For successful reservations the engine log separates SQLite reservation time, each local dispatch start measured from the beginning of entry processing, and the time when both tasks finish. `submit_us` on a successful `SUBMIT_RETURNED` event measures the connector call before journal writes. It does not measure the exchange's fill time.
+
 ## Safety and accounting
 
 Trade states are `ENTRY → OPEN → CLOSING → CLOSED`; `RECONCILING` means an exchange outcome is still unknown, and `CANCELLED` means no entry fill. Each leg tracks opened and closed base quantity separately.
@@ -112,7 +114,7 @@ python3 -IsB scripts/arb_results.py --after-id "$BASELINE" \
 
 The desktop process polls once a minute, marks stale results and notifies the logged-in user on the first winning hedge and on completion. When both events are first seen together, it sends one completion notification. The output directory holds the last report and delivery markers. Treat these reports as private trading history.
 
-The shadow writer trims expired rows in each transaction. It accepts up to 12 queued batches without blocking execution. In `/health`, `scanner_status` includes `shadow_written_batches_total`, `shadow_dropped_batches_total` (queue), `shadow_failed_batches_total` (persistence) and `shadow_peak_queued_batches`. The observer counts gaps between recorded batches separately from missing or stale data for individual pairs.
+The shadow writer trims expired rows in each transaction. It can queue up to 12 batches. Before preparing each sample the engine tries to reserve one slot. If none is available it counts one skipped sampling attempt and moves on without reading or serializing the books. In `/health`, `scanner_status` includes `shadow_written_batches_total`, `shadow_dropped_batches_total` (queue), `shadow_failed_batches_total` (persistence) and `shadow_peak_queued_batches`. The observer counts gaps between recorded batches separately from missing or stale data for individual pairs. The desktop report distinguishes observer backlog from engine drops and shows frequent profile checks by pair separately from funding checks. A saved diagnostic nomination carries the original L1 quote at `nomination_ms`. Only its books are sampled at `recorded_ms`.
 
 The shadow sampler reserves up to four of the existing 20 recording slots for tracking subsequent quotes. An `outcome_followup` record contains the venue and pair identifiers and the current books. It can value an existing simulated position and cannot start another one. Neither a retained pair nor a recorded quote requests market data or initiates a trade. A gap longer than 750 ms leaves the nomination outcome unresolved.
 

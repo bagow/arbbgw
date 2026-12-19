@@ -16,6 +16,8 @@ static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static BATCHES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static MAX_QUEUED: AtomicU64 = AtomicU64::new(0);
 
+/// Written counts committed batches. Failed includes checkpoint refusals and
+/// write errors. Peak samples queue occupancy after sending a nonempty batch.
 pub fn metrics() -> [(&'static str, u64); 4] {
     [
         (
@@ -37,13 +39,17 @@ pub fn metrics() -> [(&'static str, u64); 4] {
     ]
 }
 
-pub fn enqueue(tx: &mpsc::Sender<Vec<String>>, rows: Vec<String>) {
-    if rows.is_empty() {
-        return;
-    }
-    if tx.try_send(rows).is_err() {
+/// A drop counts one sampling attempt skipped because the queue was full
+/// or closed. Its row count is unknown. Empty builds release their permit
+/// without contributing to the peak, written, failed or dropped counters.
+pub fn enqueue(tx: &mpsc::Sender<Vec<String>>, build: impl FnOnce() -> Vec<String>) {
+    let Ok(permit) = tx.try_reserve() else {
         QUEUE_DROPS.fetch_add(1, Ordering::Relaxed);
-    } else {
+        return;
+    };
+    let rows = build();
+    if !rows.is_empty() {
+        permit.send(rows);
         MAX_QUEUED.fetch_max(
             (tx.max_capacity() - tx.capacity()) as u64,
             Ordering::Relaxed,
@@ -76,10 +82,47 @@ fn shadow_wal_requires_checkpoint(wal_bytes: u64) -> bool {
     wal_bytes > MAX_SHADOW_WAL_BYTES
 }
 
+fn write_failed(error: impl std::fmt::Display) {
+    WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
+    tracing::warn!("Shadow recording failed: {error}");
+}
+
+fn wal_ready(
+    db: &rusqlite::Connection,
+    wal_path: &std::path::Path,
+    last_warning: &mut Option<std::time::Instant>,
+) -> bool {
+    let wal_bytes = std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
+    if !shadow_wal_requires_checkpoint(wal_bytes) {
+        return true;
+    }
+    let checkpoint = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+    });
+    match checkpoint {
+        Ok((0, _, _)) => {
+            tracing::info!("Shadow WAL checkpoint recovered recorder after {} bytes", wal_bytes);
+            *last_warning = None;
+            true
+        }
+        result => {
+            if last_warning.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(60)) {
+                tracing::warn!(
+                    "Shadow recording paused: WAL is {} bytes and checkpoint is busy ({:?})",
+                    wal_bytes,
+                    result
+                );
+                *last_warning = Some(std::time::Instant::now());
+            }
+            false
+        }
+    }
+}
+
 pub async fn start(path: std::path::PathBuf) -> anyhow::Result<mpsc::Sender<Vec<String>>> {
     let mut wal_name = path.as_os_str().to_os_string();
     wal_name.push("-wal");
-    let wal_path = std::path::PathBuf::from(wal_name);
+    let wal_path = std::sync::Arc::new(std::path::PathBuf::from(wal_name));
     let db = Connection::open(path).await?;
     db.call(|c| {
         c.execute_batch(
@@ -94,55 +137,28 @@ pub async fn start(path: std::path::PathBuf) -> anyhow::Result<mpsc::Sender<Vec<
     tokio::spawn(async move {
         let mut last_wal_warning: Option<std::time::Instant> = None;
         while let Some(rows) = rx.recv().await {
-            let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
-            if shadow_wal_requires_checkpoint(wal_bytes) {
-                let checkpoint = db
-                    .call(|c| {
-                        let status = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, i64>(2)?,
-                            ))
-                        })?;
-                        Ok(status)
-                    })
-                    .await;
-                match checkpoint {
-                    Ok((0, _, _)) => {
-                        tracing::info!(
-                            "Shadow WAL checkpoint recovered recorder after {} bytes",
-                            wal_bytes
-                        );
-                        last_wal_warning = None;
-                    }
-                    result => {
-                        if last_wal_warning
-                            .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(60))
-                        {
-                            tracing::warn!(
-                                "Shadow recording paused: WAL is {} bytes and checkpoint is busy ({:?})",
-                                wal_bytes,
-                                result
-                            );
-                            last_wal_warning = Some(std::time::Instant::now());
-                        }
-                        WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                }
-            }
+            // Metadata can block on a busy disk too. Keep it on the SQLite
+            // thread in the same call as the checkpoint and batch write.
+            let wal_path = wal_path.clone();
             match db
-                .call(move |c| Ok(write_batch(c, rows, RETAIN_ID_SPAN)?))
+                .call(move |c| {
+                    let mut warning = last_wal_warning;
+                    if wal_ready(c, &wal_path, &mut warning) {
+                        match write_batch(c, rows, RETAIN_ID_SPAN) {
+                            Ok(()) => {
+                                BATCHES_WRITTEN.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => write_failed(e),
+                        }
+                    } else {
+                        WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(warning)
+                })
                 .await
             {
-                Ok(()) => {
-                    BATCHES_WRITTEN.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    WRITE_FAILURES.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!("Shadow recording failed: {e}");
-                }
+                Ok(warning) => last_wal_warning = warning,
+                Err(e) => write_failed(e),
             }
         }
     });
@@ -209,8 +225,8 @@ impl Followup {
     }
 }
 
-/// Owned by the 100 ms sampler. The one-slot writer and its total batch limit
-/// stay unchanged. A discovery/diagnostic record already contains an exit mark.
+/// Owned by the 100 ms sampler. Each discovery or diagnostic record already
+/// contains an exit mark.
 #[derive(Default)]
 pub struct Recorder {
     followups: Vec<Followup>,
@@ -248,10 +264,10 @@ impl Recorder {
         now: i64,
         default_fee_rate: f64,
     ) -> Vec<String> {
-        let nominations = &nominations[..nominations.len().min(MAX_DIAGNOSTICS)];
-        self.retain_nominations(nominations, now);
+        let tracked = &nominations[..nominations.len().min(MAX_DIAGNOSTICS)];
+        self.retain_nominations(tracked, now);
         self.followups.retain_mut(|watch| {
-            if let Some(n) = nominations.iter().find(|n| watch.covers(&n.row)) {
+            if let Some(n) = tracked.iter().find(|n| watch.covers(&n.row)) {
                 watch.started_ms = n.nominated_ms;
                 watch.expires_ms = n.expires_ms.saturating_add(FOLLOWUP_MS);
                 watch.diagnostic = true;
@@ -287,6 +303,16 @@ impl Recorder {
             .filter(requested)
             .chain(spreads.iter().filter(|row| !requested(row)))
         {
+            // Only the exact nomination replaces discovery. The opposite
+            // direction still has its own entry economics on these books.
+            if nominations.iter().any(|n| {
+                row.pair == n.row.pair
+                    && row.exchange_a == n.row.exchange_a
+                    && row.exchange_b == n.row.exchange_b
+                    && row.direction == n.row.direction
+            }) {
+                continue;
+            }
             let Some((record, interesting)) =
                 capture_row(row, ctx, now, default_fee_rate, "discovery", None)
             else {
@@ -461,17 +487,49 @@ mod tests {
     }
 
     #[test]
-    fn bounded_recorder_does_not_wait_for_busy_writer_or_drop_earlier_batches() {
+    fn full_queue_skips_the_builder_and_preserves_earlier_batches() {
         let (tx, mut rx) = mpsc::channel(QUEUE_BATCHES);
-        enqueue(&tx, vec![]);
-        for i in 0..=QUEUE_BATCHES {
-            enqueue(&tx, vec![i.to_string()]);
+        for i in 0..QUEUE_BATCHES {
+            enqueue(&tx, || vec![i.to_string()]);
         }
         assert_eq!(tx.capacity(), 0);
+        let before = QUEUE_DROPS.load(Ordering::Relaxed);
+        enqueue(&tx, || panic!("a full queue must skip capture"));
+        assert!(QUEUE_DROPS.load(Ordering::Relaxed) > before);
         for i in 0..QUEUE_BATCHES {
             assert_eq!(rx.try_recv().unwrap(), vec![i.to_string()]);
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn closed_queue_skips_the_builder() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let before = QUEUE_DROPS.load(Ordering::Relaxed);
+        enqueue(&tx, || panic!("a closed queue must skip capture"));
+        assert!(QUEUE_DROPS.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn builder_runs_with_a_permit_and_empty_capture_releases_it() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut calls = 0;
+        enqueue(&tx, || {
+            assert_eq!(tx.capacity(), 0);
+            calls += 1;
+            Vec::new()
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(tx.capacity(), 1);
+        assert!(rx.try_recv().is_err());
+        enqueue(&tx, || {
+            assert_eq!(tx.capacity(), 0);
+            calls += 1;
+            vec!["next".to_string()]
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(rx.try_recv().unwrap(), vec!["next".to_string()]);
     }
 
     fn row() -> SpreadRow {
@@ -528,6 +586,36 @@ mod tests {
         let mut candidate = row();
         candidate.pair = pair.into();
         candidate
+    }
+
+    #[test]
+    fn only_the_exact_nominated_route_leaves_discovery_and_requested_rows_stay_first() {
+        let ctx = EngineContext::default();
+        let cached = row();
+        install_books(&ctx, &cached.pair, 1_010);
+        let candidate = requested_pair(&ctx, "TESTUSDT");
+        let mut reverse = candidate.clone();
+        reverse.direction = "kucoin>binance".into();
+        let mut swapped = candidate.clone();
+        std::mem::swap(&mut swapped.exchange_a, &mut swapped.exchange_b);
+        let nominations = [DiagnosticL2Nomination {
+            row: candidate.clone(),
+            capture_reason: "unstable_l1_nomination",
+            nominated_ms: 1_000,
+            expires_ms: 16_000,
+        }];
+        let rows = [cached, candidate, reverse, swapped];
+        let mut records = Recorder::default().capture(&rows, &nominations, &ctx, 1_010, 0.0005);
+        assert_eq!(records.len(), 3);
+        records.extend(capture_diagnostics(&nominations, &ctx, 1_010, 0.0005));
+        let parsed: Vec<serde_json::Value> = records.iter()
+            .map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0]["spread"]["direction"], "kucoin>binance");
+        assert_eq!(parsed[1]["spread"]["exchangeA"], "binance");
+        assert_eq!(parsed[2]["spread"]["pair"], "ZROUSDT");
+        assert_eq!(parsed[3]["capture_reason"], "unstable_l1_nomination");
+        assert_eq!(parsed[3]["spread"]["direction"], "binance>kucoin");
     }
 
     #[test]

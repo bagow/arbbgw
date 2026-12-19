@@ -229,18 +229,19 @@ pub(crate) fn entry_books(
     quantity: f64,
     now: i64,
 ) -> Option<EntryBooks> {
-    priced_books(ctx, key_a, key_b, is_a_higher, quantity, now).map(|(books, _, _)| books)
+    priced_books(ctx, key_a, key_b, is_a_higher, quantity, now, None).map(|(books, _, _)| books)
 }
 
 // Confirmation must use the exact updates whose prices passed the budget.
 // A second map lookup could credit a newer, unpriced book to the old quote.
-fn priced_books(
+pub(super) fn priced_books(
     ctx: &EngineContext,
     key_a: &str,
     key_b: &str,
     is_a_higher: bool,
     quantity: f64,
     now: i64,
+    reserve_usd: Option<f64>,
 ) -> Option<(EntryBooks, i64, i64)> {
     // Drop each DashMap guard before acquiring the next one.
     let leg = |key: &str, buy: bool| {
@@ -249,7 +250,13 @@ fn priced_books(
             return None;
         }
         let quote = |side| super::book::quote(&book.bids, &book.asks, side, quantity);
-        Some((quote(buy)?, quote(!buy), book.received_ms, book.updated_ms))
+        // The last pre-commit check must see the reserve and the executable
+        // quantity on the same book, even if a fresh update arrives mid-check.
+        let entry = quote(buy)?;
+        if let Some(usd) = reserve_usd {
+            super::book::quote(&book.bids, &book.asks, buy, usd / entry.vwap)?;
+        }
+        Some((entry, quote(!buy), book.received_ms, book.updated_ms))
     };
     let (entry_a, exit_a, time_a, update_a) = leg(key_a, !is_a_higher)?;
     let (entry_b, exit_b, time_b, update_b) = leg(key_b, is_a_higher)?;
@@ -746,7 +753,7 @@ pub fn generate_signals(
             }
 
             let Some((books, sell_ms, buy_ms)) =
-                priced_books(e_ctx, &key_a, &key_b, is_a_higher, phys_qty, now)
+                priced_books(e_ctx, &key_a, &key_b, is_a_higher, phys_qty, now, None)
             else {
                 depth_rejections += 1;
                 if let Some(p) = &diag_prefix {
@@ -969,7 +976,7 @@ pub fn generate_signals(
                     signal.exchange_b,
                     signal.spread,
                     signal.break_even_pct,
-                    ENTRY_CONFIRMATION_MS,
+                    now.saturating_sub(next.first_seen_ms),
                 );
             }
             signals.push(signal);

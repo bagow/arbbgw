@@ -68,6 +68,7 @@ pub enum EntryReservation<Owner = i64> {
     DailyLossLimit(f64),
     PairLossQuarantine(i64),
     UnsettledAccounting(i64),
+    MarketChanged(&'static str),
     Rejected,
 }
 #[derive(Clone)]
@@ -140,15 +141,16 @@ impl Journal {
     }
     #[cfg(test)]
     pub async fn reserve_and_prepare_entry(&self, plan: Plan, orders: &[JournalOrder]) -> anyhow::Result<EntryReservation> {
-        self.reserve_and_claim_entry(plan, orders, Some).await
+        self.reserve_and_claim_entry(plan, orders, |_, _| Ok(()), Some).await
     }
-    /// Final local durability boundary before both websocket writes. Acquire
-    /// the in-memory owner before publishing ENTRY to the supervisor. Only
-    /// the successful commit returns the owner to the dispatch task.
+    /// Validate both legs against local market data after staging the writes.
+    /// The callback runs synchronously on the SQLite worker. Acquire the owner
+    /// before publishing ENTRY and return it only after a successful commit.
     pub async fn reserve_and_claim_entry<Owner: Send + 'static>(
         &self,
         plan: Plan,
         orders: &[JournalOrder],
+        validate: impl FnOnce(&TradeSignal, &TradingSettings) -> Result<(), &'static str> + Send + 'static,
         claim: impl FnOnce(i64) -> Option<Owner> + Send + 'static,
     ) -> anyhow::Result<EntryReservation<Owner>> {
         if orders.len() != 2 { anyhow::bail!("Entry reservation requires exactly two orders"); }
@@ -179,10 +181,11 @@ impl Journal {
 
         let plan_json = serde_json::to_string(&plan)?;
         let s = plan.signal;
+        let settings = plan.settings;
         let now = super::utils::now_ms();
-        let max = plan.settings.max_active_trades;
-        let daily_limit = plan.settings.daily_loss_limit_usdt;
-        let exposure_limit = plan.settings.max_total_exposure_usdt;
+        let max = settings.max_active_trades;
+        let daily_limit = settings.daily_loss_limit_usdt;
+        let exposure_limit = settings.max_total_exposure_usdt;
         // Rolling 24h instead of a UTC calendar day: a loss just before
         // midnight must not reset the budget at midnight.
         let loss_window_start = now - 86_400_000;
@@ -220,6 +223,10 @@ impl Journal {
             for (client_id,leg,exchange,request,observation) in encoded {
                 tx.execute("INSERT INTO execution_orders(client_id,trade_id,leg,exchange,request,observation,created_ms,updated_ms) VALUES(?,?,?,?,?,?,?,?)",params![client_id,id,leg,exchange,request,observation,now,now])?;
                 tx.execute("INSERT INTO execution_events(client_id,trade_id,event,at_ms,detail) VALUES(?,?,'SEND_STARTED',?,NULL)",params![client_id,id,now])?;
+            }
+            if let Err(reason) = validate(&s, &settings) {
+                tx.rollback()?;
+                return Ok(EntryReservation::MarketChanged(reason));
             }
             // Return the RAII guard through the SQLite worker's reply. A failed
             // commit or a dropped receiver releases it without an order replay.
@@ -1206,13 +1213,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn market_change_rolls_back_both_legs_without_claim_and_allows_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        async fn counts(j: &Journal) -> [i64; 5] {
+            j.db.call(|c| {
+                c.query_row(
+                    "SELECT total_changes(),
+                            (SELECT COUNT(*) FROM trades),
+                            (SELECT COUNT(*) FROM execution_plans),
+                            (SELECT COUNT(*) FROM execution_orders),
+                            (SELECT COUNT(*) FROM execution_events)",
+                    [],
+                    |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]),
+                ).map_err(Into::into)
+            }).await.unwrap()
+        }
+
+        let j = setup().await;
+        let before = counts(&j).await[0];
+        let orders = new_entry_orders();
+        let mut candidate = plan();
+        candidate.settings.max_total_exposure_usdt = 12.0;
+        let claimed = Arc::new(AtomicBool::new(false));
+        let claim_called = Arc::clone(&claimed);
+        let result = j.reserve_and_claim_entry(
+            candidate.clone(),
+            &orders,
+            |signal, settings| {
+                if signal.exchange_a != "gate" || signal.exchange_b != "binance"
+                    || settings.max_total_exposure_usdt != 12.0
+                {
+                    return Err("wrong_plan");
+                }
+                Err("stale_leg_b")
+            },
+            move |id| {
+                claim_called.store(true, Ordering::SeqCst);
+                Some(id)
+            },
+        ).await.unwrap();
+        assert_eq!(result, EntryReservation::MarketChanged("stale_leg_b"));
+        assert!(!claimed.load(Ordering::SeqCst));
+        // SQLite counts even rolled-back writes in total_changes(). Verify
+        // all six inserts ran before validation and none survived the veto.
+        assert_eq!(counts(&j).await, [before + 6, 0, 0, 0, 0]);
+
+        // The rejected attempt must not consume the pair slot or either client ID.
+        let EntryReservation::Reserved(id) =
+            j.reserve_and_prepare_entry(candidate, &orders).await.unwrap()
+        else {
+            panic!("valid retry rejected");
+        };
+        assert_eq!(counts(&j).await, [before + 12, 1, 1, 2, 2]);
+        assert_eq!(j.orders(id).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn supervisor_cannot_steal_entry_before_dispatcher_resumes() {
         let j = setup().await;
         let ctx = Arc::new(EngineContext::default());
         let owner_ctx = Arc::clone(&ctx);
         let orders = new_entry_orders();
         let (resume, wait) = std::sync::mpsc::channel();
-        let mut reservation = Box::pin(j.reserve_and_claim_entry(plan(), &orders, move |id| {
+        let mut reservation = Box::pin(j.reserve_and_claim_entry(plan(), &orders, |_, _| Ok(()), move |id| {
             // Hold the worker until the dispatch future has yielded. Queue
             // active() behind the commit, without polling the dispatch reply.
             let _ = wait.recv();
@@ -1241,7 +1305,7 @@ mod tests {
         let ctx = Arc::new(EngineContext::default());
         let owner_ctx = Arc::clone(&ctx);
         let EntryReservation::Reserved(owner) = j.reserve_and_claim_entry(
-            plan(), &new_entry_orders(), move |id| claim(&owner_ctx, id)
+            plan(), &new_entry_orders(), |_, _| Ok(()), move |id| claim(&owner_ctx, id)
         ).await.unwrap() else { panic!("entry reservation failed") };
         let stale = j.active().await.unwrap().remove(0);
         assert_eq!(stale.state, "ENTRY");
@@ -1260,7 +1324,7 @@ mod tests {
         let _existing = claim(&ctx, 1).unwrap();
         let owner_ctx = Arc::clone(&ctx);
         let result = j.reserve_and_claim_entry(
-            plan(), &new_entry_orders(), move |id| claim(&owner_ctx, id)
+            plan(), &new_entry_orders(), |_, _| Ok(()), move |id| claim(&owner_ctx, id)
         ).await;
         assert!(result.is_err());
         assert!(j.active().await.unwrap().is_empty());
@@ -1279,7 +1343,7 @@ mod tests {
         let ctx = Arc::new(EngineContext::default());
         let owner_ctx = Arc::clone(&ctx);
         let EntryReservation::Reserved(owner) = j.reserve_and_claim_entry(
-            plan(), &new_entry_orders(), move |id| claim(&owner_ctx, id)
+            plan(), &new_entry_orders(), |_, _| Ok(()), move |id| claim(&owner_ctx, id)
         ).await.unwrap() else { panic!("entry reservation failed") };
         let task = tokio::spawn(async move {
             let _owner = owner;

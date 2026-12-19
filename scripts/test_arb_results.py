@@ -40,6 +40,24 @@ class ResultsTests(unittest.TestCase):
                 results.fetch(12)
             self.assertEqual(call.call_count, 1)
 
+    def test_distinguishes_funding_checks_archive_skips_and_live_routes(self):
+        analysis = self.state["analysis"]
+        analysis["counts"].update({"funding/funding_window": 24, "funding/funding_edge": 3,
+                                   "funding/book_skew": 1, "skipped_overload": 14})
+        analysis["reasons"] = [
+            dict(pair="XDUSDT", reason="diagnostic_entry_budget", count=42),
+            dict(pair="CUSDT", reason="book_freshness", count=5),
+        ]
+        report = results.render(self.state, self.state["as_of_ms"])
+        self.assertIn("Пропущено при чтении архива — 14", report)
+        self.assertIn("shadow_dropped_batches_total", report)
+        self.assertNotIn("XDUSDT", report)
+        self.assertIn("CUSDT | стакан устарел или не прошёл проверку | 5", report)
+        self.assertIn("Фандинг проверен на 28 снимках", report)
+        self.assertIn("время расчёта не подходит для входа | 24", report)
+        self.assertIn("разница ставок в выбранном направлении ниже порога | 3", report)
+        self.assertIn("время стаканов расходится | 1", report)
+
     def test_paper_only_then_first_and_final_real_alert_once(self):
         with patch.object(results, "fetch", return_value=self.state), patch.object(results, "notify") as alert:
             self.assertFalse(results.sync(self.out, 12))

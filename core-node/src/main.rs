@@ -978,8 +978,8 @@ async fn main() -> Result<()> {
                     // Writes to profiles_db since vps-api reads from it
                     // Replay must resolve the scanner's non-blocking 500 ms confirmation rule.
                     // Keep the public API snapshot at one hertz, but retain candidate
-                    // books at 100 ms while they exist. `try_send` and the bounded
-                    // writer queue keep this passive recorder out of the trading path.
+                    // books at 100 ms while they exist. Reserve a writer slot
+                    // before reading books or encoding a batch.
                     static LAST_SHADOW: std::sync::atomic::AtomicU64 =
                         std::sync::atomic::AtomicU64::new(0);
                     static LAST_SNAP: std::sync::atomic::AtomicU64 =
@@ -1002,29 +1002,24 @@ async fn main() -> Result<()> {
                         for key in expired_diagnostics {
                             t_e_ctx.diagnostic_l2_rows.remove(&key);
                         }
-                        let nominations: Vec<_> = t_e_ctx.diagnostic_l2_rows.iter()
-                            .map(|entry| entry.value().clone()).collect();
-                        let ordinary_rows: Vec<_> = observation_spreads.iter()
-                            .filter(|row| !nominations.iter().any(|nomination| {
-                                row.pair == nomination.row.pair
-                                    && row.exchange_a == nomination.row.exchange_a
-                                    && row.exchange_b == nomination.row.exchange_b
-                                    && row.direction == nomination.row.direction
-                            })).cloned().collect();
-                        let mut shadow_rows = t_shadow_recorder.capture(
-                            &ordinary_rows,
-                            &nominations,
-                            &t_e_ctx,
-                            now_ms as i64,
-                            ts.default_fee_rate,
-                        );
-                        shadow_rows.extend(engine::shadow::capture_diagnostics(
-                            &nominations,
-                            &t_e_ctx,
-                            now_ms as i64,
-                            ts.default_fee_rate,
-                        ));
-                        engine::shadow::enqueue(&t_shadow_tx, shadow_rows);
+                        engine::shadow::enqueue(&t_shadow_tx, || {
+                            let nominations: Vec<_> = t_e_ctx.diagnostic_l2_rows.iter()
+                                .map(|entry| entry.value().clone()).collect();
+                            let mut rows = t_shadow_recorder.capture(
+                                &observation_spreads,
+                                &nominations,
+                                &t_e_ctx,
+                                now_ms as i64,
+                                ts.default_fee_rate,
+                            );
+                            rows.extend(engine::shadow::capture_diagnostics(
+                                &nominations,
+                                &t_e_ctx,
+                                now_ms as i64,
+                                ts.default_fee_rate,
+                            ));
+                            rows
+                        });
                     }
                     if now_ms.saturating_sub(LAST_SNAP.load(std::sync::atomic::Ordering::Relaxed))
                         > 1000

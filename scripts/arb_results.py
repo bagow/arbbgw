@@ -65,6 +65,18 @@ CHECKS = {
     "l1_deviation": "мало отклонение от EMA",
     "ticker_freshness": "устарела котировка",
     "hard_stop_compatibility": "слишком близко к стопу",
+    "funding_window": "время расчёта не подходит для входа",
+    "funding_edge": "разница ставок в выбранном направлении ниже порога",
+    "funding_basis": "разница цен между биржами выходит за предел",
+    "funding_liquidation_budget": "фандинг не покрывает расходы на выход и цель прибыли",
+    "funding_priority": "пара направлена на проверку фандинга",
+    "lot_grid": "нет общего объёма с учётом шага лота",
+    "entry_depth": "недостаточно глубины для входа",
+    "unwind_depth": "недостаточно глубины для закрытия",
+    "specification": "нет актуальных условий контракта",
+    "actual_volume": "объём выходит за пределы допуска",
+    "min_notional": "размер ордера ниже минимума",
+    "ioc_hard_stop": "лимит заявки слишком близок к стопу",
     "funding_unavailable": "неизвестно расписание фандинга",
     "funding_blackout": "близко время фандинга",
     "eligible": "снимок прошёл фильтры, требуется подтверждение",
@@ -182,8 +194,11 @@ def render(s, now, offline=False):
     lines += ["", "## Проверка входов на записанных стаканах", "",
               ("Версия движка `" + analysis["build"][:12] + "`." if analysis.get("build")
                else "Ожидается первый снимок движка."),
-              f"С {stamp(s['started_ms'])} обработано {counts.get('sampled', 0)} снимков, "
-              f"пропущено при перегрузке {counts.get('skipped_overload', 0)}, ошибок {s['data_errors']}.",
+              f"С {stamp(s['started_ms'])} наблюдатель обработал {counts.get('sampled', 0)} снимков. "
+              f"Пропущено при чтении архива — {counts.get('skipped_overload', 0)}. "
+              f"Ошибок наблюдателя — {s['data_errors']}.",
+              "Пропуски до записи в архив учитываются отдельно в `shadow_dropped_batches_total` "
+              "и `shadow_failed_batches_total` движка.",
               "Счётчики относятся к снимкам. Один сигнал может повторяться много раз. "
               "Причины получены при воспроизведении фильтров.", ""]
     if not s.get("profile") or not s["profile"]["enabled"]:
@@ -232,6 +247,17 @@ def render(s, now, offline=False):
         lines += ["| Первое условие при проверке профиля | Снимков |", "|---|---:|"]
         for reason, n in sorted(reasons, key=lambda x: -x[1]):
             lines.append(f"| {CHECKS.get(reason, reason)} | {n} |")
+    # The observer also records diagnostic follow-ups to earlier nominations.
+    # Their stored L1 spread and hypothetical checks do not describe a live entry.
+    routes = [r for r in analysis.get("reasons", []) if not r["reason"].startswith("diagnostic_")]
+    if routes:
+        lines += ["", "### Какие пары проверял бот", "",
+                  "Частые результаты проверки обычных снимков. Для одной пары могут встречаться разные "
+                  "причины. Повторные наблюдения за сохранёнными сигналами исключены.",
+                  "", "| Пара | Условие профиля | Снимков |", "|---|---|---:|"]
+        for r in routes:
+            code = r["reason"]
+            lines.append(f"| {r['pair']} | {CHECKS.get(code, code)} | {r['count']} |")
     rejected = {key.split("/", 1)[1]: n for key, n in counts.items() if key.startswith("invalid_book/")}
     if rejected:
         lines += ["", "### Почему не подошли стаканы", "",
@@ -250,7 +276,10 @@ def render(s, now, offline=False):
     if funding:
         lines += ["", f"Фандинг проверен на {sum(n for _, n in funding)} снимках с двумя расписаниями. "
                   f"Предварительно подходят {counts.get('funding/eligible', 0)}. "
-                  "Прибыль от фандинга засчитывается только при сверке реальной сделки."]
+                  "Прибыль от фандинга засчитывается только при сверке реальной сделки.",
+                  "", "| Первое условие при проверке фандинга | Снимков |", "|---|---:|"]
+        for reason, n in sorted(funding, key=lambda x: -x[1]):
+            lines.append(f"| {CHECKS.get(reason, reason)} | {n} |")
     lines += ["", "## Виртуальные сделки", "",
               "Эти результаты не входят в реальные. Экспериментальные модели могут использовать "
               "оценочные комиссии и неполное расписание фандинга. Разрывы свыше 750 мс исключают оценку выхода.",
