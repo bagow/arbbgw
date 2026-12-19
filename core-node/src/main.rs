@@ -606,6 +606,60 @@ fn preparation_for_profile(
     }
 }
 
+/// The book archive requires both sides, so it cannot explain a missing
+/// first snapshot. Sample the attempted route before requesting more depth.
+#[derive(Default)]
+struct DepthWaitLog {
+    recent: std::collections::HashMap<(String, String, u8), i64>,
+}
+
+impl DepthWaitLog {
+    fn admit(&mut self, pair: &str, direction: &str, priority: u8, now: i64) -> bool {
+        self.recent.retain(|_, at| (0..5_000).contains(&now.saturating_sub(*at)));
+        if self.recent.len() >= 64 {
+            return false;
+        }
+        let key = (pair.to_owned(), direction.to_owned(), priority);
+        if self.recent.contains_key(&key) {
+            return false;
+        }
+        self.recent.insert(key, now);
+        true
+    }
+}
+
+fn log_depth_wait(
+    row: &shared::SpreadRow,
+    priority: u8,
+    paired: bool,
+    ctx: &state::EngineContext,
+    now: i64,
+) {
+    static LOG: std::sync::OnceLock<std::sync::Mutex<DepthWaitLog>> = std::sync::OnceLock::new();
+    let Ok(mut log) = LOG.get_or_init(Default::default).try_lock() else { return; };
+    if !log.admit(&row.pair, &row.direction, priority, now) {
+        return;
+    }
+    drop(log);
+    // These are diagnostic samples after the failed check. The book may
+    // have changed. Do not reuse them for pricing or confirmation.
+    let details = |venue: &str| {
+        let key = format!("{venue}:{}", row.pair);
+        let wanted = ctx.l2_wanted.contains(&key);
+        let ages = ctx.l2_books.get(&key).map(|book| {
+            (now.saturating_sub(book.updated_ms), now.saturating_sub(book.received_ms), book.kucoin_pro)
+        });
+        (wanted, ages)
+    };
+    info!(
+        pair = %row.pair, direction = %row.direction, spread_pct = row.spread,
+        funding = priority == 3, waiting_pro = paired, at_ms = now,
+        exchange_a = %row.exchange_a, exchange_b = %row.exchange_b,
+        a = ?details(&row.exchange_a), b = ?details(&row.exchange_b),
+        "Full L1 budget waiting for depth"
+    );
+}
+
 /// Use the same candidate order for depth requests and private preflight.
 /// Recurring refreshes must not starve a route with a complete L1 budget.
 fn prioritize_candidate_preflight(
@@ -660,10 +714,12 @@ fn prioritize_candidate_preflight(
                 &format!("{}:{}", row.exchange_b, row.pair), now,
             );
             let metric = if !paired {
+                log_depth_wait(row, priority, false, ctx, now);
                 "candidate_full_l1_waiting_books_total"
             } else if (row.exchange_a == "kucoin" || row.exchange_b == "kucoin")
                 && !collector::kucoin::pro_depth_is_fresh(&ctx.l2_books, &row.pair, now)
             {
+                log_depth_wait(row, priority, true, ctx, now);
                 "candidate_full_l1_waiting_pro_total"
             } else {
                 "candidate_full_l1_fresh_books_total"
@@ -2436,6 +2492,22 @@ mod diagnostic_l2_tests {
         assert_eq!(prepare(&row), Preparation::Skip);
         row.direction = "binance>kucoin".into();
         assert_eq!(prepare(&row), Preparation::Full);
+    }
+
+    #[test]
+    fn depth_wait_log_is_bounded_and_keeps_distinct_routes() {
+        let mut log = DepthWaitLog::default();
+        assert!(log.admit("AAA", "a>b", 2, 1_000));
+        assert!(log.admit("AAA", "a>b", 3, 1_000));
+        assert!(log.admit("AAA", "b>a", 2, 1_000));
+        assert!(!log.admit("AAA", "a>b", 2, 5_999));
+        assert!(log.admit("AAA", "a>b", 2, 6_000));
+        for i in 0..63 {
+            assert!(log.admit(&i.to_string(), "a>b", 2, 6_000));
+        }
+        assert!(!log.admit("BBB", "a>b", 2, 6_000));
+        assert!(log.admit("BBB", "a>b", 2, 11_000));
+        assert!(log.admit("BBB", "a>b", 2, 10_000));
     }
 
     #[test]

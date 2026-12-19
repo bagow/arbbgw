@@ -466,6 +466,10 @@ async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> Result<Funding
         super::exchanges::binance::check_before_binance_rest()
             .map_err(|_| FundingError::LocalLimit)?;
     }
+    // A slower public request may finish after a newer preflight. Order
+    // the cache by request start so latency cannot extend a quote's TTL
+    // or make the earlier request overwrite a newer valid result.
+    let requested_at = now_ms();
     let response = http
         .get(url)
         .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS as u64))
@@ -514,20 +518,22 @@ async fn fetch_next(http: &Client, exchange: &str, pair: &str) -> Result<Funding
         }
         _ => (None, None),
     };
-    checked_funding(timestamp, funding_rate, now_ms())
+    checked_funding(timestamp, funding_rate, requested_at, now_ms())
 }
 
 fn checked_funding(
     timestamp: Option<i64>,
     funding_rate: Option<f64>,
-    fetched_at: i64,
+    requested_at: i64,
+    received_at: i64,
 ) -> Result<FundingInfo, FundingError> {
     let next_ts = timestamp.ok_or(FundingError::MissingSchedule)?;
     let rate = funding_rate.ok_or(FundingError::MissingRate)?;
-    if next_ts <= fetched_at || next_ts > fetched_at + 86_400_000 {
+    let info = FundingInfo { rate, next_ts, fetched_at: requested_at };
+    if valid_cached_timestamp(&info, received_at).is_none() {
         return Err(FundingError::StaleSchedule);
     }
-    Ok(FundingInfo { rate, next_ts, fetched_at })
+    Ok(info)
 }
 
 // A public probe and a candidate preflight can miss the same cache entry.
@@ -613,11 +619,31 @@ mod tests {
         assert_eq!(FundingError::http(429), FundingError::HttpLimit(429));
         assert_eq!(FundingError::http(418), FundingError::HttpLimit(418));
         assert_eq!(FundingError::http(503), FundingError::Http(503));
-        let failure = |ts, rate| checked_funding(ts, rate, 100).unwrap_err();
+        let failure = |ts, rate| checked_funding(ts, rate, 100, 100).unwrap_err();
         assert_eq!(failure(None, Some(0.0)), FundingError::MissingSchedule);
         assert_eq!(failure(Some(101), None), FundingError::MissingRate);
         assert_eq!(failure(Some(100), Some(0.0)), FundingError::StaleSchedule);
         assert_eq!(failure(Some(86_400_101), Some(0.0)), FundingError::StaleSchedule);
+    }
+
+    #[test]
+    fn slow_funding_response_cannot_renew_old_credit_or_reverse_newer_request() {
+        let ctx = EngineContext::default();
+        let key = cache_key("binance", "TESTLATENCYUSDT");
+        let next = 250_000;
+        let recent = checked_funding(Some(next), Some(0.0001), 11_000, 11_200).unwrap();
+        let slow = checked_funding(Some(next), Some(0.008), 10_000, 12_900).unwrap();
+        assert_eq!(valid_cached_timestamp(&slow, 40_000), Some(next));
+        assert_eq!(valid_cached_timestamp(&slow, 40_001), None);
+        assert_eq!(store_fetched(ctx.funding_rates.entry(key.clone()), recent, 11_200), Ok(next));
+        assert_eq!(store_fetched(ctx.funding_rates.entry(key.clone()), slow, 12_900), Ok(next));
+        assert_eq!(ctx.funding_rates.get(&key).unwrap().rate, 0.0001);
+        for (start, end) in [(11_000, 10_999), (10_000, 40_001), (next - 5, next)] {
+            assert_eq!(
+                checked_funding(Some(next), Some(0.008), start, end).unwrap_err(),
+                FundingError::StaleSchedule,
+            );
+        }
     }
 
     #[test]

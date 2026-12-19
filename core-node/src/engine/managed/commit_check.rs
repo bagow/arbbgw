@@ -1,8 +1,8 @@
 //! Final, local check on the SQLite worker before ENTRY becomes durable.
 //! No I/O, order updates, awaiting or changes to the previously fitted prices.
 use super::{
-    candidate_is_prepared, entry_budget, entry_spread_is_widening, order_ws_ready, ticker_is_fresh,
-    EntrySizeRules,
+    candidate_is_prepared, check_entry_tickers, entry_budget, entry_spread_is_widening,
+    order_ws_ready, EntrySizeRules, EntryTickerError,
 };
 use crate::engine::{funding_guard, scanner, scanner_common, utils};
 use crate::state::{EngineContext, PriceMap};
@@ -53,13 +53,13 @@ pub(super) fn validate(
         if !order_ws_ready(exchange)
             || (exchange == "binance"
                 && crate::engine::exchanges::binance::check_before_binance_rest().is_err())
-            || !ticker_is_fresh(prices, exchange, &s.pair, now)
             || ctx.fee_rates.get(&key).map(|value| *value) != Some(fee)
             || (exchange == "kucoin" && !crate::collector::kucoin::pro_depth_is_fresh(&ctx.l2_books, &s.pair, now))
         {
             return Err("rejected_commit_preflight");
         }
     }
+    check_commit_tickers(prices, s, profile, now)?;
 
     let (a, b) = funding_guard::cached_info(ctx, &s.exchange_a, &s.pair)
         .zip(funding_guard::cached_info(ctx, &s.exchange_b, &s.pair))
@@ -86,6 +86,18 @@ pub(super) fn validate(
     // All candidates in this batch share the scan's original timestamp.
     check_confirmation_age(scan_started, Instant::now())?;
     Ok((checked.quote_ms, detail))
+}
+
+fn check_commit_tickers(
+    prices: &PriceMap,
+    signal: &TradeSignal,
+    profile: &TradingSettings,
+    now: i64,
+) -> Result<(), &'static str> {
+    check_entry_tickers(prices, signal, profile, now).map_err(|reason| match reason {
+        EntryTickerError::Stale => "rejected_commit_preflight",
+        EntryTickerError::Volume => "rejected_commit_volume",
+    })
 }
 
 fn check_confirmation_age(scan_started: Instant, now: Instant) -> Result<(), &'static str> {
@@ -208,7 +220,7 @@ fn check_books(
 mod tests {
     use super::*;
     use crate::engine::specification::Specification;
-    use crate::state::L2Snapshot;
+    use crate::state::{L2Snapshot, TickerData};
 
     const SIZE_RULES: EntrySizeRules = EntrySizeRules {
         tolerance_pct: 15.0,
@@ -283,6 +295,60 @@ mod tests {
             mult_b: 1.0,
         };
         (ctx, signal, profile)
+    }
+
+    fn tickers(signal: &TradeSignal) -> PriceMap {
+        let prices = PriceMap::default();
+        for exchange in [&signal.exchange_a, &signal.exchange_b] {
+            prices.entry(exchange.clone()).or_default().insert(
+                signal.pair.clone(),
+                TickerData {
+                    bid: 99.99,
+                    ask: 100.0,
+                    price: 99.995,
+                    vol: 500_000.0,
+                    last_updated: 10,
+                    ..Default::default()
+                },
+            );
+        }
+        prices
+    }
+
+    #[test]
+    fn commit_rechecks_turnover_on_both_legs_even_with_fresh_prices() {
+        let (ctx, signal, mut profile) = fixture(true);
+        profile.min_volume_millions = 0.5;
+        for exchange in [&signal.exchange_a, &signal.exchange_b] {
+            let prices = tickers(&signal);
+            assert_eq!(check_entry_tickers(&prices, &signal, &profile, 10_000), Ok(()));
+            assert_eq!(check_commit_tickers(&prices, &signal, &profile, 10_100), Ok(()));
+            prices.get_mut(exchange).unwrap().get_mut(&signal.pair).unwrap().vol = 499_999.0;
+            assert_eq!(evaluate(&ctx, &signal, &profile), Ok(()));
+            assert_eq!(
+                check_commit_tickers(&prices, &signal, &profile, 10_100),
+                Err("rejected_commit_volume"),
+            );
+        }
+    }
+
+    #[test]
+    fn entry_requires_positive_finite_turnover_and_preserves_price_age_limit() {
+        let (_, signal, mut profile) = fixture(false);
+        let prices = tickers(&signal);
+        profile.min_volume_millions = 0.0;
+        assert_eq!(check_commit_tickers(&prices, &signal, &profile, 11_999), Ok(()));
+        assert_eq!(
+            check_commit_tickers(&prices, &signal, &profile, 12_000),
+            Err("rejected_commit_preflight"),
+        );
+        for volume in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            prices.get_mut(&signal.exchange_b).unwrap().get_mut(&signal.pair).unwrap().vol = volume;
+            assert_eq!(
+                check_entry_tickers(&prices, &signal, &profile, 10_100),
+                Err(EntryTickerError::Volume),
+            );
+        }
     }
 
     fn evaluate(

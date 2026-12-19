@@ -92,8 +92,7 @@ pub type UpdateSignal = Arc<Notify>;
 pub struct FundingInfo {
     pub rate: f64,    // current funding rate (e.g. 0.0001 = 0.01%)
     pub next_ts: i64, // unix timestamp (ms) of next funding apply
-    #[allow(dead_code)]
-    pub fetched_at: i64, // when this was cached
+    pub fetched_at: i64, // start of the public request, in epoch milliseconds
 }
 
 #[derive(Clone)]

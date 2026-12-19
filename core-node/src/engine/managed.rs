@@ -316,11 +316,39 @@ pub async fn kill(ctx: &EngineContext, j: &Journal, reason: String) {
     }
 }
 
-fn ticker_is_fresh(prices: &PriceMap, ex: &str, pair: &str, now: i64) -> bool {
-    prices.get(ex).and_then(|m| m.get(pair).map(|d| d.last_updated))
-        .is_some_and(|updated| super::utils::local_timestamp_is_fresh(
+#[derive(Debug, PartialEq, Eq)]
+enum EntryTickerError {
+    Stale,
+    Volume,
+}
+
+fn check_entry_tickers(
+    prices: &PriceMap,
+    signal: &TradeSignal,
+    profile: &TradingSettings,
+    now: i64,
+) -> Result<(), EntryTickerError> {
+    let minimum = profile.min_volume_millions * 1_000_000.0;
+    if !minimum.is_finite() || minimum < 0.0 {
+        return Err(EntryTickerError::Volume);
+    }
+    for exchange in [&signal.exchange_a, &signal.exchange_b] {
+        // REST can replace turnover between discovery and commit. The WS
+        // timestamp describes price only. Read both from the same ticker.
+        let (updated, volume) = prices
+            .get(exchange)
+            .and_then(|venue| venue.get(&signal.pair).map(|d| (d.last_updated, d.vol)))
+            .ok_or(EntryTickerError::Stale)?;
+        if !super::utils::local_timestamp_is_fresh(
             now, (updated as i64).saturating_mul(1_000), 1_999,
-        ))
+        ) {
+            return Err(EntryTickerError::Stale);
+        }
+        if !volume.is_finite() || volume <= 0.0 || volume < minimum {
+            return Err(EntryTickerError::Volume);
+        }
+    }
+    Ok(())
 }
 
 /// Refresh the rate before a new trade could outlive it. Leave ten seconds
@@ -1316,11 +1344,16 @@ async fn enter(
                 (deadline, None, Some([a, b]), None, None)
             };
         let now = now_ms();
-        if s.target_qty_a != s.target_qty_b
-            || !ticker_is_fresh(prices, &s.exchange_a, &s.pair, now)
-            || !ticker_is_fresh(prices, &s.exchange_b, &s.pair, now)
-        {
+        if s.target_qty_a != s.target_qty_b {
             record_entry_decision(ctx, "rejected_executable_l2");
+            continue;
+        }
+        if let Err(reason) = check_entry_tickers(prices, &s, &p, now) {
+            let decision = match reason {
+                EntryTickerError::Stale => "rejected_executable_l2",
+                EntryTickerError::Volume => "rejected_ticker_volume",
+            };
+            record_entry_decision(ctx, decision);
             continue;
         }
         let Some(books) = super::scanner::entry_books(

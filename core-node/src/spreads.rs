@@ -334,35 +334,68 @@ fn normalized_finite_ema(rows: &[(f64, f64, f64)], tau_secs: f64) -> Option<(f64
 
 type VenueSnapshot = HashMap<String, (shared::TickerData, Option<i64>)>;
 
-/// Both collectors publish the quote and its exact clock under the venue
-/// write lock. Read them under the same venue guard, once per symbol, before
-/// comparing exchanges. The seconds in TickerData cannot distinguish two
-/// updates in the same second.
-fn snapshot_prices(price_map: &PriceMap) -> Vec<(String, VenueSnapshot)> {
-    fn snapshot_venue(
-        tickers: &HashMap<String, shared::TickerData>,
-        source: impl Fn(&str) -> Option<i64>,
-    ) -> VenueSnapshot {
-        let mut quotes = HashMap::with_capacity_and_hasher(tickers.len(), tickers.hasher().clone());
-        for (symbol, ticker) in tickers {
-            quotes.insert(symbol.clone(), (ticker.clone(), source(symbol)));
-        }
-        quotes
+/// Both collectors publish the quote and its exact clock under the same
+/// venue write guard. Seconds in TickerData cannot resolve successive ticks.
+fn snapshot_venue(name: &str, tickers: &HashMap<String, shared::TickerData>) -> VenueSnapshot {
+    let source: fn(&str) -> Option<i64> = match name {
+        "binance" => crate::collector::binance::ticker_source_ms,
+        "kucoin" => crate::collector::kucoin::ticker_source_ms,
+        _ => |_| None,
+    };
+    let mut quotes = HashMap::with_capacity_and_hasher(tickers.len(), tickers.hasher().clone());
+    for (symbol, ticker) in tickers {
+        quotes.insert(symbol.clone(), (ticker.clone(), source(symbol)));
     }
+    quotes
+}
 
-    price_map
-        .iter()
-        .map(|venue| {
-            let name = venue.key();
-            let tickers = venue.value();
-            let quotes = match name.as_str() {
-                "binance" => snapshot_venue(tickers, crate::collector::binance::ticker_source_ms),
-                "kucoin" => snapshot_venue(tickers, crate::collector::kucoin::ticker_source_ms),
-                _ => snapshot_venue(tickers, |_| None),
-            };
-            (name.clone(), quotes)
-        })
-        .collect()
+/// The running collector has two venues. An old A paired with a new B can
+/// fabricate a zero crossing and veto the direction for an entire day.
+/// Keep A until B is acquired, then release it before copying B. Never
+/// block on a second DashMap guard, even if the keys share a shard.
+fn snapshot_pair(
+    prices: &PriceMap,
+    a: &str,
+    b: &str,
+    ctx: &EngineContext,
+) -> Option<(VenueSnapshot, VenueSnapshot)> {
+    use dashmap::try_result::TryResult;
+    {
+        let left = prices.get(a)?;
+        let first = snapshot_venue(a, &left);
+        if let TryResult::Present(right) = prices.try_get(b) {
+            drop(left);
+            return Some((first, snapshot_venue(b, &right)));
+        }
+    }
+    // A writer was active. Wait for B without holding A, and try A once
+    // immediately. Preserve the original venue order and discard both old
+    // prices. A second conflict must never seed the EMA or an entry.
+    *ctx.scanner_status.entry("l1_snapshot_retries_total".into()).or_insert(0) += 1;
+    let right = prices.get(b)?;
+    let TryResult::Present(left) = prices.try_get(a) else {
+        return None;
+    };
+    let first = snapshot_venue(a, &left);
+    drop(left);
+    Some((first, snapshot_venue(b, &right)))
+}
+
+fn snapshot_prices(price_map: &PriceMap, ctx: &EngineContext) -> Vec<(String, VenueSnapshot)> {
+    let names: Vec<_> = price_map.iter().map(|v| v.key().clone()).collect();
+    if let [a, b] = names.as_slice() {
+        if let Some((left, right)) = snapshot_pair(price_map, a, b, ctx) {
+            return vec![(a.clone(), left), (b.clone(), right)];
+        }
+        *ctx.scanner_status.entry("l1_snapshot_skips_total".into()).or_insert(0) += 1;
+        return Vec::new();
+    }
+    // Preserve non-paired collectors used in development.
+    names.into_iter().filter_map(|name| {
+        let venue = price_map.get(&name)?;
+        let quotes = snapshot_venue(&name, &venue);
+        Some((name, quotes))
+    }).collect()
 }
 
 #[cfg(test)]
@@ -389,7 +422,7 @@ pub fn compute_spreads_with_rechecks(
 
     // Measure freshness after reading the last venue so concurrent updates
     // included in this snapshot do not appear to come from the future.
-    let snapshot = snapshot_prices(price_map);
+    let snapshot = snapshot_prices(price_map, ctx);
     let now_f64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1017,9 +1050,10 @@ mod quality_tests {
             ));
         };
         publish(1_000_100, 100.0);
-        let before = snapshot_prices(&prices);
+        let ctx = EngineContext::default();
+        let before = snapshot_prices(&prices, &ctx);
         publish(1_000_900, 102.0);
-        let after = snapshot_prices(&prices);
+        let after = snapshot_prices(&prices, &ctx);
         for (snapshot, ms, bid) in [(&before, 1_000_100, 100.0), (&after, 1_000_900, 102.0)] {
             assert_eq!(snapshot.len(), 2);
             for (name, quotes) in snapshot {
@@ -1030,6 +1064,44 @@ mod quality_tests {
                 assert_eq!(*source, Some(if kucoin { ms + 10 } else { ms }));
             }
         }
+    }
+
+    #[test]
+    fn paired_snapshot_never_combines_an_old_first_quote_with_a_new_second_one() {
+        let pair = "TESTSNAPSHOTPAIRUSDT";
+        let prices = test_prices(pair, 0.0, 0.0);
+        let ctx = EngineContext::default();
+        let publish = |map: &PriceMap, name: &str, n: i32, premium: f64| {
+            let mut venue = map.get_mut(name).unwrap();
+            let ticker = venue.get_mut(pair).unwrap();
+            ticker.bid = n as f64 + premium;
+            ticker.ask = ticker.bid + 0.01;
+            ticker.last_updated = n as u64;
+        };
+        publish(&prices, "binance", 1, 0.1);
+        publish(&prices, "kucoin", 1, 0.0);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|tasks| {
+            tasks.spawn(|| {
+                barrier.wait();
+                for n in 2..=2_000 {
+                    publish(&prices, "binance", n, 0.1);
+                    publish(&prices, "kucoin", n, 0.0);
+                }
+            });
+            barrier.wait();
+            for _ in 0..2_000 {
+                if let Some((left, right)) = snapshot_pair(&prices, "binance", "kucoin", &ctx) {
+                    let (a, b) = (&left[pair].0, &right[pair].0);
+                    assert!(a.bid > b.ask);
+                    assert!((b.last_updated..=b.last_updated + 1).contains(&a.last_updated));
+                }
+            }
+        });
+        let (left, right) = snapshot_pair(&prices, "kucoin", "binance", &ctx).unwrap();
+        assert_eq!(left[pair].0.bid, 2_000.0);
+        assert_eq!(right[pair].0.bid, 2_000.1);
+        assert!(snapshot_pair(&prices, "binance", "absent", &ctx).is_none());
     }
 
     fn positive_history(

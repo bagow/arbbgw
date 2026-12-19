@@ -35,6 +35,12 @@ The startup log separates matched venue histories from verified routes. `Coverag
 
 Discovery retains the full precision of the quoted spread, EMA reserve and volatility through the scanner's budget checks. Execution prices still use the venue tick grids.
 
+For Binance and KuCoin the two L1 snapshots share a point in time. The scanner holds the first venue until it can read the second. If the second venue is busy, the scanner releases the first and retries in reverse lock order. A second conflict skips that scan to avoid recording a false change of direction. The counters `l1_snapshot_retries_total` and `l1_snapshot_skips_total` track these events. The entry and reservation checks also compare the latest cached 24-hour turnover on each venue with the profile minimum.
+
+Per-contract funding observations age from the start of the request. A late response cannot extend its own 30-second lifetime or replace a valid observation from a newer request. The settlement must still be in the future when the response arrives.
+
+When a full L1 budget is waiting for paired depth, the log samples `Full L1 budget waiting for depth` at most once per route and strategy every five seconds. Each venue shows the previous subscription request flag and, if available, the exchange timestamp age in milliseconds, the local receipt age in milliseconds and the KuCoin Pro flag. These samples follow the check and can already include a newer update. They cannot establish an executable price.
+
 Discovery uses the two per-contract funding rates together if both were refreshed within 30 seconds and their settlement times are still valid. Otherwise it keeps the two ticker rates for public discovery. If those rates show no material differential, a recently expired differential on a synchronized upcoming payment can use an idle public slot for a refresh. It provides no trading credit. The scanner rechecks the rates, settlement times and fee budget before scheduling private work.
 
 The scanner skips new requests and signals for symbols under the existing seven-day loss quarantine. It loads the deadlines at startup and replaces them after settlement reviews. The reservation transaction checks the original journal again. Market snapshots, owned books and diagnostic followups remain available. The `pair_quarantine_rows_total` counter in `/health` counts excluded rows across ticks, including repeats.
