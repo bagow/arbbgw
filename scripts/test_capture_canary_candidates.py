@@ -29,6 +29,7 @@ CONFIG = {
 def row(**updates):
     value = {
         "pair": "ONEUSDT",
+        "direction": "binance>kucoin",
         "exchangeA": "binance",
         "exchangeB": "kucoin",
         "bidA": 101.0,
@@ -59,11 +60,19 @@ class CandidateClassificationTests(unittest.TestCase):
         result = classify(
             row(), {"binance:ONEUSDT": 0.0005, "kucoin:ONEUSDT": 0.0006}, CONFIG
         )
-        self.assertAlmostEqual(result["break_even_pct"], 0.3)
-        self.assertAlmostEqual(result["net_excursion_pct"], 0.5)
+        self.assertAlmostEqual(result["break_even_pct"], 0.301)
+        self.assertAlmostEqual(result["net_excursion_pct"], 0.499)
         self.assertEqual(result["source_skew_ms"], 25)
         self.assertTrue(result["top_depth_gate"])
         self.assertTrue(result["l1_candidate"])
+
+    def test_directional_fee_can_exhaust_the_last_fraction_of_deviation(self):
+        fees = {"binance:ONEUSDT": 0.0005, "kucoin:ONEUSDT": 0.0006}
+        for direction, cost in [("binance>kucoin", 0.301), ("kucoin>binance", 0.3012)]:
+            result = classify(row(direction=direction, structural_spread=0.2495), fees, CONFIG)
+            self.assertAlmostEqual(result["break_even_pct"], cost)
+            self.assertFalse(result["deviation_gate"])
+            self.assertFalse(result["l1_candidate"])
 
     def test_direction_flip_blocks_large_apparent_edge(self):
         result = classify(

@@ -67,6 +67,11 @@ fn diagnostic_retention_ms(profile: &settings::TradingSettings) -> i64 {
     profile.max_holding_time_ms.clamp(15_000, 1_800_000) + 10_000
 }
 
+fn l1_break_even_pct(row: &shared::SpreadRow, fee_a: f64, fee_b: f64) -> f64 {
+    let short_a = engine::scanner_common::direction_starts_at(&row.direction, &row.exchange_a);
+    engine::scanner_common::directional_ioc_break_even_pct(fee_a, fee_b, short_a, row.spread)
+}
+
 /// Reject discovery routes whose common contract grid cannot produce both
 /// legs inside the profile's notional tolerance. This mirrors the scanner's
 /// lot and volume checks before an impossible route consumes scarce L2 slots.
@@ -489,7 +494,7 @@ fn preparation_for_profile(
             risk::prewarm_execution_budget(
                 row.spread, profile.min_entry_spread, profile.max_entry_spread,
                 reserve, profile.min_structural_deviation,
-                risk::ioc_break_even_pct(fee(&row.exchange_a), fee(&row.exchange_b)),
+                l1_break_even_pct(row, fee(&row.exchange_a), fee(&row.exchange_b)),
                 DISCOVERY_PREWARM_RATIO,
             ).is_some()
         });
@@ -1287,8 +1292,7 @@ async fn main() -> Result<()> {
                                     ts.default_fee_rate,
                                     &t_e_ctx,
                                 );
-                                let break_even_pct =
-                                    engine::scanner_common::ioc_break_even_pct(fee_a, fee_b);
+                                let break_even_pct = l1_break_even_pct(row, fee_a, fee_b);
                                 real_profiles
                                     .iter()
                                     .filter_map(|profile| {
@@ -1366,9 +1370,7 @@ async fn main() -> Result<()> {
                                 ts.default_fee_rate,
                                 &t_e_ctx,
                             );
-                            let break_even_pct = engine::scanner_common::ioc_break_even_pct(
-                                fee_a, fee_b,
-                            );
+                            let break_even_pct = l1_break_even_pct(row, fee_a, fee_b);
                             let capture_reason = real_profiles.iter().find_map(|profile| {
                                 if !l1_lot_is_profile_compatible(
                                     row,
@@ -2064,6 +2066,24 @@ mod diagnostic_l2_tests {
         for w in [ranked, weak] {
             assert_eq!(preparation_for_profile(&row, &p, w, &ctx, 0.0005, now), Preparation::Full);
         }
+    }
+
+    #[test]
+    fn ema_preparation_prices_the_short_venue_in_each_direction() {
+        let ctx = state::EngineContext::default();
+        let mut row = unstable_row();
+        row.has_structural_spread = true;
+        row.structural_min = 0.01;
+        let p = profile();
+        let prepare = |row: &shared::SpreadRow| {
+            preparation_for_profile(row, &p, FundingWatch::default(), &ctx, 0.0005, 1_000)
+        };
+        // 0.05% EMA + 0.18% prewarm deviation + 0.30% equal-notional floor.
+        // The remaining 0.0006 percentage points cover only the cheaper short.
+        row.spread = 0.5306;
+        assert_eq!(prepare(&row), Preparation::Skip);
+        row.direction = "binance>kucoin".into();
+        assert_eq!(prepare(&row), Preparation::Full);
     }
 
     #[test]

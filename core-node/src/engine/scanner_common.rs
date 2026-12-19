@@ -92,10 +92,31 @@ pub fn funding_capture_budget(
     (budget > 0.0).then_some(budget)
 }
 
-/// Fees for entry and exit on both venues, plus the expected cost of four IOC
-/// legs. Fee rates are fractional (0.0005 = 0.05%); the result is a percent.
+/// Equal-notional floor for four taker fees and four expected IOC slips.
+/// Fee rates are fractional (0.0005 = 0.05%). The result is a percent.
 pub fn ioc_break_even_pct(fee_a: f64, fee_b: f64) -> f64 {
     2.0 * (fee_a + fee_b) * 100.0 + 4.0 * EXPECTED_IOC_SLIPPAGE_PER_LEG_PCT
+}
+
+/// EMA spreads are measured against the purchase notional. Reserve both
+/// commissions on each venue at its own entry price. The short notional is
+/// (1 + spread_pct / 100) times the long one. Keep the floor for negative
+/// spreads and the same expected slippage allowance for all four orders.
+pub fn directional_ioc_break_even_pct(
+    fee_a: f64,
+    fee_b: f64,
+    is_a_higher: bool,
+    spread_pct: f64,
+) -> f64 {
+    // Validate before max() can turn a NaN spread into a zero adjustment.
+    if !spread_pct.is_finite()
+        || !(0.0..=0.01).contains(&fee_a)
+        || !(0.0..=0.01).contains(&fee_b)
+    {
+        return f64::INFINITY;
+    }
+    let short_fee = if is_a_higher { fee_a } else { fee_b };
+    ioc_break_even_pct(fee_a, fee_b) + 2.0 * short_fee * spread_pct.max(0.0)
 }
 
 /// Net PnL percent if both newly opened legs were immediately liquidated at
@@ -449,6 +470,46 @@ mod tests {
     fn ioc_break_even_uses_expected_cost_not_price_limit_ceiling() {
         // Four 0.05% taker fees + four expected 0.02% slips = 0.28%.
         assert!((ioc_break_even_pct(0.0005, 0.0005) - 0.28).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ema_costs_follow_the_short_venue_and_keep_the_equal_notional_floor() {
+        let cost = |short_a, spread| directional_ioc_break_even_pct(0.0005, 0.0006, short_a, spread);
+        assert!((cost(true, 2.0) - 0.302).abs() < 1e-12);
+        assert!((cost(false, 2.0) - 0.3024).abs() < 1e-12);
+        for spread in [0.0, -2.0] {
+            assert_eq!(cost(true, spread), ioc_break_even_pct(0.0005, 0.0006));
+            assert_eq!(cost(false, spread), cost(true, spread));
+        }
+    }
+
+    #[test]
+    fn trade_2052_limits_cannot_cover_fees_on_the_larger_short_leg() {
+        let (sell, buy) = (0.6242, 0.6156);
+        let spread = (sell - buy) / buy * 100.0;
+        let budget = |cost| entry_execution_budget(spread, 1.0, 5.0, 0.7469, 0.35, cost);
+        assert!(budget(ioc_break_even_pct(0.0005, 0.0006)).is_some());
+        let expected = 2.0 * (sell * 0.0005 + buy * 0.0006) / buy * 100.0 + 0.08;
+        for (fa, fb, short_a) in [(0.0005, 0.0006, true), (0.0006, 0.0005, false)] {
+            let cost = directional_ioc_break_even_pct(fa, fb, short_a, spread);
+            assert!((cost - expected).abs() < 1e-12);
+            assert!(budget(cost).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_ema_cost_inputs_cannot_produce_a_budget() {
+        let cost = |a, b, spread| directional_ioc_break_even_pct(a, b, false, spread);
+        assert!(cost(0.0, 0.01, 1.0).is_finite());
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!cost(0.0005, 0.0006, invalid).is_finite());
+        }
+        for fee in [f64::NAN, f64::INFINITY, -0.0001, 0.0101] {
+            for value in [cost(fee, 0.0, 1.0), cost(0.0, fee, 1.0)] {
+                assert!(!value.is_finite());
+                assert!(entry_execution_budget(1.0, 0.5, 5.0, 0.1, 0.1, value).is_none());
+            }
+        }
     }
 
     #[test]

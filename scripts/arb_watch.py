@@ -519,7 +519,8 @@ class Analysis:
             self.counters["l1/unstable"] += 1
             self.counters["history/" + reason] += 1
             return
-        cost = replay.break_even_pct(*replay.sample_fees(row, config))
+        short_a = sp["direction"].partition(">")[0] == sp["exchangeA"]
+        cost = replay.directional_ioc_break_even_pct(*replay.sample_fees(row, config), short_a, sp["spread"])
         if cost is None:
             self.counters["l1/no_estimate"] += 1
             return

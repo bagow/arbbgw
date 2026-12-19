@@ -555,6 +555,22 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(a.snapshot()["execution"][0]["quantity"], 1)
         self.assertFalse(a.forward.open)
 
+    def test_l1_hurdle_reserves_the_short_fee_for_each_direction(self):
+        config = dict(self.profile, min_entry_spread=1, min_structural_deviation=0.35)
+        row = dict(self.samples[0], capture_reason="discovery", fee_a=0.0005, fee_b=0.0006)
+        for direction, hurdle in (("binance>kucoin", 1.398297), ("kucoin>binance", 1.3985764)):
+            with self.subTest(direction=direction):
+                a = watch.Analysis()
+                row["spread"].update(direction=direction, has_structural_spread=True,
+                                     structural_spread=0.7469, spread=1.3970)
+                a.economics(row, config)
+                best, = a.snapshot()["nearest"]
+                self.assertAlmostEqual(best["hurdle_pct"], hurdle)
+                self.assertAlmostEqual(best["delta_pct"], 1.3970 - hurdle)
+                self.assertEqual(a.counters["l1/below"], 1)
+                self.assertEqual(a.counters["l1/reached"], 0)
+                self.assertFalse(a.execution)
+
     def test_missing_history_is_distinct_from_missing_directional_coverage(self):
         a = watch.Analysis()
         for row, verified, covered in zip(self.samples, [False, True, True], [False, False, True]):

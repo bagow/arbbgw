@@ -190,6 +190,9 @@ fn entry_budget(
     movement_per_leg: f64,
 ) -> Result<f64, &'static str> {
     use super::scanner_common as risk;
+    if !break_even_pct.is_finite() || break_even_pct < 0.0 {
+        return Err("rejected_fee_cache");
+    }
     if profile.hard_stop_percent > 0.0 && !liquidation.is_some_and(|net| {
         risk::hard_stop_entry_is_compatible(
             net.worst, profile.hard_stop_percent, movement_per_leg,
@@ -1087,7 +1090,6 @@ async fn enter(
                 continue;
             }
         };
-        s.break_even_pct = super::scanner_common::ioc_break_even_pct(fee_a, fee_b);
         let (available_a, available_b) = match (
             ctx.margin_balances.get(&s.exchange_a).map(|value| *value),
             ctx.margin_balances.get(&s.exchange_b).map(|value| *value),
@@ -1228,11 +1230,17 @@ async fn enter(
             continue;
         }
         let gross = books.spread_at(pa, pb);
-        let check_budget = |a, b, movement| entry_budget(
-            &p, books.spread_at(a, b), s.structural_spread, s.break_even_pct,
-            s.funding_capture.then_some(live_funding_edge_pct),
-            books.liquidation_at(a, b, fee_a, fee_b), movement,
+        let break_even = |spread| super::scanner_common::directional_ioc_break_even_pct(
+            fee_a, fee_b, s.is_a_higher, spread,
         );
+        let check_budget = |a, b, movement| {
+            let spread = books.spread_at(a, b);
+            entry_budget(
+                &p, spread, s.structural_spread, break_even(spread),
+                s.funding_capture.then_some(live_funding_edge_pct),
+                books.liquidation_at(a, b, fee_a, fee_b), movement,
+            )
+        };
         let budget = match check_budget(pa, pb, p.slippage_percent) {
             Ok(budget) => budget,
             Err(reason) => {
@@ -1291,6 +1299,8 @@ async fn enter(
             record_entry_decision(ctx, "rejected_live_margin");
             continue;
         }
+        // Persist the cost estimate for the actual pair of approved IOC limits.
+        s.break_even_pct = break_even(books.spread_at(limit_a, limit_b));
         s.limit_price_a = limit_a;
         s.limit_price_b = limit_b;
         // Re-read local authorization immediately before reserving exposure.

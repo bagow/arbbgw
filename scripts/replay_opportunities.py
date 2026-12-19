@@ -187,6 +187,15 @@ def break_even_pct(fee_a, fee_b):
     return 2 * (fee_a + fee_b) * 100 + 4 * EXPECTED_IOC_SLIPPAGE_PER_LEG_PCT
 
 
+def directional_ioc_break_even_pct(fee_a, fee_b, is_a_higher, spread_pct):
+    """Reserve both short-side fees at its entry notional relative to the buy."""
+    base = break_even_pct(fee_a, fee_b)
+    if base is None or not isinstance(spread_pct, (int, float)) or not math.isfinite(spread_pct):
+        return None
+    short_fee = fee_a if is_a_higher else fee_b
+    return base + 2.0 * short_fee * max(spread_pct, 0.0)
+
+
 def directional_structural_regime_is_stable(spread):
     structural_min = spread.get("structural_min")
     structural_max = spread.get("structural_max")
@@ -473,9 +482,14 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
                 return None, "funding_blackout"
             funding_deadline = first - 60_000
     fee_a, fee_b = sample_fees(sample, profile)
-    fixed_costs = break_even_pct(fee_a, fee_b)
+    fixed_costs = directional_ioc_break_even_pct(fee_a, fee_b, short_a, gross)
     if fixed_costs is None:
         return None, "fees"
+
+    def ema_required(cost):
+        # The structural reserve already includes the cost of crossing on exit.
+        return max(profile["min_entry_spread"],
+                   max(0.0, baseline) + cost + profile["min_structural_deviation"])
 
     def liquidation_net(price_a, price_b, level):
         if unwind_a is None or unwind_b is None:
@@ -492,11 +506,12 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
         budget = initial_net + funding_credit - FUNDING_MIN_PROFIT_PCT
         required = None
     else:
-        # The structural reserve already includes the cost of crossing on exit.
-        structural_floor = max(0.0, baseline) + fixed_costs
-        required = max(profile["min_entry_spread"], structural_floor + profile["min_structural_deviation"])
+        required = ema_required(fixed_costs)
+        l1_costs = directional_ioc_break_even_pct(fee_a, fee_b, short_a, gross_l1)
+        if l1_costs is None:
+            return None, "fees"
         sigma = spread.get("spread_sigma_pct") or 0.0
-        deviation = gross_l1 - max(0.0, baseline) - fixed_costs
+        deviation = gross_l1 - max(0.0, baseline) - l1_costs
         if not diagnostic and (deviation <= 0 or deviation < max(
             profile["min_structural_deviation"], profile.get("k_sigma", 0.0) * sigma
         )):
@@ -559,8 +574,12 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
                 if (abs(limit_gross) > basis_limit or limit_avg is None
                         or limit_avg + funding_credit <= FUNDING_MIN_PROFIT_PCT):
                     limit_rejection = "ioc_funding_budget"
-            elif not required < limit_gross <= profile["max_entry_spread"]:
-                limit_rejection = "ioc_entry_budget"
+            else:
+                # Each tighter pair of rounded caps changes the short notional.
+                limit_costs = directional_ioc_break_even_pct(fee_a, fee_b, short_a, limit_gross)
+                if (limit_costs is None
+                        or not ema_required(limit_costs) < limit_gross <= profile["max_entry_spread"]):
+                    limit_rejection = "ioc_entry_budget"
             if stop > 0 and not hard_stop_entry_is_compatible(limit_stop_net, stop, 0.0):
                 limit_rejection = "ioc_hard_stop"
         return limit_rejection, limit_a, limit_b, limit_gross, limit_stop_net, movement

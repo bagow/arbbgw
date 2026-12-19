@@ -949,6 +949,22 @@ pub(crate) fn publish_depth_book(
     true
 }
 
+fn classic_ticker(
+    (bid, bid_contracts): (f64, f64),
+    (ask, ask_contracts): (f64, f64),
+    price: f64,
+    multiplier: f64,
+) -> TickerData {
+    TickerData {
+        bid,
+        ask,
+        price,
+        bid_size: bid_contracts * multiplier * bid,
+        ask_size: ask_contracts * multiplier * ask,
+        ..Default::default()
+    }
+}
+
 async fn run_ws(
     shard_idx: usize,
     symbols: &[String],
@@ -1144,11 +1160,7 @@ async fn run_ws(
                                         if !apply_price_update(
                                             &mut ex_map,
                                             sym,
-                                            TickerData {
-                                                bid, ask, price, vol: 0.0, funding_rate: 0.0,
-                                                bid_size: bid_qty * mult * price, ask_size: ask_qty * mult * price,
-                                                ..Default::default()
-                                            },
+                                            classic_ticker((bid, bid_qty), (ask, ask_qty), price, *mult),
                                             source_ms,
                                             false,
                                         ) {
@@ -1181,6 +1193,14 @@ mod tests {
 
     fn levels(value: serde_json::Value) -> Vec<Vec<serde_json::Value>> {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn classic_ticker_uses_bid_and_ask_for_notional() {
+        let ticker = classic_ticker((99.0, 4.0), (103.0, 6.0), 100.0, 0.5);
+        assert_eq!(ticker.bid_size, 198.0);
+        assert_eq!(ticker.ask_size, 309.0);
+        assert_eq!(ticker.price, 100.0);
     }
 
     #[test]

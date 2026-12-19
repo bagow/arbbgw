@@ -613,9 +613,13 @@ pub fn generate_signals(
 
         let fee_a = get_exchange_fee(&row.exchange_a, &row.pair, ts.default_fee_rate, e_ctx);
         let fee_b = get_exchange_fee(&row.exchange_b, &row.pair, ts.default_fee_rate, e_ctx);
-        let break_even_pct = crate::engine::scanner_common::ioc_break_even_pct(fee_a, fee_b);
-
-        // (Qty basis is now handled universally by sending phys_amount to exchange connectors)
+        let costs_at = |spread| {
+            super::scanner_common::directional_ioc_break_even_pct(fee_a, fee_b, is_a_higher, spread)
+        };
+        let l1_break_even_pct = costs_at(row.spread);
+        if !l1_break_even_pct.is_finite() {
+            continue;
+        }
 
         // ── PROFILE EVALUATION ──
         for profile in profiles {
@@ -669,7 +673,7 @@ pub fn generate_signals(
                 })
                 .flatten()
                 .filter(|reserve| {
-                    let structural_deviation = row.spread - *reserve - break_even_pct;
+                    let structural_deviation = row.spread - *reserve - l1_break_even_pct;
                     (profile.min_structural_deviation <= 0.0
                         || structural_deviation >= profile.min_structural_deviation)
                         && structural_deviation > 0.0
@@ -724,6 +728,10 @@ pub fn generate_signals(
             };
             let (entry_a, entry_b) = (books.entry_a.vwap, books.entry_b.vwap);
             let executable_spread = books.spread_at(entry_a, entry_b);
+            let break_even_pct = costs_at(executable_spread);
+            if !break_even_pct.is_finite() {
+                continue;
+            }
             let liquidation = books.liquidation_at(entry_a, entry_b, fee_a, fee_b);
             let initial_net_pct = liquidation.map(|value| value.average);
             let minimum_capture_profit =

@@ -127,6 +127,15 @@ class ReplayOpportunityTests(unittest.TestCase):
     def test_break_even_reserves_four_fees_and_slippage_legs(self):
         self.assertAlmostEqual(replay.break_even_pct(0.0006, 0.0005), 0.30)
 
+    def test_short_fee_is_weighted_by_its_notional_with_a_base_floor(self):
+        cost = replay.directional_ioc_break_even_pct
+        self.assertAlmostEqual(cost(0.0005, 0.0006, True, 2), 0.302)
+        self.assertAlmostEqual(cost(0.0005, 0.0006, False, 2), 0.3024)
+        self.assertAlmostEqual(cost(0.0006, 0.0005, False, 2), 0.302)
+        self.assertAlmostEqual(cost(0.0005, 0.0006, False, -2), 0.30)
+        self.assertIsNone(cost(None, 0.0006, False, 2))
+        self.assertIsNone(cost(0.0005, 0.0006, True, float("nan")))
+
     def test_structural_regime_requires_persistent_verified_direction(self):
         stable = {
             "structural_verified": True,
@@ -466,7 +475,7 @@ class ReplayOpportunityTests(unittest.TestCase):
         self.assertEqual(reason, "priced")
         self.assertEqual(overridden["fee_a"], 0.0006)
         self.assertEqual(overridden["fee_b"], 0.0005)
-        self.assertAlmostEqual(overridden["required_pct"], 0.85)
+        self.assertAlmostEqual(overridden["required_pct"], 0.851)
         reversed_venues = copy.deepcopy(sample)
         reversed_venues["spread"]["exchangeA"] = "binance"
         reversed_venues["spread"]["exchangeB"] = "kucoin"
@@ -474,7 +483,7 @@ class ReplayOpportunityTests(unittest.TestCase):
         self.assertEqual(report[0]["hard_stop_pass_samples"], 0)
         self.assertEqual(report[0]["both_pass_samples"], 0)
         self.assertAlmostEqual(report[0]["gross_pct_max"], 1.0)
-        self.assertAlmostEqual(report[0]["required_pct_max"], 0.83)
+        self.assertAlmostEqual(report[0]["required_pct_max"], 0.831)
 
         coarse = copy.deepcopy(sample)
         coarse["capture_reason"] = "unstable_l1_nomination"
@@ -851,6 +860,50 @@ class ReplayParityTests(unittest.TestCase):
         # A VWAP above the minimum cannot rescue a last level below it.
         self.sample["book_a"]["bids"] = [[101.10, 0.99], [101.07, 0.01], [101.06, 1]]
         self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "ioc_specification_a")
+
+    def test_trade_2052_rechecks_short_fees_at_l1_vwap_and_each_rounded_limit(self):
+        # Trade 2052 recorded these limits and a 0.7469% reserve. Synthetic
+        # depth isolates each check because the original books are unavailable.
+        self.profile.update(notional_usdt=6, min_depth_percent=500, min_entry_spread=1,
+                            min_structural_deviation=0.35, hard_stop_percent=0.4)
+        row = self.sample
+        row.update(fee_a=0.0005, fee_b=0.0006)
+        for key in ("spec_a", "spec_b"):
+            row[key].update(quantity_step=1, price_tick=0.0001)
+        row["spread"].update(pair="TRADOORUSDT", spread=1.3970, structural_spread=0.7469,
+                             bidA=0.6242, askA=0.6243, bidB=0.6155, askB=0.6156)
+        row["book_a"].update(bids=[[0.6242, 100]], asks=[[0.6243, 100]])
+        row["book_b"].update(bids=[[0.6155, 100]], asks=[[0.6156, 100]])
+        self.assertEqual(replay.evaluate(row, self.profile)[1], "l1_deviation")
+        # A better discovery quote still cannot rescue this VWAP.
+        row["spread"].update(spread=1.4133, bidA=0.6243, askA=0.6244)
+        row["book_a"]["asks"] = [[0.6244, 100]]
+        self.assertEqual(replay.evaluate(row, self.profile)[1], "entry_budget")
+        event, reason = replay.diagnose_nomination_sample(row, self.profile)
+        self.assertEqual(reason, "priced")
+        self.assertAlmostEqual(event["gross_pct"], 1.3970110461)
+        self.assertAlmostEqual(event["required_pct"], 1.3982970110)
+        self.assertAlmostEqual(event["headroom_pct"], -0.0012859649)
+
+        # VWAP improves but the final five coins still need the old sell limit.
+        row["book_a"]["bids"] = [[0.6243, 5], [0.6242, 100]]
+        self.assertEqual(replay.evaluate(row, self.profile)[1], "ioc_entry_budget")
+        event, _ = replay.diagnose_nomination_sample(row, self.profile)
+        self.assertTrue(event["budget_pass"] and event["hard_stop_pass"])
+        self.assertAlmostEqual(event["ioc_limit_a"], 0.6242)
+        self.assertAlmostEqual(event["ioc_limit_b"], 0.6156)
+        self.assertEqual(event["ioc_rejection"], "ioc_entry_budget")
+
+        # A smaller synthetic reserve lets the second attempt pass by 0.000014
+        # points. Reusing the higher VWAP fee would incorrectly reject it.
+        row["spread"].update(spread=1.4620, bidA=0.6246, askA=0.6247, structural_spread=0.7456)
+        row["book_a"].update(bids=[[0.6246, 9], [0.6242, 100]], asks=[[0.6247, 100]])
+        event, reason = replay.evaluate(row, self.profile)
+        self.assertEqual(reason, "eligible")
+        self.assertAlmostEqual(event["ioc_movement_pct"], event["headroom_pct"] / 4)
+        self.assertAlmostEqual(event["ioc_limit_a"], 0.6242)
+        self.assertAlmostEqual(event["ioc_limit_b"], 0.6156)
+        self.assertLess(event["ioc_limit_spread_pct"], event["required_pct"])
 
     def test_tighter_caps_preserve_the_spread_in_both_directions(self):
         self.profile["min_entry_spread"] = 1.0

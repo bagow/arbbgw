@@ -423,25 +423,31 @@ fn capture_row(
     let fee_b = super::utils::get_exchange_fee(&row.exchange_b, &row.pair, default_fee_rate, ctx);
     // Sampling priority only. A positive spread on both the ticker and the
     // displayed top after estimated costs is no assertion of an eligible fill.
-    let costs = super::scanner_common::ioc_break_even_pct(fee_a, fee_b);
+    let short_a = super::scanner_common::direction_starts_at(&row.direction, &row.exchange_a);
+    let costs_at = |spread| {
+        super::scanner_common::directional_ioc_break_even_pct(fee_a, fee_b, short_a, spread)
+    };
     let interesting = capture_reason == "discovery"
         && requested_a
         && requested_b
-        && row.spread > costs + row.structural_spread.max(0.0)
+        && row.spread > costs_at(row.spread) + row.structural_spread.max(0.0)
         && [a.updated_ms, a.received_ms, b.updated_ms, b.received_ms]
             .iter()
             .all(|&ts| super::utils::local_timestamp_is_fresh(now, ts, 750))
         && a.received_ms.abs_diff(b.received_ms)
             <= super::scanner::MAX_EXECUTION_BOOK_SKEW_MS as u64
         && {
-            let (sell, buy) =
-                if super::scanner_common::direction_starts_at(&row.direction, &row.exchange_a) {
-                    (a.bids.first(), b.asks.first())
-                } else {
-                    (b.bids.first(), a.asks.first())
-                };
+            let (sell, buy) = if short_a {
+                (a.bids.first(), b.asks.first())
+            } else {
+                (b.bids.first(), a.asks.first())
+            };
             sell.zip(buy)
-                .is_some_and(|(bid, ask)| ask.0 > 0.0 && (bid.0 / ask.0 - 1.0) * 100.0 > costs)
+                .filter(|(_, ask)| ask.0 > 0.0)
+                .is_some_and(|(bid, ask)| {
+                    let spread = (bid.0 / ask.0 - 1.0) * 100.0;
+                    spread > costs_at(spread)
+                })
         };
     // Demand is the scanner's requested set, not a subscription acknowledgement.
     // A non-requested book can still be streamed by the bounded warm-retention lane.
@@ -586,6 +592,28 @@ mod tests {
         let mut candidate = row();
         candidate.pair = pair.into();
         candidate
+    }
+
+    #[test]
+    fn followup_reprices_the_short_venue_at_the_displayed_top() {
+        let ctx = EngineContext::default();
+        let mut candidate = requested_pair(&ctx, "TESTUSDT");
+        let interesting = |row: &SpreadRow| {
+            capture_row(row, &ctx, 1_010, 0.0005, "discovery", None).unwrap().1
+        };
+        candidate.spread = 0.3501;
+        // The ticker clears the old 0.30% fee/slip estimate plus 0.05% EMA.
+        assert!(!interesting(&candidate));
+        candidate.spread = 0.8;
+        let set_bid = |price| {
+            ctx.l2_books.get_mut("binance:TESTUSDT").unwrap().bids[0].0 = price;
+        };
+        // At the displayed top, costs are about 0.3003%. Reusing the ticker
+        // estimate of 0.3008% would incorrectly discard the second case.
+        set_bid(1.003002);
+        assert!(!interesting(&candidate));
+        set_bid(1.003004);
+        assert!(interesting(&candidate));
     }
 
     #[test]

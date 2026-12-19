@@ -122,11 +122,12 @@ fn check_books(
         ),
         (s.limit_price_a, s.limit_price_b, 0.0),
     ] {
+        let spread = books.spread_at(pa, pb);
         entry_budget(
             profile,
-            books.spread_at(pa, pb),
+            spread,
             s.structural_spread,
-            s.break_even_pct,
+            scanner_common::directional_ioc_break_even_pct(fa, fb, s.is_a_higher, spread),
             s.funding_capture.then_some(s.expected_funding_pct),
             books.liquidation_at(pa, pb, fa, fb),
             movement,
@@ -209,6 +210,21 @@ mod tests {
             signal.spread,
             10_100,
         )
+    }
+
+    #[test]
+    fn commit_reprices_commissions_on_the_short_leg_at_both_limits() {
+        for short_a in [true, false] {
+            let (ctx, mut s, p) = fixture(short_a);
+            let spread = (101.26_f64 - 100.04) / 100.04 * 100.0;
+            // An equal-notional estimate would admit these limits by 0.0001 pp.
+            s.structural_spread = spread - 0.30 - p.min_structural_deviation - 0.0001;
+            assert_eq!(evaluate(&ctx, &s, &p), Err("rejected_commit_budget"));
+            s.structural_spread -= 0.002;
+            s.break_even_pct =
+                scanner_common::directional_ioc_break_even_pct(0.0005, 0.0006, short_a, spread);
+            assert_eq!(evaluate(&ctx, &s, &p), Ok(()));
+        }
     }
 
     #[test]

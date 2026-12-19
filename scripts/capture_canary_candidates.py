@@ -99,8 +99,11 @@ def classify(row, fees, config):
     exchange_b = str(row.get("exchangeB") or "")
     fee_a = float(fees.get(f"{exchange_a}:{pair}", config["default_fee_rate"]))
     fee_b = float(fees.get(f"{exchange_b}:{pair}", config["default_fee_rate"]))
+    is_a_higher = str(row.get("direction") or "").partition(">")[0] == exchange_a
+    short_fee = fee_a if is_a_higher else fee_b
     break_even = (
         2.0 * (fee_a + fee_b) * 100.0
+        + 2.0 * short_fee * max(0.0, spread)
         + 4.0 * EXPECTED_IOC_SLIPPAGE_PER_LEG_PCT
     )
     structural = max(0.0, float(row.get("structural_spread") or 0.0))
@@ -129,7 +132,6 @@ def classify(row, fees, config):
         if source_ms_a > 0 and source_ms_b > 0
         else None
     )
-    is_a_higher = str(row.get("direction") or "").startswith(exchange_a)
     sell_top_usd = float(
         row.get("bidSizeAUsd" if is_a_higher else "bidSizeBUsd") or 0.0
     )
