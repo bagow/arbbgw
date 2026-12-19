@@ -35,7 +35,9 @@ pub fn spawn_collectors(
     // This deployment trades only the Binance/KuCoin route. Keeping unused
     // collectors alive created irrelevant wakeups and stole CPU from the hot
     // scanner path without producing an executable signal.
-    spawn_collector!(crate::collector::kucoin::run, prices, signal, e_ctx, settings_cache);
+    tokio::spawn(crate::collector::kucoin::run(
+        prices.clone(), signal.clone(), e_ctx.clone(), settings_cache.clone(),
+    ));
     spawn_collector!(crate::collector::binance::run, prices, signal, e_ctx, settings_cache);
 }
 

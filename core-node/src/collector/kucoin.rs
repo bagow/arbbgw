@@ -17,7 +17,7 @@ use tokio_tungstenite::{
 use tracing::{info, warn};
 
 use crate::engine::utils::kucoin_usdt_pair;
-use crate::state::{L2OrderbookMap, L2Snapshot, PriceMap, TickerData, UpdateSignal};
+use crate::state::{EngineContext, L2OrderbookMap, L2Snapshot, PriceMap, TickerData, UpdateSignal};
 
 // Shared by Classic L1/depth, Pro depth and REST prewarm. A per-connection
 // timestamp cannot order updates from the other publishers or survive reconnects.
@@ -135,12 +135,12 @@ impl Drop for ProDepthSessionGauges {
 pub async fn run(
     prices: PriceMap,
     signal: UpdateSignal,
-    l2_books: L2OrderbookMap,
-    l2_wanted: std::sync::Arc<dashmap::DashSet<String>>,
+    ctx: std::sync::Arc<EngineContext>,
     settings: std::sync::Arc<tokio::sync::RwLock<Vec<crate::settings::TradingSettings>>>,
 ) {
     let mut backoff = Duration::from_secs(1);
     let mut next_universe = None;
+    let mut contracts_due = Instant::now();
     loop {
         let is_disabled = {
             let p = settings.read().await;
@@ -177,7 +177,7 @@ pub async fn run(
         };
 
         tokio::select! {
-            res = handler(&prices, &signal, &l2_books, &l2_wanted, next_universe.take()) => {
+            res = handler(&prices, &signal, &ctx, next_universe.take(), &mut contracts_due) => {
                 match res {
                     Ok(refreshed) => {
                         // The request that detected the change already supplied
@@ -202,9 +202,27 @@ pub async fn run(
     }
 }
 
+fn contract_pause(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> Duration {
+    let minimum = match status.as_u16() {
+        403 | 429 => 300,
+        418 => 600,
+        _ => 0,
+    };
+    let retry = headers.get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u32>().ok().or_else(|| {
+            let until = chrono::DateTime::parse_from_rfc2822(value).ok()?.timestamp();
+            u32::try_from(until.saturating_sub(crate::engine::utils::now_secs())).ok()
+        }))
+        .unwrap_or(0);
+    Duration::from_secs(u64::from(retry.max(minimum)))
+}
+
 async fn fetch_contract_universe(
     http: &Client,
     price_map: &PriceMap,
+    ctx: &EngineContext,
+    contracts_due: &mut Instant,
 ) -> Result<ContractUniverse> {
     let requested_ms = crate::engine::utils::now_ms();
     let response = http
@@ -213,15 +231,17 @@ async fn fetch_contract_universe(
         .send()
         .await?;
     let status = response.status();
+    *contracts_due = Instant::now() + contract_pause(status, response.headers());
     let contracts: Value = response.json().await
         .with_context(|| format!("Invalid KuCoin contract response (HTTP {status})"))?;
-    parse_contract_universe(status, &contracts, price_map, requested_ms)
+    parse_contract_universe(status, &contracts, price_map, ctx, requested_ms)
 }
 
 fn parse_contract_universe(
     status: reqwest::StatusCode,
     contracts: &Value,
     price_map: &PriceMap,
+    ctx: &EngineContext,
     requested_ms: i64,
 ) -> Result<ContractUniverse> {
     if status != reqwest::StatusCode::OK {
@@ -236,6 +256,8 @@ fn parse_contract_universe(
     let mut symbols = Vec::new();
     let mut symbol_map = HashMap::new();
     let mut metadata = HashMap::with_capacity(contracts.len());
+    let mut seen = HashSet::with_capacity(contracts.len());
+    let mut ambiguous = false;
 
     for contract in contracts {
         let Some(symbol) = contract["symbol"].as_str() else {
@@ -244,14 +266,23 @@ fn parse_contract_universe(
         let Some(normalized) = kucoin_usdt_pair(symbol) else {
             continue;
         };
-        if contract["isInverse"].as_bool() == Some(true)
-            || contract["settleCurrency"].as_str().is_some_and(|s| s != "USDT")
-        {
+        // A malformed duplicate must not authorize entry through the other
+        // row. Preserve prices, units and all clocks on a failed snapshot.
+        if !seen.insert(symbol) {
+            ctx.specifications.remove(&format!("kucoin:{normalized}"));
+            ambiguous = true;
             continue;
         }
         // Depth reports contracts. Keep pricing owned positions even if the
         // contract temporarily fails entry rules such as supportCross.
-        let Some(multiplier) = number(&contract["multiplier"]).filter(|m| *m > 0.0) else {
+        let multiplier = number(&contract["multiplier"]).filter(|m| {
+            *m > 0.0 && contract["isInverse"].as_bool() != Some(true)
+                && contract["settleCurrency"].as_str().is_none_or(|s| s == "USDT")
+        });
+        let Some(multiplier) = multiplier else {
+            // Even if no usable instruments remain, this explicit invalidation
+            // cannot leave the previous entry grant in place.
+            ctx.specifications.remove(&format!("kucoin:{normalized}"));
             continue;
         };
         symbols.push(symbol.to_string());
@@ -260,14 +291,16 @@ fn parse_contract_universe(
         let volume = number(&contract["turnoverOf24h"]).filter(|v| *v > 0.0).unwrap_or(0.0);
         let rate = crate::engine::funding_guard::kucoin_current_cycle_rate(contract)
             .unwrap_or(0.0);
-        if metadata.insert(normalized, (volume, rate)).is_some() {
-            anyhow::bail!("Duplicate KuCoin contract {symbol}");
-        }
+        metadata.insert(normalized, (volume, rate));
+    }
+    if ambiguous {
+        anyhow::bail!("Duplicate KuCoin contract");
     }
     if symbols.is_empty() {
         anyhow::bail!("KuCoin contract response has no usable USDT-M contracts");
     }
     symbols.sort_unstable();
+    crate::engine::workers::market_data::apply_kucoin_contracts(ctx, contracts, requested_ms);
     // Publish only a validated snapshot. A slow response or a subsequent
     // stream rebuild must not extend the lifetime of the turnover.
     let mut venue = price_map.entry("kucoin".to_string()).or_default();
@@ -293,14 +326,22 @@ fn parse_contract_universe(
 async fn handler(
     price_map: &PriceMap,
     signal: &UpdateSignal,
-    l2_books: &L2OrderbookMap,
-    l2_wanted: &std::sync::Arc<dashmap::DashSet<String>>,
+    ctx: &EngineContext,
     next_universe: Option<ContractUniverse>,
+    contracts_due: &mut Instant,
 ) -> Result<ContractUniverse> {
     let http = Client::builder().user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36").build().unwrap();
+    let l2_books = &ctx.l2_books;
+    let l2_wanted = &ctx.l2_wanted;
     let universe = match next_universe {
         Some(refreshed) => refreshed,
-        None => fetch_contract_universe(&http, price_map).await?,
+        None => {
+            // A reconnect must not bypass a pause from the previous response.
+            if *contracts_due > Instant::now() {
+                tokio::time::sleep_until((*contracts_due).into()).await;
+            }
+            fetch_contract_universe(&http, price_map, ctx, contracts_due).await?
+        }
     };
     let symbols = universe.symbols.clone();
     let sym_map = universe.symbol_map.clone();
@@ -395,8 +436,10 @@ async fn handler(
                     None => anyhow::bail!("KuCoin collector has no live children"),
                 }
             },
-            _ = tokio::time::sleep(INSTRUMENT_UNIVERSE_REFRESH) => {
-                match fetch_contract_universe(&http, price_map).await {
+            _ = tokio::time::sleep(INSTRUMENT_UNIVERSE_REFRESH.max(
+                contracts_due.saturating_duration_since(Instant::now()),
+            )) => {
+                match fetch_contract_universe(&http, price_map, ctx, contracts_due).await {
                     Ok(refreshed) => {
                         if !universe.needs_rebuild(&refreshed, &mut pending_removal) {
                             if pending_removal {
@@ -1448,13 +1491,14 @@ mod tests {
     #[test]
     fn discovery_keeps_aixbt_separate_from_xbt_and_inverse_contracts() {
         let prices = PriceMap::default();
+        let ctx = EngineContext::default();
         let payload = json!({"code":"200000","data":[
             {"symbol":"AIXBTUSDTM","multiplier":"10","turnoverOf24h":1805390.5318,"supportCross":false},
             {"symbol":"XBTUSDTM","multiplier":0.001},
             {"symbol":"XBTUSDM","multiplier":1},
             {"symbol":"OTHERUSDTM","multiplier":1,"isInverse":true}
         ]});
-        let universe = parse_contract_universe(StatusCode::OK, &payload, &prices, 1_000).unwrap();
+        let universe = parse_contract_universe(StatusCode::OK, &payload, &prices, &ctx, 1_000).unwrap();
         assert_eq!(universe.symbols, vec!["AIXBTUSDTM", "XBTUSDTM"]);
         assert_eq!(universe.symbol_map["AIXBTUSDTM"], ("AIXBTUSDT".to_string(), 10.0));
         assert_eq!(prices.get("kucoin").unwrap()["AIXBTUSDT"].vol, 1805390.5318);
@@ -1463,6 +1507,7 @@ mod tests {
     #[test]
     fn rejected_contract_snapshots_preserve_prices_turnover_and_funding() {
         let prices = PriceMap::default();
+        let ctx = EngineContext::default();
         let mut original = test_price(100.0);
         original.last_updated = 8;
         original.vol = 600_000.0;
@@ -1491,7 +1536,7 @@ mod tests {
                 {"symbol":"BUSDTM","multiplier":1,"isInverse":true}
             ]})),
         ] {
-            assert!(parse_contract_universe(status, &payload, &prices, 9_000).is_err());
+            assert!(parse_contract_universe(status, &payload, &prices, &ctx, 9_000).is_err());
             let venue = prices.get("kucoin").unwrap();
             assert_eq!(venue.len(), 1);
             let ticker = &venue["AUSDT"];
@@ -1502,11 +1547,122 @@ mod tests {
     }
 
     #[test]
+    fn contract_requests_respect_retry_after_without_shortening_rate_limits() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let pause = |status, headers: &reqwest::header::HeaderMap| {
+            contract_pause(status, headers).as_secs()
+        };
+        assert_eq!(pause(StatusCode::OK, &headers), 0);
+        assert_eq!(pause(StatusCode::TOO_MANY_REQUESTS, &headers), 300);
+        headers.insert(reqwest::header::RETRY_AFTER, "5".parse().unwrap());
+        assert_eq!(pause(StatusCode::IM_A_TEAPOT, &headers), 600);
+        headers.insert(reqwest::header::RETRY_AFTER, "910".parse().unwrap());
+        assert_eq!(pause(StatusCode::TOO_MANY_REQUESTS, &headers), 910);
+        assert_eq!(pause(StatusCode::SERVICE_UNAVAILABLE, &headers), 910);
+    }
+
+    fn linear_contract(symbol: &str) -> Value {
+        json!({
+            "symbol":symbol, "status":"Open", "isInverse":false, "settleCurrency":"USDT",
+            "supportCross":true, "lotSize":1, "multiplier":"0.001", "tickSize":"0.1",
+            "maxOrderQty":1000000, "turnoverOf24h":600000
+        })
+    }
+
+    #[test]
+    fn only_a_changed_multiplier_waits_for_confirmation_after_stream_rebuild() {
+        use crate::engine::specification::current_grid;
+        let prices = PriceMap::default();
+        let ctx = EngineContext::default();
+        let parse = |multiplier, now| {
+            let mut a = linear_contract("XBTUSDTM");
+            a["multiplier"] = json!(multiplier);
+            let rows = json!({"code":"200000", "data":[a,linear_contract("ETHUSDTM")]});
+            parse_contract_universe(StatusCode::OK, &rows, &prices, &ctx, now).unwrap()
+        };
+        let key = "kucoin:BTCUSDT";
+        let active = parse(0.001, 1_000);
+        assert_eq!(current_grid(&ctx, key, 1_000).unwrap().1, 0.001);
+        let changed = parse(0.01, 61_000);
+        let mut pending = false;
+        assert!(active.needs_rebuild(&changed, &mut pending));
+        assert!(current_grid(&ctx, key, 61_000).is_none());
+        assert_eq!(*ctx.multipliers.get(key).unwrap(), 0.01);
+        assert_eq!(*ctx.tick_sizes.get(key).unwrap(), 0.1);
+        let other = current_grid(&ctx, "kucoin:ETHUSDT", 61_000).unwrap();
+        assert_eq!((other.0.fetched_ms, other.1), (61_000, 0.001));
+        assert_eq!(changed, parse(0.01, 121_000));
+        let restored = current_grid(&ctx, key, 121_000).unwrap();
+        assert_eq!((restored.0.fetched_ms, restored.1), (121_000, 0.01));
+    }
+
+    #[test]
+    fn one_snapshot_controls_both_turnover_and_entry_units() {
+        use crate::engine::specification::current_grid;
+        let prices = PriceMap::default();
+        let ctx = EngineContext::default();
+        let key = "kucoin:BTCUSDT";
+        let a = linear_contract("XBTUSDTM");
+        let b = linear_contract("ETHUSDTM");
+        let rows = json!({"code":"200000","data":[a,b]});
+        let parse = |status, data: &Value, now| {
+            parse_contract_universe(status, data, &prices, &ctx, now)
+        };
+        let active = parse(StatusCode::OK, &rows, 1_000).unwrap();
+        let stamp = || prices.get("kucoin").unwrap()["BTCUSDT"].volume_updated_ms;
+        assert_eq!(stamp(), 1_000);
+        assert_eq!(current_grid(&ctx, key, 1_000).unwrap().0.fetched_ms, stamp());
+        for (status, bad) in [
+            (StatusCode::TOO_MANY_REQUESTS, rows.clone()),
+            (StatusCode::PARTIAL_CONTENT, rows.clone()),
+            (StatusCode::OK, json!({"code":"400100","data":[b]})),
+            (StatusCode::OK, json!({"code":"200000","data":[]})),
+        ] {
+            assert!(parse(status, &bad, 300_000).is_err());
+            assert_eq!(stamp(), 1_000);
+            assert_eq!(current_grid(&ctx, key, 601_000).unwrap().0.fetched_ms, 1_000);
+            assert!(current_grid(&ctx, key, 601_001).is_none());
+        }
+
+        let missing = json!({"code":"200000","data":[b]});
+        let partial = parse(StatusCode::OK, &missing, 310_000).unwrap();
+        let mut pending = false;
+        assert!(!active.needs_rebuild(&partial, &mut pending));
+        assert_eq!(stamp(), 0);
+        assert!(current_grid(&ctx, key, 310_000).is_none());
+        assert_eq!(*ctx.multipliers.get(key).unwrap(), 0.001);
+        assert_eq!(*ctx.tick_sizes.get(key).unwrap(), 0.1);
+
+        let mut invalid = a.clone();
+        invalid["supportCross"] = json!(false);
+        parse(StatusCode::OK, &rows, 320_000).unwrap();
+        let blocked = json!({"code":"200000","data":[invalid,b]});
+        let fresh = parse(StatusCode::OK, &blocked, 330_000).unwrap();
+        assert_eq!(fresh, active);
+        assert_eq!(stamp(), 330_000);
+        assert!(current_grid(&ctx, key, 330_000).is_none());
+
+        invalid["multiplier"] = json!(0);
+        for rejected in [json!([invalid]), json!([a,invalid,b]), json!([invalid,a,b]), json!([a,a,b])] {
+            parse(StatusCode::OK, &rows, 340_000).unwrap();
+            assert!(current_grid(&ctx, key, 340_000).is_some());
+            let malformed = json!({"code":"200000","data":rejected});
+            assert!(parse(StatusCode::OK, &malformed, 350_000).is_err());
+            assert_eq!(stamp(), 340_000);
+            assert!(current_grid(&ctx, key, 350_000).is_none());
+            assert_eq!(ctx.specifications.get("kucoin:ETHUSDT").unwrap().fetched_ms, 340_000);
+            assert_eq!(*ctx.multipliers.get(key).unwrap(), 0.001);
+            assert_eq!(*ctx.tick_sizes.get(key).unwrap(), 0.1);
+        }
+    }
+
+    #[test]
     fn missing_contract_revokes_turnover_before_dropping_price_streams() {
         let prices = PriceMap::default();
+        let ctx = EngineContext::default();
         let parse = |rows: Value, now| {
             let payload = json!({"code":"200000", "data":rows});
-            parse_contract_universe(StatusCode::OK, &payload, &prices, now).unwrap()
+            parse_contract_universe(StatusCode::OK, &payload, &prices, &ctx, now).unwrap()
         };
         let a = json!({"symbol":"AUSDTM","multiplier":1,"turnoverOf24h":600000});
         let b = json!({"symbol":"BUSDTM","multiplier":1,"turnoverOf24h":700000});
@@ -1534,6 +1690,7 @@ mod tests {
     #[test]
     fn discovery_uses_the_preflight_rate_and_clears_stale_contract_metadata() {
         let prices = PriceMap::default();
+        let ctx = EngineContext::default();
         let payload = json!({"code":"200000","data":[
             {"symbol":"AUSDTM","multiplier":"0.001","turnoverOf24h":"600000",
              "period":1,"predictedFundingFeeRate":"-0.003","fundingFeeRate":0.001},
@@ -1541,7 +1698,7 @@ mod tests {
             {"symbol":"CUSDTM","multiplier":1,"period":0,"predictedFundingFeeRate":"-0.02"},
             {"symbol":"DUSDTM","turnoverOf24h":600000}
         ]});
-        let universe = parse_contract_universe(StatusCode::OK, &payload, &prices, 1_000).unwrap();
+        let universe = parse_contract_universe(StatusCode::OK, &payload, &prices, &ctx, 1_000).unwrap();
         assert_eq!(universe.symbol_map["AUSDTM"].1, 0.001);
         assert!(!universe.symbol_map.contains_key("DUSDTM"));
         {
@@ -1553,7 +1710,7 @@ mod tests {
             assert_eq!(venue["CUSDT"].funding_rate, 0.0);
         }
         let missing = json!({"code":"200000","data":[{"symbol":"AUSDTM","multiplier":0.001}]});
-        parse_contract_universe(StatusCode::OK, &missing, &prices, 2_000).unwrap();
+        parse_contract_universe(StatusCode::OK, &missing, &prices, &ctx, 2_000).unwrap();
         let venue = prices.get("kucoin").unwrap();
         assert_eq!(venue["AUSDT"].vol, 0.0);
         assert_eq!(venue["AUSDT"].volume_updated_ms, 2_000);
@@ -1563,12 +1720,13 @@ mod tests {
     #[test]
     fn turnover_refresh_keeps_streams_but_identity_changes_require_rebuild() {
         let prices = PriceMap::default();
+        let ctx = EngineContext::default();
         let payload = serde_json::json!({"code":"200000","data":[
             {"symbol":"XBTUSDTM","multiplier":0.001,"turnoverOf24h":400000.0,"period":1,"fundingFeeRate":0.0002},
             {"symbol":"ETHUSDTM","multiplier":0.01,"turnoverOf24h":900000.0,"period":0,"fundingFeeRate":-0.0001},
             {"symbol":"ETHUSDM","multiplier":0.01,"turnoverOf24h":1.0}
         ]});
-        let initial = parse_contract_universe(StatusCode::OK, &payload, &prices, 1_000).unwrap();
+        let initial = parse_contract_universe(StatusCode::OK, &payload, &prices, &ctx, 1_000).unwrap();
         assert_eq!(initial.symbols, vec!["ETHUSDTM", "XBTUSDTM"]);
         assert_eq!(
             initial.symbol_map["XBTUSDTM"],
@@ -1601,7 +1759,7 @@ mod tests {
             {"symbol":"ETHUSDTM","multiplier":0.01,"turnoverOf24h":950000.0},
             {"symbol":"XBTUSDTM","multiplier":0.001,"turnoverOf24h":430000.0}
         ]});
-        let refreshed = parse_contract_universe(StatusCode::OK, &volume_only, &prices, 2_000).unwrap();
+        let refreshed = parse_contract_universe(StatusCode::OK, &volume_only, &prices, &ctx, 2_000).unwrap();
         assert_eq!(initial, refreshed);
         assert_eq!(prices.get("kucoin").unwrap()["BTCUSDT"].volume_updated_ms, 2_000);
         assert_eq!(
@@ -1624,7 +1782,7 @@ mod tests {
         ]});
         assert_ne!(
             initial,
-            parse_contract_universe(StatusCode::OK, &multiplier_change, &prices, 3_000).unwrap(),
+            parse_contract_universe(StatusCode::OK, &multiplier_change, &prices, &ctx, 3_000).unwrap(),
         );
 
         let new_symbol = serde_json::json!({"code":"200000","data":[
@@ -1634,7 +1792,7 @@ mod tests {
         ]});
         assert_ne!(
             initial,
-            parse_contract_universe(StatusCode::OK, &new_symbol, &prices, 4_000).unwrap(),
+            parse_contract_universe(StatusCode::OK, &new_symbol, &prices, &ctx, 4_000).unwrap(),
         );
     }
 

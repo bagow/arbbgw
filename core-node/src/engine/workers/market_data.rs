@@ -4,28 +4,49 @@ use tracing::info;
 use serde_json::Value;
 use std::time::Duration;
 
-fn update_kucoin_contract(ctx: &crate::state::EngineContext, contract: &Value, now_ms: i64) {
-    let Some(pair) = contract["symbol"]
-        .as_str()
-        .and_then(crate::engine::utils::kucoin_usdt_pair)
-    else {
-        return;
-    };
-    let key = crate::engine::utils::exchange_pair_key("kucoin", &pair);
-    let Ok(spec) = crate::engine::specification::Specification::parse("kucoin", contract, now_ms)
-    else {
-        // Block new entries but keep the last valid units for owned positions.
-        ctx.specifications.remove(&key);
-        return;
-    };
-    // KuCoin Specification accepts only lotSize == 1, so quantity_step is
-    // exactly the base quantity per contract required by the order adapter.
-    ctx.multipliers.insert(key.clone(), spec.quantity_step);
-    ctx.tick_sizes.insert(key.clone(), spec.price_tick);
-    if let Some(lt) = contract["firstOpenDate"].as_i64() {
-        ctx.launch_times.insert(key.clone(), lt / 1000);
+/// The collector validates the response and rejects duplicate contracts before
+/// publishing. Entry requires a complete specification, while position exits
+/// still need the last known units of omitted or newly unsupported contracts.
+pub(crate) fn apply_kucoin_contracts(
+    ctx: &crate::state::EngineContext,
+    contracts: &[Value],
+    requested_ms: i64,
+) {
+    let mut entries = std::collections::HashMap::with_capacity(contracts.len());
+    for contract in contracts {
+        let Some(pair) = contract["symbol"]
+            .as_str()
+            .and_then(crate::engine::utils::kucoin_usdt_pair)
+        else {
+            continue;
+        };
+        if let Ok(spec) = crate::engine::specification::Specification::parse(
+            "kucoin", contract, requested_ms,
+        ) {
+            entries.insert(pair, (spec, contract["firstOpenDate"].as_i64()));
+        }
     }
-    ctx.specifications.insert(key, spec);
+    ctx.specifications.retain(|key, _| {
+        key.strip_prefix("kucoin:").is_none_or(|pair| entries.contains_key(pair))
+    });
+    for (pair, (spec, launched)) in entries {
+        let key = crate::engine::utils::exchange_pair_key("kucoin", &pair);
+        // A live depth stream can still report quantities in the old units
+        // until the collector rebuilds. Require a second matching snapshot
+        // only on an actual change, never on first discovery.
+        let changed = ctx.multipliers.get(&key).is_some_and(|old| *old != spec.quantity_step);
+        if changed {
+            ctx.specifications.remove(&key);
+        }
+        ctx.multipliers.insert(key.clone(), spec.quantity_step);
+        ctx.tick_sizes.insert(key.clone(), spec.price_tick);
+        if let Some(lt) = launched {
+            ctx.launch_times.insert(key.clone(), lt / 1000);
+        }
+        if !changed {
+            ctx.specifications.insert(key, spec);
+        }
+    }
 }
 
 fn apply_binance_contracts(
@@ -84,6 +105,7 @@ async fn refresh_binance_contracts(
 ) -> Result<usize, (String, u64)> {
     use crate::engine::exchanges::binance;
     binance::check_before_binance_rest().map_err(|reason| (reason, 30))?;
+    let requested_ms = crate::engine::utils::now_ms();
     let response = http
         .get("https://fapi.binance.com/fapi/v1/exchangeInfo")
         .timeout(Duration::from_secs(15))
@@ -101,7 +123,7 @@ async fn refresh_binance_contracts(
         return Err((format!("HTTP {status}"), retry));
     }
     let body = response.json::<Value>().await.map_err(|err| (err.to_string(), 30))?;
-    apply_binance_contracts(ctx, &body, crate::engine::utils::now_ms())
+    apply_binance_contracts(ctx, &body, requested_ms)
         .map_err(|reason| (reason.to_string(), 30))
 }
 
@@ -183,54 +205,8 @@ pub fn start_multiplier_fetcher(
         }
     });
 
-    // KuCoin
-    tokio::spawn({
-        let http = http.clone();
-        let e_ctx = e_ctx.clone();
-        let settings = settings.clone();
-        async move {
-            loop {
-                // Check if kucoin is enabled
-                let is_disabled = {
-                    let p = settings.read().await;
-                    !p.is_empty()
-                        && p.iter()
-                            .all(|x| x.disabled_exchanges.contains(&"kucoin".to_string()))
-                };
-                if is_disabled {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                    continue;
-                }
-
-                if let Ok(resp) = http
-                    .get("https://api-futures.kucoin.com/api/v1/contracts/active")
-                    .send()
-                    .await
-                {
-                    if let Ok(json) = resp.json::<Value>().await {
-                        if let Some(arr) = json["data"].as_array() {
-                            let now = crate::engine::utils::now_ms();
-                            for c in arr {
-                                update_kucoin_contract(&e_ctx, c, now);
-                            }
-                        }
-                    }
-                }
-                let loaded = e_ctx
-                    .multipliers
-                    .iter()
-                    .filter(|e| e.key().starts_with("kucoin:"))
-                    .count();
-                if loaded > 0 {
-                    info!("[multipliers] KuCoin: loaded {} symbols", loaded);
-                    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                } else {
-                    tracing::warn!("[multipliers] KuCoin: FAILED to load, retrying in 30s");
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                }
-            }
-        }
-    });
+    // KuCoin uses the collector's single contracts/active response for both
+    // turnover and specifications.
 
     // Binance USDT-M Futures. Never route trading specifications through
     // a third-party data service or follow a redirect to a different origin.
@@ -906,7 +882,7 @@ mod tests {
         let ctx = crate::state::EngineContext::default();
         let row = binance_symbol("COINUSDT");
         let key = "binance:COINUSDT";
-        update_kucoin_contract(&ctx, &linear("COINUSDTM"), 1000);
+        apply_kucoin_contracts(&ctx, &[linear("COINUSDTM")], 1000);
         assert_eq!(apply_binance_contracts(&ctx, &json!({"symbols":[row]}), 1000), Ok(1));
         for invalid in [json!({}), json!({"symbols":[]}), json!({"symbols":[{}]})] {
             assert!(apply_binance_contracts(&ctx, &invalid, 300_000).is_err());
@@ -937,12 +913,12 @@ mod tests {
     fn inverse_contracts_cannot_revoke_or_reprice_linear_contracts() {
         let ctx = crate::state::EngineContext::default();
         for (base, pair) in [("XBT", "BTCUSDT"), ("ETH", "ETHUSDT"), ("AIXBT", "AIXBTUSDT")] {
-            update_kucoin_contract(&ctx, &linear(&format!("{base}USDTM")), 1000);
+            let contract = linear(&format!("{base}USDTM"));
             let inverse = json!({
                 "symbol":format!("{base}USDM"), "isInverse":true, "multiplier":-1,
                 "tickSize":5, "firstOpenDate":456000
             });
-            update_kucoin_contract(&ctx, &inverse, 2000);
+            apply_kucoin_contracts(&ctx, &[contract, inverse], 1000);
             let key = format!("kucoin:{pair}");
             assert_eq!(ctx.specifications.get(&key).unwrap().fetched_ms, 1000);
             assert_eq!(*ctx.multipliers.get(&key).unwrap(), 0.001);
@@ -955,11 +931,11 @@ mod tests {
     fn invalid_linear_spec_blocks_entry_and_keeps_last_valid_units() {
         let ctx = crate::state::EngineContext::default();
         let mut contract = linear("ETHUSDTM");
-        update_kucoin_contract(&ctx, &contract, 1000);
+        apply_kucoin_contracts(&ctx, std::slice::from_ref(&contract), 1000);
         contract["lotSize"] = json!(2);
         contract["multiplier"] = json!(0.02);
         contract["tickSize"] = json!(5);
-        update_kucoin_contract(&ctx, &contract, 2000);
+        apply_kucoin_contracts(&ctx, std::slice::from_ref(&contract), 2000);
         let key = "kucoin:ETHUSDT";
         assert!(!ctx.specifications.contains_key(key));
         assert_eq!(*ctx.multipliers.get(key).unwrap(), 0.001);
