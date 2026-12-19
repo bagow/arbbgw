@@ -101,6 +101,27 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("PUSDT | фильтр устойчивости спреда | 230", report)
         self.assertNotIn("D0USDT", report)
 
+    def test_profile_route_times_and_public_snapshot_peak_are_independent(self):
+        analysis = self.state["analysis"]
+        t = 1_797_690_818_676
+        public = dict(pair="DOSUSDT", direction="binance>kucoin", count=2, spread=1.5715,
+                      structural_spread=1.7061, reason="unverified", recorded_ms=t)
+        analysis["discovery_l1"] = dict(snapshots=93, rows=2, errors=0, latest_ms=t, top=[public])
+        analysis["counts"] = {"profile/structural_regime": 3}
+        analysis["profile_reasons"] = [dict(pair="DOSUSDT", reason="structural_regime", count=3)]
+        analysis["profile_routes"] = [dict(pair="DOSUSDT", direction="binance>kucoin",
+                                           reason="structural_regime", count=3, first_ms=t+324,
+                                           last_ms=t+535, peak_ms=t+427, peak_spread_pct=1.4321)]
+        report = results.render(self.state, self.state["as_of_ms"])
+        public, books = report.split("## Проверка входов на записанных стаканах")
+        self.assertIn("1.5715 | — | EMA не подтверждена | 2 | 19.12.2026 16:33:38.676", public)
+        self.assertNotIn("1.5715", books)
+        self.assertIn("DOSUSDT | binance → kucoin | фильтр устойчивости спреда | 3 | "
+                      "19.12.2026 16:33:39.000 | 19.12.2026 16:33:39.211 | 1.4321 | "
+                      "19.12.2026 16:33:39.103", books)
+        self.assertIn("отдельным публикациям сканера", books)
+        self.assertNotIn("### Какие пары проверял наблюдатель", books)
+
     def test_min_lot_uses_profile_reserve_and_keeps_snapshot_results_separate(self):
         state = self.state
         now = state["as_of_ms"]

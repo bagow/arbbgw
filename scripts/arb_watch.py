@@ -5,6 +5,7 @@ from collections import Counter, OrderedDict, deque
 from contextlib import closing
 from datetime import datetime, timezone
 import gzip
+from heapq import nlargest
 import json
 import math
 import os
@@ -487,12 +488,32 @@ class Analysis:
         self.forward = Forward()
         self.counters = Counter()
         self.pairs = Counter()
+        self.profile_routes = {}
         self.nearest = {}
         self.execution = {}
         self.lot_trials = OrderedDict()
         self.last_build = None
         self.last_profile = None
         self.discovery_l1 = DiscoveryL1()
+
+    def record_profile_check(self, sp, reason, now):
+        # Aggregate before ranking so routes which enter the top 16 late
+        # retain their original bounds. Never retain the sample or its books.
+        if type(now) is not int or now <= 0 or not isinstance(sp.get("direction"), str):
+            return
+        key = sp["pair"], sp["direction"], reason
+        spread = sp["spread"]
+        stats = self.profile_routes.get(key)
+        if stats is None:
+            self.profile_routes[key] = dict(count=1, first_ms=now, last_ms=now,
+                                            peak_ms=now, peak_spread_pct=spread)
+            return
+        stats["count"] += 1
+        stats["first_ms"] = min(stats["first_ms"], now)
+        stats["last_ms"] = max(stats["last_ms"], now)
+        if spread > stats["peak_spread_pct"] or (
+                spread == stats["peak_spread_pct"] and now < stats["peak_ms"]):
+            stats.update(peak_spread_pct=spread, peak_ms=now)
 
     def research(self, row, config):
         """Compare two price caps with and without the unwind confirmation.
@@ -601,6 +622,7 @@ class Analysis:
             self.forward = Forward()
             self.discovery_l1 = DiscoveryL1()
             self.pairs.clear()
+            self.profile_routes.clear()
             self.nearest.clear()
             self.execution.clear()
             self.lot_trials.clear()
@@ -664,6 +686,8 @@ class Analysis:
                     cause = ("both" if len(invalid) == 2 else invalid[0] if invalid else "clock")
                 self.counters["invalid_book/" + cause] += 1
             self.pairs[(name, reason)] += 1
+            if row.get("nomination_ms") is None:
+                self.record_profile_check(sp, reason, now)
             self.forward.consider("profile", row, event, config)
             smaller = None
             if clears_l1 and reason in SIZE_REJECTIONS:
@@ -682,6 +706,7 @@ class Analysis:
         # nomination can otherwise crowd every ordinary pair out of the top 16.
         profile_pairs = Counter({key: n for key, n in self.pairs.items()
                                  if not key[1].startswith("diagnostic_")})
+        routes = nlargest(16, self.profile_routes.items(), key=lambda item: item[1]["count"])
         return dict(build=self.last_build, counts=dict(self.counters),
                     discovery_l1=self.discovery_l1.snapshot(),
                     lot_trials=list(self.lot_trials.values()),
@@ -691,6 +716,8 @@ class Analysis:
                              for (pair, why), n in self.pairs.most_common(16)],
                     profile_reasons=[dict(pair=pair, reason=why, count=n)
                                      for (pair, why), n in profile_pairs.most_common(16)],
+                    profile_routes=[dict(pair=pair, direction=direction, reason=why, **stats)
+                                    for (pair, direction, why), stats in routes],
                     history_checked=self.forward.history.checked,
                     history_passed=self.forward.history.passed,
                     paper_open=len(self.forward.open), paper_closed=self.forward.closed,

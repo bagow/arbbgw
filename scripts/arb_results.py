@@ -16,6 +16,10 @@ def stamp(ms):
     return datetime.fromtimestamp(ms / 1000, ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M:%S")
 
 
+def stamp_ms(ms):
+    return f"{stamp(ms)}.{ms % 1000:03d}"
+
+
 def save(path, text):
     temp = path.with_suffix(".new-" + path.suffix[1:])
     temp.write_text(text, encoding="utf-8")
@@ -285,7 +289,7 @@ def render(s, now, offline=False):
                            if q["reason"] in ("stable", "direction") else "—")
                 lines.append(f"| {q['pair']} | {q['direction'].replace('>', ' → ')} | "
                              f"{q['spread']:.4f} | {reserve} | {label} | {q['count']} | "
-                             f"{stamp(q['recorded_ms'])} |")
+                             f"{stamp_ms(q['recorded_ms'])} |")
     lines += ["", "## Проверка входов на записанных стаканах", "",
               ("Версия движка `" + analysis["build"][:12] + "`." if analysis.get("build")
                else "Ожидается первый снимок движка."),
@@ -366,7 +370,25 @@ def render(s, now, offline=False):
             lines += ["", "> В старом срезе сохранено до 16 самых частых результатов "
                       "вместе с диагностическими. Разбивка по парам доступна для "
                       f"{covered} из {total} обычных снимков. Общие счётчики приведены выше."]
-    if routes:
+    timed_routes = analysis.get("profile_routes")
+    if timed_routes:
+        lines += ["", "### Какие направления проверял наблюдатель", "",
+                  "До 16 самых частых сочетаний пары, направления и результата проверки профиля. "
+                  "Учитываются только обычные снимки в диапазоне спреда и оборота профиля. "
+                  "В таблице указано время записи стаканов по Киеву с миллисекундами. "
+                  "Между первым и последним снимком возможны перерывы.",
+                  "Пик показывает наибольший спред по лучшим ценам сканера в этих записях "
+                  "до вычета комиссий и проверки доступного объёма. "
+                  "В разделе «Первые цены на биржах» время относится к отдельным публикациям сканера. "
+                  "Время и величина пика в двух выборках могут различаться.",
+                  "", "| Пара | Продажа → покупка | Условие профиля | Снимков | Первый | Последний | Пик, % | Время пика |",
+                  "|---|---|---|---:|---|---|---:|---|"]
+        for r in timed_routes[:16]:
+            code = r["reason"]
+            lines.append(f"| {r['pair']} | {r['direction'].replace('>', ' → ')} | "
+                         f"{CHECKS.get(code, code)} | {r['count']} | {stamp_ms(r['first_ms'])} | "
+                         f"{stamp_ms(r['last_ms'])} | {r['peak_spread_pct']:.4f} | {stamp_ms(r['peak_ms'])} |")
+    elif routes:
         lines += ["", "### Какие пары проверял наблюдатель", "",
                   "До 16 самых частых сочетаний пары и результата проверки обычных снимков. "
                   "Повторные наблюдения за сохранёнными сигналами исключены.",

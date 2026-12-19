@@ -742,6 +742,62 @@ class MonitorTests(unittest.TestCase):
         self.assertNotIn("D16USDT", profile)
         self.assertIn("D16USDT | diagnostic_intra_spread | 116", diagnostics)
 
+    def test_profile_route_times_use_only_matching_discovery_book_records(self):
+        a = watch.Analysis()
+        base = dict(self.samples[0], capture_reason="discovery", nomination_ms=None)
+        sp = dict(base["spread"], pair="DOSUSDT", structural_verified=False)
+        for ms, spread in ((0, 1.1), (102, 1.5), (203, 1.5), (314, 1.2)):
+            row = self.next_books(base, ms)
+            row["spread"] = dict(sp, spread=spread)
+            a.sample(row, self.profile)
+        # A peak at the same pair on the separately sampled public ranking
+        # cannot change a book timestamp or spread.
+        a.discovery_l1.observe(dict(ts=100_202, data=[dict(sp, spread=1.5715)]),
+                               110_000, 100_500, self.profile, 100_000)
+        for other in (dict(base, spread=dict(sp, direction="kucoin>binance")),
+                      dict(base, spread=sp, book_a=dict(base["book_a"], updated_ms=0))):
+            a.sample(other, self.profile)
+        before = a.snapshot()
+        expected = dict(pair="DOSUSDT", direction="binance>kucoin", reason="structural_regime",
+                        first_ms=100_000, last_ms=100_314, count=4,
+                        peak_ms=100_102, peak_spread_pct=1.5)
+        self.assertEqual(before["profile_routes"][0], expected)
+        self.assertEqual([(r["direction"], r["reason"], r["count"]) for r in before["profile_routes"]], [
+            ("binance>kucoin", "structural_regime", 4), ("kucoin>binance", "structural_regime", 1),
+            ("binance>kucoin", "book_freshness", 1)])
+        self.assertEqual(before["profile_reasons"][0], dict(pair="DOSUSDT", reason="structural_regime", count=5))
+        self.assertEqual(before["discovery_l1"]["top"][0]["recorded_ms"], 100_202)
+        for kind in ("unstable_l1_nomination", "low_volume_l1_nomination", "outcome_followup",
+                     "discovery", "unknown"):
+            a.sample(dict(base, spread=dict(sp, spread=4), capture_reason=kind,
+                          nomination_ms=99_950), self.profile)
+        for other in (dict(sp, volA=1), dict(sp, volB=1), dict(sp, spread=0.1), dict(sp, spread=6)):
+            a.sample(dict(base, spread=other), self.profile)
+        self.assertEqual(a.snapshot()["profile_routes"], before["profile_routes"])
+        a.sample(dict(base, spread=dict(sp, spread=2)), self.profile)
+        self.assertEqual(a.snapshot()["profile_routes"][0]["peak_spread_pct"], 2)
+        self.assertEqual(before["profile_routes"][0], expected)
+
+    def test_profile_routes_keep_earlier_peak_before_top_16_and_reset_per_segment(self):
+        for change in ("profile", "build"):
+            with self.subTest(change=change):
+                a = watch.Analysis()
+                base = dict(self.samples[0], capture_reason="discovery", nomination_ms=None, build_sha="one")
+                for i in range(17):
+                    sp = dict(base["spread"], pair=f"P{i}USDT", spread=1.4)
+                    a.sample(dict(base, spread=sp), self.profile)
+                routes = a.snapshot()["profile_routes"]
+                self.assertEqual(len(routes), 16)
+                self.assertNotIn("P16USDT", [r["pair"] for r in routes])
+                a.sample(dict(self.next_books(base, 123), spread=dict(sp, spread=1.3)), self.profile)
+                top = a.snapshot()["profile_routes"][0]
+                self.assertEqual((top["pair"], top["count"], top["peak_ms"], top["last_ms"]),
+                                 ("P16USDT", 2, 100_000, 100_123))
+                config = dict(self.profile, min_entry_spread=1) if change == "profile" else self.profile
+                a.sample(dict(base, capture_reason="outcome_followup",
+                              build_sha="two" if change == "build" else "one"), config)
+                self.assertEqual(a.snapshot()["profile_routes"], [])
+
     def test_book_rejections_distinguish_requested_and_retained_depth(self):
         for first, second, requested, expected in (
                 (True, True, True, "both"), (True, False, True, "binance"),
