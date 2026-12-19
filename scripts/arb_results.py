@@ -131,6 +131,29 @@ def render(s, now, offline=False):
             lines.append(f"| {t['id']} | {stamp(start) if start else '—'} | {fmt(duration, 3)} | "
                          f"{fmt(costs[0])} | {fmt(costs[1])} | {fmt(costs[2])} | {signal.get('source', '—')} | "
                          f"{fmt(signal.get('net_pct'), 4)} | {fmt(signal.get('worst_pct'), 4)} |")
+        with_marks = [t for t in live["trades"] if t.get("exit_signal", {}).get("exit_marks")]
+        if with_marks:
+            lines += ["", "### Возможные выходы во время удержания", "",
+                      "Оценки по стаканам на весь объём с учётом комиссий до первого закрытия. "
+                      "Фандинг и фактическое исполнение здесь не учитываются. Лучшие оценки по средним "
+                      "ценам и по предельным ценам могут относиться к разным моментам. "
+                      "Серия объединяет подряд идущие оценки с одинаковыми ценами. "
+                      "Пауза показывает самый долгий промежуток без оценки по глубине обеих бирж. "
+                      "Время лучшей оценки отсчитывается от заявки на вход. "
+                      "Частичная история возможна после перезапуска.", "",
+                      "| № | Лучший VWAP, % | Лучший по лимитам, % | Худший по лимитам, % | "
+                      "До лучшей оценки по лимитам, с | Серий цен | Пауза, мс | История |",
+                      "|---|---:|---:|---:|---:|---:|---:|---|"]
+            for t in with_marks:
+                m = t["exit_signal"]["exit_marks"]
+                best = m.get("best_limit_ms")
+                elapsed = (best - t["entry_time"]) / 1000 if best and t["entry_time"] else None
+                coverage = ("нет L2" if m.get("l2_polls") == 0 else
+                            "частичная" if m.get("partial") else "с открытия" if m.get("partial") is False else "—")
+                lines.append(f"| {t['id']} | {fmt(m.get('best_vwap_pct'), 4)} | "
+                             f"{fmt(m.get('best_limit_pct'), 4)} | {fmt(m.get('worst_limit_pct'), 4)} | "
+                             f"{fmt(elapsed, 3)} | {m.get('l2_price_runs', '—')} | "
+                             f"{m.get('max_l2_gap_ms', '—')} | {coverage} |")
         measured = [t for t in live["trades"] if t.get("observed_ms") and t["verified"]]
         if measured:
             lines += ["", "### Когда бот увидел исполненный объём", "",

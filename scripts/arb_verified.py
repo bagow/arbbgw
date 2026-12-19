@@ -283,6 +283,28 @@ def summary(db, after_id, profile_id):
                 val = values.get(field)
                 if type(val) in (float, int) and math.isfinite(val):
                     details[field] = val
+            marks = values.get("exit_marks")
+            if isinstance(marks, dict):
+                # Signed extrema describe a possible exit. Keep these out of
+                # actual PnL and ignore unknown fields in the execution event.
+                clean = {}
+                if type(marks.get("partial")) is bool:
+                    clean["partial"] = marks["partial"]
+                for key in ("l2_polls", "l2_price_runs", "l1_polls", "missing_polls", "max_l2_gap_ms"):
+                    v = marks.get(key)
+                    if type(v) is int and v >= 0:
+                        clean[key] = v
+                for key in ("first", "last", "first_l2", "last_l2", "best_vwap",
+                            "worst_vwap", "best_limit", "worst_limit"):
+                    when = marks.get(key + "_ms")
+                    if type(when) is int and item["entry_time"] <= when <= item["exit_time"]:
+                        clean[key + "_ms"] = when
+                        v = marks.get(key + "_pct")
+                        if (key.startswith(("best_", "worst_")) and clean.get("l2_polls")
+                                and type(v) in (float, int) and math.isfinite(v)):
+                            clean[key + "_pct"] = v
+                if clean:
+                    details["exit_marks"] = clean
             item["exit_signal"] = details
         except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
             return

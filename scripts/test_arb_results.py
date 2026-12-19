@@ -67,8 +67,12 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("1.234 | — | — | — | — | — | —", report)
         self.assertNotIn("9.87654321", report)
         row.update(observed_ms={"entry_a": 950, "exit_a": 614}, exchange_a="binance", exchange_b="kucoin")
+        row["exit_signal"]["exit_marks"] = dict(best_limit_pct=-0.109, best_limit_ms=now-234,
+            worst_limit_pct=-0.41, best_vwap_pct=-0.065, partial=True, l2_price_runs=4,
+            max_l2_gap_ms=280, l2_polls=32)
         self.state["book_capture_errors"] = 1
         report = results.render(self.state, now)
+        self.assertIn("14 | -0.0650 | -0.1090 | -0.4100 | 1.000 | 4 | 280 | частичная", report)
         self.assertIn("14 | binance | 950 | 614", report)
         self.assertIn("14 | kucoin | — | —", report)
         self.assertIn("Ошибок архивации стаканов — 1", report)

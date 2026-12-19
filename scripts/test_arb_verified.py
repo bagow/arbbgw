@@ -89,6 +89,15 @@ class VerifiedTest(unittest.TestCase):
         info = observed["trades"][0].pop("exit_signal")
         self.assertEqual(info, dict(source="L2", quote_ms=2500, net_pct=0.25, worst_pct=0.11))
         self.assertEqual(observed, baseline)
+        marks = dict(best_limit_pct=-0.08, best_limit_ms=1510, worst_limit_pct=-0.40,
+                     worst_limit_ms=2700, l2_polls=7, l1_polls=1, missing_polls=0,
+                     max_l2_gap_ms=180, l2_price_runs=2, partial=False)
+        self.db.execute("UPDATE execution_events SET detail=?", (json.dumps(dict(
+            source="L2", exit_marks=dict(marks, best_vwap_ms=950, best_vwap_pct=0.15,
+                                         last_ms="PRIVATE_VALUE", extra="PRIVATE_NOTE"))),))
+        observed = self.report()
+        self.assertEqual(observed["trades"][0].pop("exit_signal")["exit_marks"], marks)
+        self.assertEqual(observed, baseline)
         self.db.execute("UPDATE execution_events SET detail='broken'")
         self.assertEqual(self.report(), baseline)
 

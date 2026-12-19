@@ -142,13 +142,26 @@ fn capture_window(
     })
 }
 
-pub fn start(j: Journal, http: Client, keys: Arc<ExchangeKeys>) {
+/// This snapshot protects scheduling capacity. Reservation still reads the
+/// journal transactionally, including if a refresh fails.
+pub async fn start(
+    j: Journal,
+    http: Client,
+    keys: Arc<ExchangeKeys>,
+) -> tokio::sync::watch::Receiver<Arc<HashMap<String, i64>>> {
+    let initial = j.pair_loss_quarantines(super::utils::now_ms()).await;
+    let mut refresh = initial.is_err();
+    let (tx, rx) = tokio::sync::watch::channel(Arc::new(initial.unwrap_or_else(|e| {
+        tracing::warn!("[accounting] Cannot preload loss quarantine: {}", e);
+        HashMap::new()
+    })));
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
             tick.tick().await;
             match j.accounting_due().await {
                 Ok(rows) => {
+                    refresh |= !rows.is_empty();
                     for (t, end) in rows {
                         if let Err(e) = j.accounting_attempt(t.id, None).await {
                             tracing::error!("Accounting DB: {}", e);
@@ -162,8 +175,20 @@ pub fn start(j: Journal, http: Client, keys: Arc<ExchangeKeys>) {
                 }
                 Err(e) => tracing::error!("Cannot load accounting queue: {}", e),
             }
+            if refresh {
+                match j.pair_loss_quarantines(super::utils::now_ms()).await {
+                    Ok(latest) => {
+                        // Replace the whole map so corrected PnL can lift an
+                        // obsolete deadline independently of ordinary pauses.
+                        tx.send_replace(Arc::new(latest));
+                        refresh = false;
+                    }
+                    Err(e) => tracing::warn!("[accounting] Cannot refresh loss quarantine: {}", e),
+                }
+            }
         }
     });
+    rx
 }
 async fn reconcile(
     j: &Journal,

@@ -236,6 +236,37 @@ impl Journal {
                 [id], |r| r.get::<_, bool>(0)).map_err(Into::into)
         }).await?)
     }
+    /// Advisory snapshot for candidate selection. Reservation still counts losses
+    /// inside its transaction, across all profiles and including archived trades.
+    pub async fn pair_loss_quarantines(
+        &self,
+        now: i64,
+    ) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+        let since = now.saturating_sub(PAIR_LOSS_QUARANTINE_MS);
+        Ok(self.db.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT pair, exit_time FROM (
+                    SELECT pair, exit_time,
+                           ROW_NUMBER() OVER (PARTITION BY pair ORDER BY exit_time DESC, id DESC) AS loss_rank
+                    FROM trades
+                    WHERE status='CLOSED' AND accounting_status='VERIFIED' AND pnl<0
+                      AND exit_time>=? AND strategy_revision=?
+                 ) WHERE loss_rank=?",
+            )?;
+            let mut rows = stmt.query(params![
+                since, RISK_STRATEGY_REVISION, PAIR_LOSS_QUARANTINE_THRESHOLD
+            ])?;
+            let mut deadlines = std::collections::HashMap::new();
+            while let Some(row) = rows.next()? {
+                let at: i64 = row.get(1)?;
+                // The threshold loss still counts at exactly seven days.
+                let until = at.saturating_add(PAIR_LOSS_QUARANTINE_MS).saturating_add(1);
+                deadlines.insert(row.get::<_, String>(0)?, until);
+            }
+            Ok(deadlines)
+        }).await?)
+    }
+
     #[cfg(test)]
     pub async fn recent_verified_pair_losses(&self, pair: &str) -> anyhow::Result<i64> {
         let pair = pair.to_string();
@@ -899,6 +930,7 @@ mod tests {
             Ok(())
         }).await.unwrap();
         assert_eq!(j.recent_verified_pair_losses("TESTUSDT").await.unwrap(), 1);
+        assert!(j.pair_loss_quarantines(now).await.unwrap().is_empty());
 
         let second = j.reserve(plan()).await.unwrap().unwrap();
         j.db.call(move |c| {
@@ -907,6 +939,68 @@ mod tests {
         }).await.unwrap();
         assert_eq!(j.recent_verified_pair_losses("TESTUSDT").await.unwrap(), 2);
         assert!(j.reserve(plan()).await.unwrap().is_none());
+        let until = older_loss + PAIR_LOSS_QUARANTINE_MS + 1;
+        assert_eq!(j.pair_loss_quarantines(until - 1).await.unwrap()["TESTUSDT"], until);
+        assert!(j.pair_loss_quarantines(until).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pair_quarantines_follow_the_threshold_loss_and_accounting_corrections() {
+        let j = setup().await;
+        let now = super::super::utils::now_ms();
+        let revision = RISK_STRATEGY_REVISION;
+        j.db.call(move |c| {
+            c.execute_batch(
+                "CREATE TABLE trade_history_archive(trade_id INTEGER PRIMARY KEY, archived_ms INTEGER NOT NULL);
+                 CREATE VIEW visible_trades AS SELECT t.* FROM trades t WHERE t.status NOT IN ('CLOSED','CANCELLED')
+                    OR NOT EXISTS (SELECT 1 FROM trade_history_archive a WHERE a.trade_id=t.id);",
+            )?;
+            for (id, pair, age, profile, status, accounting, rev) in [
+                (1, "TESTUSDT", 3000, "real-default", "CLOSED", "VERIFIED", revision),
+                (2, "TESTUSDT", 2000, "other", "CLOSED", "VERIFIED", revision),
+                (3, "TESTUSDT", 1000, "real-default", "CLOSED", "VERIFIED", revision),
+                (4, "TESTUSDT", 500, "other", "CLOSED", "VERIFIED", revision - 1),
+                (5, "TESTUSDT", 500, "other", "CLOSED", "FUNDING_PENDING", revision),
+                (6, "TESTUSDT", 500, "other", "CANCELLED", "VERIFIED", revision),
+                (7, "TIE", 4000, "other", "CLOSED", "VERIFIED", revision),
+                (8, "TIE", 4000, "other", "CLOSED", "VERIFIED", revision),
+            ] {
+                c.execute(
+                    "INSERT INTO trades(id,pair,exchange_a,exchange_b,direction,volume,entry_price_a,
+                     entry_price_b,entry_spread,entry_time,status,profile_id,structural_spread,
+                     accounting_status,commission_cost,funding_cost,highest_spread_reached,
+                     strategy_revision,pnl,exit_time)
+                     VALUES(?,?,'gate','binance','test',10,1,1,1,?,?,?,0,?,0,0,0,?,-0.01,?)",
+                    params![id, pair, now - 5000, status, profile, accounting, rev, now - age],
+                )?;
+            }
+            c.execute("INSERT INTO trade_history_archive VALUES (2,?)", [now])?;
+            Ok(())
+        }).await.unwrap();
+        let snapshot = j.pair_loss_quarantines(now).await.unwrap();
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot["TESTUSDT"], now - 2000 + PAIR_LOSS_QUARANTINE_MS + 1);
+        assert_eq!(snapshot["TIE"], now - 4000 + PAIR_LOSS_QUARANTINE_MS + 1);
+        let orders = new_entry_orders();
+        assert_eq!(
+            j.reserve_and_prepare_entry(plan(), &orders).await.unwrap(),
+            EntryReservation::PairLossQuarantine(3),
+        );
+        j.db.call(|c| {
+            c.execute("UPDATE trades SET pnl=0 WHERE id=3", [])?;
+            Ok(())
+        }).await.unwrap();
+        let revised = j.pair_loss_quarantines(now).await.unwrap();
+        assert_eq!(revised["TESTUSDT"], now - 3000 + PAIR_LOSS_QUARANTINE_MS + 1);
+        j.db.call(|c| {
+            c.execute("UPDATE trades SET pnl=0.01 WHERE id=2", [])?;
+            Ok(())
+        }).await.unwrap();
+        assert!(!j.pair_loss_quarantines(now).await.unwrap().contains_key("TESTUSDT"));
+        assert!(matches!(
+            j.reserve_and_prepare_entry(plan(), &orders).await.unwrap(),
+            EntryReservation::Reserved(_)
+        ));
     }
     #[tokio::test]
     async fn losses_from_an_older_risk_revision_do_not_quarantine_corrected_logic() {

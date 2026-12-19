@@ -338,6 +338,7 @@ fn public_l2_warm_score(
 #[derive(Clone, Copy, Default)]
 struct FundingWatch {
     probe: bool,
+    recheck: bool,
     near: bool,
     prepare: bool,
     check_fees_only: bool,
@@ -394,9 +395,13 @@ fn funding_watch(
         ) {
             CaptureWatch::Idle => {}
             CaptureWatch::Probe => watch.probe = true,
+            CaptureWatch::Recheck => watch.recheck = true,
             CaptureWatch::Near => watch.near = true,
         }
     }
+    // A public schedule recheck alone cannot authorize private preparation.
+    watch.recheck &= !watch.probe && !watch.near;
+    watch.probe |= watch.recheck;
     if !watch.probe && !watch.near {
         return watch;
     }
@@ -528,10 +533,17 @@ fn prioritize_one_stable_warm_route(rows: &mut Vec<(&shared::SpreadRow, f64)>) {
     }
 }
 
+type LossDeadlines = std::collections::HashMap<String, i64>;
+
+fn pair_quarantined(deadlines: &LossDeadlines, pair: &str, now: i64) -> bool {
+    deadlines.get(pair).is_some_and(|&until| engine::utils::blocked_until_active(until, now))
+}
+
 /// Only public leases compete here. Owned, preflight and diagnostic routes
 /// already in `wanted` keep both books without consuming a second slot.
 fn refresh_public_warm_routes(
     ctx: &state::EngineContext,
+    deadlines: &LossDeadlines,
     wanted: &mut std::collections::HashSet<String>,
     profiles: &[settings::TradingSettings],
     ranked: &[(&shared::SpreadRow, f64)],
@@ -544,7 +556,9 @@ fn refresh_public_warm_routes(
             && wanted.contains(&format!("{}:{}", row.exchange_b, row.pair))
     };
     leases.retain(|_, lease| {
-        lease.expires_ms > now && !covered(&lease.row) && profiles.iter().any(|p| {
+        lease.expires_ms > now && !covered(&lease.row)
+            && !pair_quarantined(deadlines, &lease.row.pair, now)
+            && profiles.iter().any(|p| {
             p.is_active && p.strategy_type == "ema"
                 && !p.disabled_exchanges.contains(&lease.row.exchange_a)
                 && !p.disabled_exchanges.contains(&lease.row.exchange_b)
@@ -852,7 +866,8 @@ async fn main() -> Result<()> {
         exchange_keys.clone(),
         engine_ctx.clone(),
     );
-    engine::settlement::start(journal.clone(), http.clone(), exchange_keys.clone());
+    let loss_deadlines =
+        engine::settlement::start(journal.clone(), http.clone(), exchange_keys.clone()).await;
 
     // ── Pre-warm HTTP connections to exchange APIs ─────────────────────────
     engine::startup::prewarm_http(http.clone());
@@ -896,6 +911,7 @@ async fn main() -> Result<()> {
                 let t_e_ctx = e_ctx.clone();
                 let t_profiles_db = profiles_db_engine.clone();
                 let t_shadow_tx = shadow_tx.clone();
+                let deadlines = Arc::clone(&*loss_deadlines.borrow());
                 let t_probes = &mut probes;
                 let t_shadow_recorder = &mut shadow_recorder;
 
@@ -927,8 +943,8 @@ async fn main() -> Result<()> {
                         let watch = funding_watch(
                             row, &real_profiles, &t_e_ctx, ts.default_fee_rate, watch_ms,
                         );
-                        if watch.probe {
-                            probes.push((row, watch.score));
+                        if watch.probe && !pair_quarantined(&deadlines, &row.pair, watch_ms) {
+                            probes.push((row, watch.score, watch.recheck));
                         }
                         if watch.near && !watch.prepare && !watch.check_fees_only {
                             fee_filtered += 1;
@@ -937,9 +953,10 @@ async fn main() -> Result<()> {
                             ranked.push((row, watch, priority));
                         }
                     }
-                    probes.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    for (row, _) in &probes {
-                        if t_probes.schedule(row, &t_http, &t_e_ctx, watch_ms) {
+                    // Give ordinary probes first use of the shared request limit.
+                    probes.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.1.total_cmp(&a.1)));
+                    for (row, _, recheck) in &probes {
+                        if t_probes.schedule(row, &t_http, &t_e_ctx, watch_ms, *recheck) {
                             break;
                         }
                     }
@@ -952,7 +969,6 @@ async fn main() -> Result<()> {
                             }
                         })
                     });
-                    let spreads: Vec<_> = ranked.iter().map(|(row, _, _)| (*row).clone()).collect();
 
                     // Writes to profiles_db since vps-api reads from it
                     // Replay must resolve the scanner's non-blocking 500 ms confirmation rule.
@@ -1009,7 +1025,8 @@ async fn main() -> Result<()> {
                         > 1000
                     {
                         LAST_SNAP.store(now_ms, std::sync::atomic::Ordering::Relaxed);
-                        let snapshot_spreads: Vec<_> = spreads.iter().take(500).cloned().collect();
+                        let snapshot_spreads: Vec<_> = ranked.iter().take(500)
+                            .map(|(row, _, _)| (*row).clone()).collect();
                         let snapshot_val =
                             serde_json::json!({ "ts": now_ms as i64, "data": snapshot_spreads })
                                 .to_string();
@@ -1028,6 +1045,19 @@ async fn main() -> Result<()> {
                         });
                     }
 
+
+                    // Keep the public market view and passive recordings complete.
+                    // Exclude quarantined symbols before any scarce entry slots,
+                    // while preserving active positions and diagnostic followups.
+                    let before = ranked.len();
+                    ranked.retain(|(row, _, _)| !pair_quarantined(&deadlines, &row.pair, now_ms as i64));
+                    let removed = (before - ranked.len()) as u64;
+                    t_e_ctx.scanner_status.insert("pair_quarantine_rows".into(), removed);
+                    if removed > 0 {
+                        *t_e_ctx.scanner_status.entry("pair_quarantine_rows_total".into())
+                            .or_insert(0) += removed;
+                    }
+                    let spreads: Vec<_> = ranked.iter().map(|(row, _, _)| (*row).clone()).collect();
 
                     // ── UPDATE L2 WANTED SET (demand-driven subscriptions) ──
                     let (diagnostic_l2_pairs, public_l2_warm_pairs) = {
@@ -1189,7 +1219,9 @@ async fn main() -> Result<()> {
                             .filter(|row| {
                                 let key_a = format!("{}:{}", row.exchange_a, row.pair);
                                 let key_b = format!("{}:{}", row.exchange_b, row.pair);
-                                if wanted.contains(&key_a) && wanted.contains(&key_b) {
+                                if (wanted.contains(&key_a) && wanted.contains(&key_b))
+                                    || pair_quarantined(&deadlines, &row.pair, now_ms as i64)
+                                {
                                     return false;
                                 }
                                 let pair_cooldown = t_e_ctx
@@ -1257,7 +1289,7 @@ async fn main() -> Result<()> {
                         });
                         prioritize_one_stable_warm_route(&mut public_warm_rows);
                         refresh_public_warm_routes(
-                            &t_e_ctx, &mut wanted, &real_profiles, &public_warm_rows, now_ms as i64,
+                            &t_e_ctx, &deadlines, &mut wanted, &real_profiles, &public_warm_rows, now_ms as i64,
                         );
                         let public_l2_warm_pairs = t_e_ctx.public_l2_warm_rows.len();
 
@@ -2031,6 +2063,28 @@ mod diagnostic_l2_tests {
     }
 
     #[test]
+    fn a_quarantine_frees_public_capacity_without_removing_owned_books() {
+        let ctx = state::EngineContext::default();
+        let held = unstable_row();
+        let mut next = held.clone();
+        next.pair = "NEXTUSDT".into();
+        assert!(retain_public_warm_route(&ctx, &held, 1000));
+        let deadlines = LossDeadlines::from([(held.pair.clone(), 2000)]);
+        assert!(pair_quarantined(&deadlines, &held.pair, 1999));
+        assert!(!pair_quarantined(&deadlines, &held.pair, 2000));
+        assert!(!pair_quarantined(&deadlines, &next.pair, 1999));
+        let mut wanted = std::collections::HashSet::new();
+        refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[(&next, 1.0)], 1999);
+        assert!(wanted.contains("binance:NEXTUSDT"));
+        assert!(!wanted.contains("binance:MOVRUSDT"));
+        // Already-owned books are supplied separately by the supervisor.
+        wanted.insert("binance:MOVRUSDT".into());
+        wanted.insert("kucoin:MOVRUSDT".into());
+        refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[], 1999);
+        assert!(wanted.contains("binance:MOVRUSDT") && wanted.contains("kucoin:MOVRUSDT"));
+    }
+
+    #[test]
     fn public_warm_tail_leaves_capacity_for_owned_and_diagnostic_books() {
         let mut wanted = std::collections::HashSet::new();
         assert_eq!(public_warm_slots(&wanted), 16);
@@ -2198,7 +2252,7 @@ mod diagnostic_l2_tests {
         let (first, second, better, best) = (route("A"), route("B"), route("C"), route("D"));
         let select = |now, rows: &[(&shared::SpreadRow, f64)]| {
             let mut wanted = base.clone();
-            refresh_public_warm_routes(&ctx, &mut wanted, &[profile()], rows, now);
+            refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], rows, now);
             assert!(base.is_subset(&wanted));
             assert_eq!(wanted.len(), base.len() + 4);
             wanted
@@ -2215,7 +2269,7 @@ mod diagnostic_l2_tests {
         // not displace C when the remaining budget shrinks to one slot.
         let mut wanted = base.clone();
         wanted.extend(["binance:D".to_string(), "kucoin:D".to_string()]);
-        refresh_public_warm_routes(&ctx, &mut wanted, &[profile()], &strong[1..], 21_002);
+        refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &strong[1..], 21_002);
         assert_eq!(ctx.public_l2_warm_rows.len(), 1);
         assert!(wanted.contains("binance:D") && wanted.contains("kucoin:C"));
         assert!(base.is_subset(&wanted));

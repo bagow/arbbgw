@@ -1,4 +1,6 @@
 //! Order ownership, bounded entries and independent position supervision.
+mod exit_marks;
+
 use super::{
     exchanges::{get_connector, traits::ExchangeConnector},
     journal::{aggregate, EntryReservation, Journal, JournalOrder, ManagedTrade, Plan},
@@ -1506,6 +1508,7 @@ pub fn supervise(
     ctx: Arc<EngineContext>,
 ) {
     tokio::spawn(async move {
+        let mut marks = exit_marks::Trackers::new(now_ms());
         loop {
             let cycle_started = std::time::Instant::now();
             ctx.supervisor_tick_ms.store(now_ms(), Ordering::Release);
@@ -1513,6 +1516,7 @@ pub fn supervise(
             match j.active().await {
                 Ok(trades) => {
                     has_active_trades = !trades.is_empty();
+                    marks.retain_open(&trades);
                     *ctx.owned_l2_wanted.write().await = trades
                         .iter()
                         .flat_map(|t| {
@@ -1524,6 +1528,11 @@ pub fn supervise(
                         .collect();
                     for t in trades {
                         if let Some(guard) = claim(&ctx, t.id) {
+                            let history = if t.state == "OPEN" {
+                                marks.for_open_trade(t.id, t.created_ms)
+                            } else {
+                                None
+                            };
                             let (j, h, k, p, c) = (
                                 j.clone(),
                                 http.clone(),
@@ -1533,7 +1542,7 @@ pub fn supervise(
                             );
                             tokio::spawn(async move {
                                 let _guard = guard;
-                                if let Err(e) = manage(t, &j, &h, &k, &p, &c).await {
+                                if let Err(e) = manage(t, &j, &h, &k, &p, &c, history).await {
                                     kill(&c, &j, e.to_string()).await;
                                 }
                             });
@@ -1567,6 +1576,7 @@ async fn manage(
     keys: &ExchangeKeys,
     prices: &PriceMap,
     ctx: &Arc<EngineContext>,
+    history: Option<exit_marks::Handle>,
 ) -> anyhow::Result<()> {
     // active() may have read ENTRY just before the dispatcher published OPEN
     // and released its guard. Only recover a genuinely interrupted entry.
@@ -1735,6 +1745,14 @@ async fn manage(
                 && percent <= -t.plan.settings.hard_stop_percent;
         }
     }
+    // Include the triggering valuation. Reuse exactly the two net estimates
+    // above, before any exit order can change the size or realised PnL.
+    let history = history.filter(|_| {
+        balanced && exit_marks::intact_pair(a.remaining(), b.remaining(), &orders)
+    });
+    if let Some(mut marks) = history.as_ref().and_then(|h| h.lock().ok()) {
+        marks.observe(quote_ms, quotes, exit_net_pct, worst_exit_net_pct);
+    }
     if !closing && !timed && !funding_due && !profit && !hard_stop && !trailing_stop {
         return Ok(());
     }
@@ -1782,14 +1800,18 @@ async fn manage(
     } else {
         "unavailable"
     };
-    let decision = serde_json::json!({
+    let mut decision = serde_json::json!({
         "reason": reason, "source": source, "quote_ms": quote_ms,
         "net_pct": exit_net_pct, "worst_pct": worst_exit_net_pct,
         "price_a": exit_prices.map(|(a, _)| a), "price_b": exit_prices.map(|(_, b)| b),
         "worst_a": quotes.map(|(a, _)| a.worst_price),
         "worst_b": quotes.map(|(_, b)| b.worst_price),
         "hard_stop_pct": t.plan.settings.hard_stop_percent, "emergency": emergency,
-    }).to_string();
+    });
+    if let Some(marks) = history.as_ref().and_then(|h| h.lock().ok()) {
+        decision["exit_marks"] = serde_json::json!(&*marks);
+    }
+    let decision = decision.to_string();
     if t.state == "OPEN" {
         tracing::info!(id = t.id, decision = %decision, "[managed] exit_decision");
     }
@@ -2179,6 +2201,18 @@ mod transport_tests {
             },
         }
     }
+    #[test]
+    fn exit_history_excludes_unbalanced_and_already_closing_orders() {
+        let mut orders = [order(), order()];
+        orders[1].leg = "B".into();
+        assert!(exit_marks::intact_pair(10.0, 10.0, &orders));
+        assert!(!exit_marks::intact_pair(0.0, 0.0, &orders));
+        assert!(!exit_marks::intact_pair(10.0, 9.0, &orders));
+        // A prior exit intent is enough even if neither leg has filled yet.
+        orders[1].request.reduce_only = true;
+        assert!(!exit_marks::intact_pair(10.0, 10.0, &orders));
+    }
+
     #[test]
     fn tp_with_a_losing_residual_close_cannot_reset_the_failure_streak() {
         let fill = |leg: &str, reduce: bool, price: f64, fee: Option<f64>| {
