@@ -165,13 +165,17 @@ class ResultsTests(unittest.TestCase):
         row = dict(pair="TESTUSDT", direction="kucoin>binance", recorded_ms=now,
                    default_quantity=110, quantity=102.5, gross_pct=1.50421, required_pct=1.41,
                    stop_net_pct=-0.22811, reason="ioc_entry_budget")
-        analysis["execution"] = [dict(row, pair="FIRSTUSDT", l1_pct=1.60)]
+        analysis["execution"] = [dict(row, pair="FIRSTUSDT", l1_pct=1.60),
+                                 dict(row, pair="THINUSDT", l1_pct=1.60, stop_net_pct=None)]
         analysis["lot_trials"] = [row, dict(row, pair="OTHERUSDT", stop_net_pct=None, reason="entry_depth")]
         analysis["profile_reasons"] = [dict(pair="ABCUSDT", reason="book_freshness", count=5)]
         report = results.render(state, now)
         before, rest = report.split("### Проверка меньшего лота для EMA")
         block, after = rest.split("### Проверка стандартного лота")
-        self.assertIn("FIRSTUSDT", before)
+        self.assertIn("FIRSTUSDT | 102.5 | 1.6000 | 1.5042 | 1.4100 | -0.2281 |", before)
+        self.assertIn("THINUSDT | 102.5 | 1.6000 | 1.5042 | 1.4100 | — |", before)
+        for section in (before, block):
+            self.assertIn("меньшую из двух оценок в процентах от номиналов бирж A и B", section)
         self.assertNotIn("TESTUSDT", before + after)
         self.assertIn("отдельные снимки без подтверждения входа", block)
         self.assertIn("12.5 USDT с допуском ±8%", block)
@@ -354,13 +358,19 @@ class ResultsTests(unittest.TestCase):
         self.state["ledger"].update(trades=[row, dict(row, id=13, verified=False)],
                                     verified_count=1, unresolved_count=1, losses=1, net_usdt=-0.017)
         report = results.render(self.state, now)
-        self.assertIn("| 14 | VWAP | 150 / 40 | 0.50000 | 0.12500 | -0.25000 | -0.27000 | 0.42500 |", report)
-        self.assertIn("| 14 | IOC | 150 / 40 | 0.40000 | 0.02500 | -0.25000 | -0.37000 | 0.42500 |", report)
+        self.assertIn("| 14 | VWAP | 150 / 40 | 0.50000 | 0.12500 | -0.25000 | -0.27000 | — | 0.42500 |", report)
+        self.assertIn("| 14 | IOC | 150 / 40 | 0.40000 | 0.02500 | -0.25000 | -0.37000 | — | 0.42500 |", report)
+        check["vwap"]["worst_stop_pct"] = -0.27135
+        check["ioc"]["worst_stop_pct"] = -0.37148
+        report = results.render(self.state, now)
+        self.assertIn("Проверка стопа при входе, %", report)
+        self.assertIn("-0.27000 | -0.27135 | 0.42500 |", report)
+        self.assertIn("-0.37000 | -0.37148 | 0.42500 |", report)
         self.assertNotIn("| 13 | IOC |", report)
         self.assertIn("**-0.01700000 USDT**", report)
         for mode in ("vwap", "ioc"):
-            check[mode].update(net_pct=None, worst_pct=None, credit_pct=None)
-        self.assertIn("0.12500 | — | — | — |", results.render(self.state, now))
+            check[mode].update(net_pct=None, worst_pct=None, worst_stop_pct=None, credit_pct=None)
+        self.assertIn("0.12500 | — | — | — | — |", results.render(self.state, now))
 
     def test_failed_notification_retries_and_blocks_completion(self):
         self.state["ledger"].update(wins=2, verified_count=2, first_win_id=14, net_usdt=0.01)

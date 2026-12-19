@@ -207,6 +207,29 @@ pub fn initial_liquidation_net_pct(
     percent.is_finite().then_some(percent)
 }
 
+/// Keep the original leg-A percentage for evidence. Before opening a new
+/// pair, both possible orderings of the two venue records must pass the
+/// same stop. Reuse the full calculation, including the original rounding
+/// on each ordering, so no previously failing ordering can be admitted.
+pub(crate) fn entry_liquidation_by_leg(
+    short_a: bool,
+    entry_a: f64,
+    entry_b: f64,
+    exit_a: f64,
+    exit_b: f64,
+    quantity: f64,
+    fee_a: f64,
+    fee_b: f64,
+) -> Option<[f64; 2]> {
+    let a = initial_liquidation_net_pct(
+        short_a, entry_a, entry_b, exit_a, exit_b, quantity, fee_a, fee_b,
+    )?;
+    let b = initial_liquidation_net_pct(
+        !short_a, entry_b, entry_a, exit_b, exit_a, quantity, fee_b, fee_a,
+    )?;
+    Some([a, b])
+}
+
 /// A trade must not start on, or within the configured maximum movement of its
 /// two opening IOC legs from, its own hard-stop boundary. A disabled hard stop
 /// remains compatible by definition.

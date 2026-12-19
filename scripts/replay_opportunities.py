@@ -549,12 +549,21 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
         return max(profile["min_entry_spread"],
                    l2_reserve + cost + profile["min_structural_deviation"])
 
-    def liquidation_net(price_a, price_b, level):
+    def liquidation_net(price_a, price_b, *, for_stop=False):
         if unwind_a is None or unwind_b is None:
             return None
-        return initial_liquidation_net_pct(
+        level = "worst" if for_stop else "vwap"
+        net_a = initial_liquidation_net_pct(
             short_a, price_a, price_b, unwind_a[level], unwind_b[level], quantity, fee_a, fee_b
         )
+        if not for_stop:
+            return net_a
+        # Admission must clear the hard stop in either venue order. Keep
+        # liquidation VWAP, funding and subsequent position marks on leg A.
+        net_b = initial_liquidation_net_pct(
+            not short_a, price_b, price_a, unwind_b[level], unwind_a[level], quantity, fee_b, fee_a
+        )
+        return min(net_a, net_b) if net_a is not None and net_b is not None else None
 
     def capture_budget(price_a, price_b, net_a, *, audit=None):
         # Match FundingTerms::at for each VWAP and rounded IOC pair. Normalize
@@ -574,8 +583,8 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
             audit.update(qty=quantity, unwind_pct=unwind, credit_pct=credit, budget_pct=remaining)
         return remaining
 
-    initial_net = liquidation_net(pa, pb, "vwap")
-    initial_stop_net = liquidation_net(pa, pb, "worst")
+    initial_net = liquidation_net(pa, pb)
+    initial_stop_net = liquidation_net(pa, pb, for_stop=True)
     if funding:
         # Only the initial VWAP belongs in the audit, even if later IOC limits fail.
         budget = capture_budget(pa, pb, initial_net, audit=funding_audit)
@@ -645,9 +654,9 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
             limit_rejection = "ioc_specification_b"
         else:
             limit_gross = spread_pct(limit_a, limit_b)
-            limit_stop_net = liquidation_net(limit_a, limit_b, "worst")
+            limit_stop_net = liquidation_net(limit_a, limit_b, for_stop=True)
             if funding:
-                limit_avg = liquidation_net(limit_a, limit_b, "vwap")
+                limit_avg = liquidation_net(limit_a, limit_b)
                 remaining = capture_budget(limit_a, limit_b, limit_avg)
                 if abs(limit_gross) > basis_limit or remaining is None or remaining <= 0:
                     limit_rejection = "ioc_funding_budget"

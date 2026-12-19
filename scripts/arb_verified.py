@@ -315,6 +315,11 @@ def summary(db, after_id, profile_id):
                     or any(not 0 <= fee <= 0.01 for fee in fees)):
                 return
             clean = dict(quote_ms=quote, updated_ms=updated, fee_rates=fees)
+            if "structural_reserve_pct" in values:
+                reserve = number(values["structural_reserve_pct"])
+                if reserve < 0:
+                    return
+                clean["structural_reserve_pct"] = reserve
             for name in ("vwap", "ioc"):
                 raw = values[name]
                 prices = pair(raw["prices"])
@@ -324,6 +329,15 @@ def summary(db, after_id, profile_id):
                 view = dict(prices=prices, spread_pct=number(raw["spread_pct"]), budget_pct=budget)
                 for key in ("net_pct", "worst_pct", "credit_pct"):
                     view[key] = None if raw[key] is None else number(raw[key])
+                # Legacy events only measured the worst exit against leg A.
+                # Preserve the separate admission mark only when recorded.
+                if "worst_stop_pct" in raw:
+                    stop, worst = raw["worst_stop_pct"], view["worst_pct"]
+                    if (stop is None) != (worst is None):
+                        return
+                    if stop is not None and number(stop) > worst:
+                        return
+                    view["worst_stop_pct"] = stop
                 if view["credit_pct"] is not None and view["credit_pct"] < 0:
                     return
                 clean[name] = view

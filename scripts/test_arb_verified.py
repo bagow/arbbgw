@@ -98,6 +98,7 @@ class VerifiedTest(unittest.TestCase):
         baseline = self.report()
         self.assertEqual((baseline["wins"], baseline["losses"]), (0, 1))
         check = self.add_entry_check()
+        check["structural_reserve_pct"] = .125
         detail = dict(check, extra="PRIVATE_KEY", ioc=dict(check["ioc"], note="PRIVATE_NOTE"))
         self.db.execute("UPDATE execution_events SET detail=?", (json.dumps(detail),))
         self.db.execute("""
@@ -112,15 +113,30 @@ class VerifiedTest(unittest.TestCase):
         self.add_trade()
         baseline = self.report()
         check = self.add_entry_check()
-        check.update(quote_ms=1000, updated_ms=[250, 1000], fee_rates=[0, .01])
+        check.update(quote_ms=1000, updated_ms=[250, 1000], fee_rates=[0, .01], structural_reserve_pct=0)
         for key in ("vwap", "ioc"):
-            check[key].update(net_pct=None, worst_pct=None)
+            check[key].update(net_pct=None, worst_pct=None, worst_stop_pct=None)
         self.db.execute("UPDATE execution_events SET at_ms=1000,detail=?", (json.dumps(check),))
         report = self.report()
         self.assertEqual(report["trades"][0].pop("entry_check"), check)
         self.assertEqual(report, baseline)
         for key in ("vwap", "ioc"):
-            check[key].update(net_pct=-.23, worst_pct=-.27, credit_pct=.4, spread_pct=-.1)
+            check[key].update(net_pct=-.23, worst_pct=-.27, worst_stop_pct=-.27,
+                              credit_pct=.4, spread_pct=-.1)
+        self.db.execute("UPDATE execution_events SET detail=?", (json.dumps(check),))
+        report = self.report()
+        self.assertEqual(report["trades"][0].pop("entry_check"), check)
+        self.assertEqual(report, baseline)
+
+    def test_entry_check_keeps_both_stop_bases_and_the_structural_reserve(self):
+        self.add_trade(price=101)
+        baseline = self.report()
+        check = self.add_entry_check()
+        check["structural_reserve_pct"] = .315
+        for key in ("vwap", "ioc"):
+            value = check[key]
+            value["prices"].reverse()
+            value["worst_stop_pct"] = value["worst_pct"] * value["prices"][0] / value["prices"][1]
         self.db.execute("UPDATE execution_events SET detail=?", (json.dumps(check),))
         report = self.report()
         self.assertEqual(report["trades"][0].pop("entry_check"), check)
@@ -167,6 +183,16 @@ class VerifiedTest(unittest.TestCase):
             (1100, dict(check, ioc=dict(check["ioc"], credit_pct=-1))),
             (1100, dict(check, vwap=dict(check["vwap"], worst_pct="PRIVATE_VALUE"))),
             (1100, dict(check, vwap=dict(check["vwap"], worst_pct=10**500))),
+            (1100, dict(check, structural_reserve_pct=-.01)),
+            (1100, dict(check, structural_reserve_pct=float("nan"))),
+            (1100, dict(check, structural_reserve_pct=True)),
+            (1100, dict(check, ioc=dict(check["ioc"], worst_stop_pct=-.36))),
+            (1100, dict(check, vwap=dict(check["vwap"], worst_stop_pct=None))),
+            (1100, dict(check, ioc=dict(check["ioc"], worst_pct=None, worst_stop_pct=-.4))),
+            (1100, dict(check, vwap=dict(check["vwap"], worst_stop_pct=float("-inf")))),
+            (1100, dict(check, ioc=dict(check["ioc"], worst_stop_pct=float("nan")))),
+            (1100, dict(check, ioc=dict(check["ioc"], worst_stop_pct="PRIVATE_VALUE"))),
+            (1100, dict(check, vwap=dict(check["vwap"], worst_stop_pct=False))),
             (1100, None), (1100, "broken"), (1100, '{"quote_ms":1100,' + json.dumps(check)[1:]),
         ]:
             with self.subTest(when=when, body=body):

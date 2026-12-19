@@ -247,7 +247,7 @@ fn entry_budget(
     }
     if profile.hard_stop_percent > 0.0 && !liquidation.is_some_and(|net| {
         risk::hard_stop_entry_is_compatible(
-            net.worst, profile.hard_stop_percent, movement_per_leg,
+            net.worst_stop_pct, profile.hard_stop_percent, movement_per_leg,
         )
     }) {
         return Err("rejected_hard_stop_l2");
@@ -2784,7 +2784,7 @@ mod transport_tests {
         let check = |worst, movement| entry_budget(
             &profile, 0.15, 0.0, 0.30,
             super::super::scanner_common::FundingTerms::at(true, (0.00471143, 0.0), 1.0, 1.0),
-            Some(super::super::scanner::Liquidation { average: -0.25, worst }), movement,
+            Some(super::super::scanner::Liquidation { average: -0.25, worst, worst_stop_pct: worst }), movement,
         );
         assert!(check(-0.26, 0.05).is_ok());
         assert_eq!(check(-0.32, 0.05), Err("rejected_hard_stop_l2"));

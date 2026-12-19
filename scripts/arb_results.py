@@ -132,6 +132,15 @@ OUTCOME = {
 }
 
 
+ENTRY_STOP_NOTE = ("В новой версии для проверки стопа при входе берут меньшую из двух оценок "
+                   "в процентах от номиналов бирж A и B.")
+
+
+def stop_estimate(row):
+    value = row.get("stop_net_pct")
+    return f"{value:+.4f}" if type(value) in (float, int) and math.isfinite(value) else "—"
+
+
 def lot_comparison(analysis, profile):
     results = {key.split("/", 1)[1]: n for key, n in analysis["counts"].items()
                if key.startswith("min_lot/") and n}
@@ -162,18 +171,16 @@ def lot_comparison(analysis, profile):
     if trials:
         lines += ["", "Последний подходящий снимок по каждому из шести последних направлений. "
                   "Для меньшего лота указаны спред по средним ценам и оценка немедленного "
-                  "закрытия по худшим уровням с комиссиями.", "",
+                  f"закрытия по худшим уровням с комиссиями. {ENTRY_STOP_NOTE}", "",
                   "| Время по Киеву | Пара | Продажа → покупка | Монет, стандарт → минимум | "
                   "Спред, % | Порог, % | Выход, % | Почему не подошёл обычный лот |",
                   "|---|---|---|---:|---:|---:|---:|---|"]
         for row in trials:
-            stop = row["stop_net_pct"]
-            exit_pct = "—" if stop is None else f"{stop:+.4f}"
             reason = CHECKS.get(row["reason"], row["reason"])
             lines.append(f"| {stamp(row['recorded_ms'])} | {row['pair']} | "
                          f"{row['direction'].replace('>', ' → ')} | "
                          f"{row['default_quantity']:g} → {row['quantity']:g} | "
-                         f"{row['gross_pct']:.4f} | {row['required_pct']:.4f} | {exit_pct} | {reason} |")
+                         f"{row['gross_pct']:.4f} | {row['required_pct']:.4f} | {stop_estimate(row)} | {reason} |")
     return lines + [""]
 
 
@@ -284,12 +291,14 @@ def render(s, now, offline=False):
         if checked:
             lines += ["", "### Оценки перед отправкой ордеров", "",
                       "VWAP показывает средние цены входа на весь объём, IOC — предельные цены заявок. "
-                      "Запас отражает превышение порога входа. Расчёт немедленного выхода включает комиссии "
-                      "и приведён к номиналу первой биржи до фандинга. Прогноз выплаты указан отдельно. "
+                      "Запас отражает превышение порога входа. Оценки выхода учитывают комиссии, исключают фандинг "
+                      "и приведены к номиналу первой биржи (A). Для проверки стопа при входе берётся "
+                      "меньшая из двух оценок по худшим ценам относительно номиналов A и B. "
+                      "Прочерк означает, что оценка отсутствует. Прогноз выплаты указан отдельно. "
                       "В итог сделок входят только фактические исполнения и начисления.", "",
                       "| № | Вход | Возраст цен A / B, мс | Спред, % | Запас, п. п. | Выход по VWAP, % | "
-                      "Выход по худшим уровням, % | Зачёт фандинга, % |",
-                      "|---|---|---:|---:|---:|---:|---:|---:|"]
+                      "Выход по худшим уровням, % | Проверка стопа при входе, % | Зачёт фандинга, % |",
+                      "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
             for t in checked:
                 check = t["entry_check"]
                 ages = " / ".join(str(check["quote_ms"] - ms) for ms in check["updated_ms"])
@@ -297,7 +306,8 @@ def render(s, now, offline=False):
                     values = check[kind]
                     lines.append(f"| {t['id']} | {kind.upper()} | {ages} | {fmt(values['spread_pct'], 5)} | "
                                  f"{fmt(values['budget_pct'], 5)} | {fmt(values['net_pct'], 5)} | "
-                                 f"{fmt(values['worst_pct'], 5)} | {fmt(values['credit_pct'], 5)} |")
+                                 f"{fmt(values['worst_pct'], 5)} | {fmt(values.get('worst_stop_pct'), 5)} | "
+                                 f"{fmt(values['credit_pct'], 5)} |")
         with_marks = [t for t in live["trades"] if t.get("exit_signal", {}).get("exit_marks")]
         if with_marks:
             lines += ["", "### Возможные выходы во время удержания", "",
@@ -428,12 +438,13 @@ def render(s, now, offline=False):
         lines += ["### Что осталось от спреда на полном объёме", "",
                   "Лучший расчёт каждой пары после прохождения порога на лучших ценах. "
                   "Последняя колонка оценивает немедленное закрытие по худшим уровням с комиссиями. "
+                  f"{ENTRY_STOP_NOTE} "
                   "Это оценка по стаканам до окончательной проверки комиссий и фандинга.", "",
                   "| Пара | Монет | Лучшие цены, % | На объёме, % | Нужно, % | Выход, % |",
                   "|---|---:|---:|---:|---:|---:|"]
         for p in analysis["execution"]:
             lines.append(f"| {p['pair']} | {p['quantity']:g} | {p['l1_pct']:.4f} | "
-                         f"{p['gross_pct']:.4f} | {p['required_pct']:.4f} | {p['stop_net_pct']:+.4f} |")
+                         f"{p['gross_pct']:.4f} | {p['required_pct']:.4f} | {stop_estimate(p)} |")
         lines.append("")
     if reached:
         lines += ["Для снимков, достигших порога на лучших ценах, отдельно проверена глубина стаканов.", ""]

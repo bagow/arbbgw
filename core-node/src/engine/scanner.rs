@@ -241,8 +241,11 @@ pub(crate) struct EntryBooks {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Liquidation {
+    // VWAP and last consumed levels on the journal's leg-A basis.
     pub average: f64,
     pub worst: f64,
+    // Last consumed levels on the more restrictive entry basis.
+    pub worst_stop_pct: f64,
 }
 
 impl EntryBooks {
@@ -267,15 +270,14 @@ impl EntryBooks {
 
     pub fn liquidation_at(&self, a: f64, b: f64, fee_a: f64, fee_b: f64) -> Option<Liquidation> {
         let (exit_a, exit_b) = (self.exit_a?, self.exit_b?);
-        let net = |pa, pb| {
-            super::scanner_common::initial_liquidation_net_pct(
-                self.is_a_higher, a, b, pa, pb, self.quantity, fee_a, fee_b,
-            )
-        };
-        Some(Liquidation {
-            average: net(exit_a.vwap, exit_b.vwap)?,
-            worst: net(exit_a.worst_price, exit_b.worst_price)?,
-        })
+        let average = super::scanner_common::initial_liquidation_net_pct(
+            self.is_a_higher, a, b, exit_a.vwap, exit_b.vwap, self.quantity, fee_a, fee_b,
+        )?;
+        let [worst, other] = super::scanner_common::entry_liquidation_by_leg(
+            self.is_a_higher, a, b, exit_a.worst_price, exit_b.worst_price, self.quantity,
+            fee_a, fee_b,
+        )?;
+        Some(Liquidation { average, worst, worst_stop_pct: worst.min(other) })
     }
 
     pub fn spread_at(&self, a: f64, b: f64) -> f64 {
@@ -902,7 +904,7 @@ pub fn generate_signals(
                 // The live supervisor tests the last consumed exit levels.
                 if !liquidation.is_some_and(|value| {
                     crate::engine::scanner_common::hard_stop_entry_is_compatible(
-                        value.worst,
+                        value.worst_stop_pct,
                         profile.hard_stop_percent,
                         profile.slippage_percent,
                     )
@@ -912,7 +914,7 @@ pub fn generate_signals(
                         tracing::info!(
                             "{} -> worst liquidation net {:?}% conflicts with {:.4}% hard stop",
                             p,
-                            liquidation.map(|value| (value.worst * 10_000.0).round() / 10_000.0),
+                            liquidation.map(|value| (value.worst_stop_pct * 10_000.0).round() / 10_000.0),
                             profile.hard_stop_percent,
                         );
                     }

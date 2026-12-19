@@ -306,7 +306,7 @@ fn funding_l1_estimate(
     rates: (f64, f64),
     fa: f64,
     fb: f64,
-) -> Option<(engine::scanner_common::FundingTerms, f64)> {
+) -> Option<(engine::scanner_common::FundingTerms, [f64; 2])> {
     use engine::scanner_common as risk;
     let short_a = risk::direction_starts_at(&row.direction, &row.exchange_a);
     let (a, b, close_a, close_b) = if short_a {
@@ -315,7 +315,7 @@ fn funding_l1_estimate(
         (row.ask_a, row.bid_b, row.bid_a, row.ask_b)
     };
     let terms = risk::FundingTerms::at(short_a, rates, a, b)?;
-    let unwind = risk::initial_liquidation_net_pct(short_a, a, b, close_a, close_b, 1.0, fa, fb)?;
+    let unwind = risk::entry_liquidation_by_leg(short_a, a, b, close_a, close_b, 1.0, fa, fb)?;
     Some((terms, unwind))
 }
 
@@ -352,9 +352,9 @@ fn public_funding_warm_score(
     let rates = funding_guard::cached_info(ctx, &row.exchange_a, &row.pair)
         .zip(funding_guard::cached_info(ctx, &row.exchange_b, &row.pair))
         .map_or((row.funding_a, row.funding_b), |(a, b)| (a.rate, b.rate));
-    let (terms, net) = funding_l1_estimate(row, rates, fa, fb)?;
+    let (terms, [net, other]) = funding_l1_estimate(row, rates, fa, fb)?;
     if profile.hard_stop_percent > 0.0 && !risk::hard_stop_entry_is_compatible(
-        net, profile.hard_stop_percent, profile.slippage_percent,
+        net.min(other), profile.hard_stop_percent, profile.slippage_percent,
     ) {
         return None;
     }
@@ -564,7 +564,7 @@ fn funding_watch(
     let fee = |exchange| engine::utils::get_exchange_fee(exchange, &row.pair, default_fee, ctx);
     let (fa, fb) = (fee(&row.exchange_a), fee(&row.exchange_b));
     watch.score = funding_l1_estimate(row, rates, fa, fb)
-        .map_or(f64::NEG_INFINITY, |(terms, net)| terms.ranking_margin(net));
+        .map_or(f64::NEG_INFINITY, |(terms, [net, _])| terms.ranking_margin(net));
     // Public probes only need a ranking score. Avoid the fee-cache checks
     // and leave both private preparation flags disabled.
     if !watch.near {

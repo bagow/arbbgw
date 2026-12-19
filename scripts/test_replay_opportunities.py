@@ -929,6 +929,71 @@ class ReplayParityTests(unittest.TestCase):
         self.assertEqual(report["legacy_book_samples"], 1)
         self.assertEqual(report["reasons"], {"book_skew": 1})
 
+    @staticmethod
+    def _swapped_venues(row):
+        reverse = copy.deepcopy(row)
+        for key in ("exchange", "bid", "ask", "vol"):
+            a, b = key + "A", key + "B"
+            reverse["spread"][a], reverse["spread"][b] = row["spread"][b], row["spread"][a]
+        for key in ("spec", "book", "fee", "funding"):
+            a, b = key + "_a", key + "_b"
+            if a in row and b in row:
+                reverse[a], reverse[b] = row[b], row[a]
+        reverse["fee_a_updated_ms"], reverse["fee_b_updated_ms"] = (
+            row["fee_b_updated_ms"], row["fee_a_updated_ms"]
+        )
+        return reverse
+
+    def test_entry_stop_requires_both_notional_bases_even_when_leg_a_passes(self):
+        self.profile.update(notional_usdt=6, min_depth_percent=500, hard_stop_percent=0.4)
+        row = self.sample
+        row["spread"].update(bidA=101.20, askA=101.24, bidB=99.96, spread=1.2)
+        row["book_a"].update(bids=[[101.20, 2]], asks=[[101.24, 2]])
+        row["book_b"]["bids"] = [[99.96, 2]]
+        for sample, mark in ((row, -0.297624506), (self._swapped_venues(row), -0.301196)):
+            with self.subTest(first=sample["spread"]["exchangeA"]):
+                self.assertEqual(replay.evaluate(sample, self.profile), (None, "hard_stop_compatibility"))
+                diagnostic, _ = replay.diagnose_nomination_sample(sample, self.profile)
+                self.assertAlmostEqual(diagnostic["initial_liquidation_net_pct"], mark)
+                self.assertAlmostEqual(diagnostic["initial_stop_net_pct"], -0.301196)
+                self.assertFalse(diagnostic["hard_stop_pass"])
+
+    def test_rounded_limits_must_clear_both_stops_on_every_attempt(self):
+        self.profile.update(notional_usdt=6, min_depth_percent=500, hard_stop_percent=0.4)
+        row = self.sample
+        row["spread"].update(bidA=101.20, askA=101.24, bidB=99.97, spread=1.2)
+        row["spec_a"]["quantity_step"] = 0.001
+        row["book_b"]["bids"] = [[99.97, 2]]
+        # A 0.06 coin order needs 0.001 at the second level. The initial
+        # VWAP clears the stop in both examples and both venue orders.
+        for last_bid in (101.19, 101.09):
+            row["book_a"].update(bids=[[101.20, 0.059], [last_bid, 2]], asks=[[101.24, 2]])
+            for sample in (row, self._swapped_venues(row)):
+                with self.subTest(last_bid=last_bid, first=sample["spread"]["exchangeA"]):
+                    event, reason = replay.evaluate(sample, self.profile)
+                    if last_bid == 101.19:
+                        # A full movement fails on the buy leg's smaller notional.
+                        self.assertEqual(reason, "eligible")
+                        self.assertAlmostEqual(event["ioc_movement_pct"], 0.025)
+                        self.assertAlmostEqual(event["ioc_stop_net_pct"], -0.341130774)
+                    else:
+                        # Even zero movement gives -0.396822% on the sell
+                        # notional and -0.401147% on the buy notional.
+                        self.assertEqual((event, reason), (None, "ioc_hard_stop"))
+
+    def test_missing_reverse_liquidation_cannot_pass_the_stop_check(self):
+        original = replay.initial_liquidation_net_pct
+
+        def partial(short_a, *args):
+            return original(short_a, *args) if short_a else None
+
+        with mock.patch.object(replay, "initial_liquidation_net_pct", side_effect=partial):
+            self.assertEqual(replay.evaluate(self.sample, self.profile), (None, "hard_stop_compatibility"))
+            diagnostic, _ = replay.diagnose_nomination_sample(self.sample, self.profile)
+            self.assertIsNotNone(diagnostic["initial_liquidation_net_pct"])
+            self.assertIsNone(diagnostic["initial_stop_net_pct"])
+            self.assertIsNone(diagnostic["ioc_stop_net_pct"])
+
     def test_stop_rejects_thin_exit_tail_even_if_vwap_passes(self):
         entry, _ = replay.evaluate(self.sample, self.profile)
         self.sample["book_a"]["asks"] = [[101.11, 0.99], [102.11, 0.01]]
@@ -936,7 +1001,7 @@ class ReplayParityTests(unittest.TestCase):
         diagnostic, _ = replay.diagnose_nomination_sample(self.sample, self.profile)
         self.assertFalse(diagnostic["hard_stop_pass"])
         self.assertAlmostEqual(diagnostic["initial_liquidation_net_pct"], -0.248371909)
-        self.assertAlmostEqual(diagnostic["initial_stop_net_pct"], -1.228090010)
+        self.assertAlmostEqual(diagnostic["initial_stop_net_pct"], -1.241599)
         result = replay.simulate_exit([self.sample], entry, self.profile)
         self.assertEqual(result["outcome"], "HARD_STOP")
         self.assertAlmostEqual(result["net_pct"], -0.248371909)
@@ -974,7 +1039,7 @@ class ReplayParityTests(unittest.TestCase):
         self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "ioc_entry_budget")
         diagnostic, _ = replay.diagnose_nomination_sample(self.sample, self.profile)
         self.assertAlmostEqual(diagnostic["ioc_limit_spread_pct"], (100.36 / 100.34 - 1) * 100)
-        self.assertAlmostEqual(diagnostic["ioc_stop_net_pct"], -1.316194699)
+        self.assertAlmostEqual(diagnostic["ioc_stop_net_pct"], -1.316457046)
         self.profile["hard_stop_percent"] = 1.0
         self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "ioc_hard_stop")
 
@@ -1081,8 +1146,9 @@ class ReplayParityTests(unittest.TestCase):
         event, reason = replay.evaluate(self.sample, self.profile)
         self.assertEqual(reason, "eligible")
         self.assertEqual(event["quantity"], 150)
-        self.assertAlmostEqual(event["initial_stop_net_pct"], -0.2949108862)
-        self.assertAlmostEqual(event["ioc_stop_net_pct"], -0.367091358)
+        self.assertAlmostEqual(event["initial_liquidation_net_pct"], -0.2949108862)
+        self.assertAlmostEqual(event["initial_stop_net_pct"], -0.298217709)
+        self.assertAlmostEqual(event["ioc_stop_net_pct"], -0.370938124)
         self.assertEqual(event["ioc_movement_pct"], 0.025)
         self.assertAlmostEqual(event["ioc_limit_a"], 0.04050)
         self.assertAlmostEqual(event["ioc_limit_b"], 0.04008)
@@ -1484,13 +1550,7 @@ class ReplayParityTests(unittest.TestCase):
                    funding_b=dict(rate=-0.00962, next_ts=200_000))
         row["spread"].update(bidA=100.40, askA=100.41, spread=0.40)
         row["book_a"].update(bids=[[100.40, 2]], asks=[[100.41, 2]])
-        reverse = copy.deepcopy(row)
-        for key in ("exchange", "bid", "ask", "vol"):
-            a, b = key + "A", key + "B"
-            reverse["spread"][a], reverse["spread"][b] = row["spread"][b], row["spread"][a]
-        for key in ("spec", "book", "fee", "funding"):
-            a, b = key + "_a", key + "_b"
-            reverse[a], reverse[b] = row[b], row[a]
+        reverse = self._swapped_venues(row)
         audits = []
         for book in [row, reverse]:
             audit = {}
@@ -1513,7 +1573,8 @@ class ReplayParityTests(unittest.TestCase):
         self.funding_snapshot()
         entry, reason = replay.evaluate_funding(self.sample, self.profile)
         self.assertEqual(reason, "eligible")
-        self.assertAlmostEqual(entry["initial_stop_net_pct"], -0.298990898)
+        self.assertAlmostEqual(entry["initial_liquidation_net_pct"], -0.298990898)
+        self.assertAlmostEqual(entry["initial_stop_net_pct"], -0.299464923)
         projected = (-0.004731 * 2.527 + 0.00944243 * 2.523) / 2.527 * 100
         self.assertAlmostEqual(entry["headroom_pct"], projected * 0.8 - 0.298990898 - 0.05)
         report = replay.summarize([self.sample, self.sample], self.profile)

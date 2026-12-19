@@ -129,6 +129,8 @@ struct Valuation {
     // Immediate unwind on venue A's notional, before any funding payment.
     net_pct: Option<f64>,
     worst_pct: Option<f64>,
+    // Before entry require the same stop margin against both notionals.
+    worst_stop_pct: Option<f64>,
     credit_pct: Option<f64>,
 }
 
@@ -207,6 +209,7 @@ fn check_books(
             budget_pct,
             net_pct: liquidation.map(|v| v.average),
             worst_pct: liquidation.map(|v| v.worst),
+            worst_stop_pct: liquidation.map(|v| v.worst_stop_pct),
             credit_pct: funding.map(|v| v.credit_pct),
         })
     };
@@ -407,6 +410,53 @@ mod tests {
             signal.funding_capture.then_some((0.005, 0.0)),
             10_100,
         ).map(|_| ())
+    }
+
+    #[test]
+    fn entry_stop_checks_both_notionals_at_vwap_and_limits_in_either_order() {
+        for short_a in [true, false] {
+            let (ctx, mut s, profile) = fixture(short_a);
+            let fees = if short_a { (0.0005, 0.0006) } else { (0.0006, 0.0005) };
+            let inspect = |signal: &TradeSignal| check_books(
+                &ctx, signal, &profile, SIZE_RULES, fees, signal.spread, None, 10_100,
+            );
+            let initial = inspect(&s).unwrap();
+            let stop = initial.vwap.worst_stop_pct.unwrap();
+            assert!((stop + 0.241299).abs() < 1e-10);
+            assert_eq!(initial.vwap.net_pct, initial.vwap.worst_pct);
+            assert_eq!(initial.vwap.worst_pct.unwrap() > stop, short_a);
+            assert!((initial.ioc.worst_stop_pct.unwrap() + 0.321174530188).abs() < 1e-9);
+
+            // Both books retain depth and enough edge. Even at exact
+            // opening prices only one venue order would pass the old stop.
+            ctx.l2_books.get_mut("high:TEST").unwrap().asks[0].0 = 101.34;
+            ctx.l2_books.get_mut("low:TEST").unwrap().bids[0].0 = 99.96;
+            let [a, b] = scanner_common::entry_liquidation_by_leg(
+                true, 101.30, 100.0, 101.34, 99.96, 1.0, 0.0005, 0.0006,
+            ).unwrap();
+            assert!(a > -0.30 && b < -0.30);
+            s.limit_price_a = s.entry_a;
+            s.limit_price_b = s.entry_b;
+            assert_eq!(inspect(&s), Err("rejected_commit_budget"));
+
+            // With a finer tick, both pass at VWAP while the adverse
+            // 0.05% IOC prices can still cross the smaller notional's stop.
+            for key in ["high:TEST", "low:TEST"] {
+                ctx.specifications.get_mut(key).unwrap().price_tick = 0.0001;
+            }
+            s.tick_a = 0.0001;
+            s.tick_b = 0.0001;
+            ctx.l2_books.get_mut("low:TEST").unwrap().bids[0].0 = 99.9614;
+            let safe = inspect(&s).unwrap();
+            assert!((safe.vwap.worst_stop_pct.unwrap() + 0.29989684).abs() < 1e-9);
+            (s.limit_price_a, s.limit_price_b) =
+                if short_a { (101.2494, 100.05) } else { (100.05, 101.2494) };
+            let [a, b] = scanner_common::entry_liquidation_by_leg(
+                true, 101.2494, 100.05, 101.34, 99.9614, 1.0, 0.0005, 0.0006,
+            ).unwrap();
+            assert!(a > -0.40 && b < -0.40);
+            assert_eq!(inspect(&s), Err("rejected_commit_budget"));
+        }
     }
 
     #[test]
