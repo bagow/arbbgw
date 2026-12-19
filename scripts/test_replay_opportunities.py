@@ -1380,6 +1380,43 @@ class ReplayParityTests(unittest.TestCase):
         for key in ("spec_a", "spec_b"):
             self.sample[key].update(price_tick=0.001, quantity_step=0.1)
 
+    def test_funding_audit_uses_the_same_quotes_and_vwap_budget_as_the_entry(self):
+        self.funding_snapshot()
+        self.sample["funding_b"]["next_ts"] = 180_000
+        expected = replay.evaluate_funding(self.sample, self.profile)
+        self.assertEqual(expected[1], "eligible")
+        audit = {}
+        with mock.patch.object(replay, "quote", wraps=replay.quote) as quote:
+            result = replay.evaluate_funding(self.sample, self.profile, funding_audit=audit)
+        self.assertEqual(result, expected)
+        self.assertEqual(quote.call_count, 4)
+        self.assertEqual(audit["settlement_ms"], 180_000)
+        self.assertAlmostEqual(audit["edge_pct"], 0.471143)
+        self.assertEqual(audit["qty"], expected[0]["quantity"])
+        self.assertAlmostEqual(audit["unwind_pct"], -0.298990898)
+        projected = (-0.004731 * 2.527 + 0.00944243 * 2.523) / 2.527 * 100
+        self.assertAlmostEqual(audit["credit_pct"], projected * replay.FUNDING_HAIRCUT)
+        self.assertEqual(audit["budget_pct"], expected[0]["headroom_pct"])
+
+    def test_funding_audit_excludes_invalid_edges_and_stops_at_the_first_rejection(self):
+        self.funding_snapshot()
+        for field, value, reason in [
+            ("funding_b", {"rate": -0.009, "next_ts": 160_000}, "funding_window"),
+            ("funding_b", {"rate": 0.001, "next_ts": 169_643}, "funding_edge"),
+            ("spread", dict(self.sample["spread"], direction="kucoin>other"), "direction"),
+            ("fee_a_updated_ms", None, "fee_freshness"),
+        ]:
+            with self.subTest(reason=reason):
+                row = {**self.sample, field: value}
+                audit = {}
+                result = replay.evaluate_funding(row, self.profile, funding_audit=audit)
+                self.assertEqual(result, replay.evaluate_funding(row, self.profile))
+                self.assertEqual(result, (None, reason))
+                if reason == "fee_freshness":
+                    self.assertEqual(set(audit), {"settlement_ms", "edge_pct"})
+                else:
+                    self.assertEqual(audit, {})
+
     def test_funding_notional_mismatch_cannot_create_credit_by_swapping_venues(self):
         self.profile.update(notional_usdt=6, min_depth_percent=500, hard_stop_percent=0.4)
         row = self.sample
@@ -1394,8 +1431,18 @@ class ReplayParityTests(unittest.TestCase):
         for key in ("spec", "book", "fee", "funding"):
             a, b = key + "_a", key + "_b"
             reverse[a], reverse[b] = row[b], row[a]
+        audits = []
         for book in [row, reverse]:
-            self.assertEqual(replay.evaluate_funding(book, self.profile), (None, "funding_liquidation_budget"))
+            audit = {}
+            result = replay.evaluate_funding(book, self.profile, funding_audit=audit)
+            self.assertEqual(result, replay.evaluate_funding(book, self.profile))
+            self.assertEqual(result, (None, "funding_liquidation_budget"))
+            self.assertLess(audit["budget_pct"], 0)
+            self.assertAlmostEqual(audit["budget_pct"], audit["unwind_pct"] + audit["credit_pct"]
+                                   - replay.FUNDING_MIN_PROFIT_PCT)
+            audits.append(audit)
+        for key in ("qty", "unwind_pct", "credit_pct", "budget_pct"):
+            self.assertAlmostEqual(audits[0][key], audits[1][key])
         row["funding_b"]["rate"] = -0.0105
         a, b = [replay.evaluate_funding(book, self.profile)[0] for book in [row, reverse]]
         self.assertAlmostEqual(a["headroom_pct"], b["headroom_pct"])
@@ -1447,7 +1494,11 @@ class ReplayParityTests(unittest.TestCase):
         self.funding_snapshot()
         self.profile["hard_stop_percent"] = 0.5
         self.sample["book_a"]["bids"] = [[2.527, 2.3], [2.526, 20]]
-        self.assertEqual(replay.evaluate_funding(self.sample, self.profile)[1], "ioc_funding_budget")
+        audit = {}
+        result = replay.evaluate_funding(self.sample, self.profile, funding_audit=audit)
+        self.assertEqual(result, replay.evaluate_funding(self.sample, self.profile))
+        self.assertEqual(result, (None, "ioc_funding_budget"))
+        self.assertGreater(audit["budget_pct"], 0)
 
     def test_negative_basis_can_breach_volume_tolerance_at_ioc_limits(self):
         self.funding_snapshot()

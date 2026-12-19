@@ -60,6 +60,20 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("разница ставок в выбранном направлении ниже порога | 3", report)
         self.assertIn("время стаканов расходится | 1", report)
 
+    def test_funding_routes_show_unpriced_and_negative_without_claiming_profit(self):
+        t = self.state["as_of_ms"]
+        sample = dict(pair="HANAUSDT", direction="binance>kucoin", count=8, priced=3, edge_pct=.135,
+                      reason="funding_liquidation_budget", recorded_ms=t, settlement_ms=t+180_000)
+        self.state["analysis"]["funding_routes"] = [
+            dict(sample, qty=380, unwind_pct=-.31, credit_pct=.108, budget_pct=-.252),
+            dict(sample, pair="TNSRUSDT", priced=0, reason="book_skew")]
+        report = results.render(self.state, t)
+        live, detail = report.split("### Какие пары проверены перед фандингом")
+        self.assertNotIn("HANAUSDT", live)
+        self.assertIn("HANAUSDT | binance → kucoin | 3 / 8", detail)
+        self.assertIn("0.135000 | 380 | -0.310000 | +0.108000 | -0.252000", detail)
+        self.assertIn("— | — | — | — | время стаканов расходится", detail)
+
     def test_discovery_is_separate_from_book_coverage_and_real_fills(self):
         state = self.state
         t = state["as_of_ms"]

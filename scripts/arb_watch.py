@@ -493,6 +493,7 @@ class Analysis:
         self.counters = Counter()
         self.pairs = Counter()
         self.profile_routes = {}
+        self.funding_routes = OrderedDict()
         self.nearest = {}
         self.execution = {}
         self.depth_examples = {}
@@ -519,6 +520,37 @@ class Analysis:
         if spread > stats["peak_spread_pct"] or (
                 spread == stats["peak_spread_pct"] and now < stats["peak_ms"]):
             stats.update(peak_spread_pct=spread, peak_ms=now)
+
+    def record_funding_check(self, sp, reason, now, audit):
+        """Summarize one synchronized settlement without reading the books twice."""
+        key = audit["settlement_ms"], sp["pair"], sp["direction"]
+        route = self.funding_routes.get(key)
+        if route is None:
+            route = self.funding_routes[key] = dict(count=0, priced=0, reasons=Counter())
+            if len(self.funding_routes) > 256:
+                self.funding_routes.popitem(last=False)
+        else:
+            self.funding_routes.move_to_end(key)
+        route["count"] += 1
+        route["priced"] += int("budget_pct" in audit)
+        route["reasons"][reason] += 1
+        # Keep all costs and the verdict from the SAME observation. Fall
+        # back to the largest rate gap only when no VWAP could be priced.
+        rank = (audit.get("budget_pct", -math.inf), audit["edge_pct"], -now)
+        if "rank" not in route or rank > route["rank"]:
+            route.update(rank=rank, best=dict(audit, recorded_ms=now, reason=reason))
+
+    def funding_examples(self):
+        def priority(item):
+            (settlement, _, _), stats = item
+            return settlement, stats["rank"]
+
+        examples = []
+        for (_, pair, direction), stats in nlargest(12, self.funding_routes.items(), key=priority):
+            examples.append(dict(stats["best"], pair=pair, direction=direction,
+                                 count=stats["count"], priced=stats["priced"],
+                                 reasons=dict(stats["reasons"])))
+        return examples
 
     def research(self, row, config):
         """Compare two price caps with and without the unwind confirmation.
@@ -671,6 +703,7 @@ class Analysis:
             self.discovery_l1 = DiscoveryL1()
             self.pairs.clear()
             self.profile_routes.clear()
+            self.funding_routes.clear()
             self.nearest.clear()
             self.execution.clear()
             self.depth_examples.clear()
@@ -707,8 +740,11 @@ class Analysis:
             self.research(row, config)
         funded = None
         if regular and row.get("funding_a") and row.get("funding_b"):
-            funded, why = replay.evaluate_funding(row, config)
+            audit = {}
+            funded, why = replay.evaluate_funding(row, config, funding_audit=audit)
             self.counters["funding/" + why] += 1
+            if "settlement_ms" in audit and row.get("nomination_ms") is None:
+                self.record_funding_check(sp, why, now, audit)
         if (not config["min_entry_spread"] <= sp["spread"] <= config["max_entry_spread"]
                 or min(sp["volA"], sp["volB"]) < config["min_volume_usd"]):
             if self.forward.pending:
@@ -758,6 +794,7 @@ class Analysis:
         routes = nlargest(16, self.profile_routes.items(), key=lambda item: item[1]["count"])
         return dict(build=self.last_build, counts=dict(self.counters),
                     discovery_l1=self.discovery_l1.snapshot(),
+                    funding_routes=self.funding_examples(),
                     lot_trials=list(self.lot_trials.values()),
                     nearest=sorted(self.nearest.values(), key=lambda p: -p["delta_pct"])[:6],
                     depth_examples=sorted(self.depth_examples.values(), key=lambda p: -p["delta_pct"]),

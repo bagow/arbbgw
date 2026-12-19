@@ -341,8 +341,8 @@ def evaluate_minimum_lot(sample, profile):
     return _price_candidate(sample, profile, minimum_lot=True)
 
 
-def evaluate_funding(sample, profile):
-    """Screen a capture at a single instant using only fresh cached schedules."""
+def evaluate_funding(sample, profile, *, funding_audit=None):
+    """Screen a capture and optionally record its qualified edge and VWAP budget."""
     info_a, info_b = sample.get("funding_a"), sample.get("funding_b")
     if not isinstance(info_a, dict) or not isinstance(info_b, dict):
         return None, "funding_unavailable"
@@ -367,7 +367,12 @@ def evaluate_funding(sample, profile):
     edge = (rate_a - rate_b if short_a else rate_b - rate_a) * 100
     if edge < FUNDING_WATCH_EDGE_PCT:
         return None, "funding_edge"
-    event, reason = _price_candidate(sample, profile, funding_rates=(rate_a, rate_b))
+    if funding_audit is not None:
+        a, b = spread.get("exchangeA"), spread.get("exchangeB")
+        if {a, b} == {"binance", "kucoin"} and spread.get("direction") in (f"{a}>{b}", f"{b}>{a}"):
+            funding_audit.update(settlement_ms=settlement, edge_pct=edge)
+    event, reason = _price_candidate(sample, profile, funding_rates=(rate_a, rate_b),
+                                     funding_audit=funding_audit)
     if event is not None:
         event["settlement_ms"] = settlement
     return event, reason
@@ -379,7 +384,7 @@ def diagnose_nomination_sample(sample, profile, bypass_volume=False):
 
 
 def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, funding_rates=None,
-                     minimum_lot=False):
+                     minimum_lot=False, funding_audit=None):
     spread = sample.get("spread") or {}
     exchange_a, exchange_b = spread.get("exchangeA"), spread.get("exchangeB")
     if {exchange_a, exchange_b} != {"binance", "kucoin"}:
@@ -532,7 +537,7 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
             short_a, price_a, price_b, unwind_a[level], unwind_b[level], quantity, fee_a, fee_b
         )
 
-    def capture_budget(price_a, price_b, net_a):
+    def capture_budget(price_a, price_b, net_a, *, audit=None):
         # Match FundingTerms::at for each VWAP and rounded IOC pair. Normalize
         # the two payments and liquidation to the larger entry notional.
         rate_a, rate_b = funding_rates
@@ -544,12 +549,17 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
         credit = min(cap, projected) * FUNDING_HAIRCUT
         if not math.isfinite(credit) or credit <= 0 or net_a is None:
             return None
-        return net_a * (price_a / larger) + credit - FUNDING_MIN_PROFIT_PCT
+        unwind = net_a * (price_a / larger)
+        remaining = unwind + credit - FUNDING_MIN_PROFIT_PCT
+        if audit is not None and math.isfinite(remaining):
+            audit.update(qty=quantity, unwind_pct=unwind, credit_pct=credit, budget_pct=remaining)
+        return remaining
 
     initial_net = liquidation_net(pa, pb, "vwap")
     initial_stop_net = liquidation_net(pa, pb, "worst")
     if funding:
-        budget = capture_budget(pa, pb, initial_net)
+        # Only the initial VWAP belongs in the audit, even if later IOC limits fail.
+        budget = capture_budget(pa, pb, initial_net, audit=funding_audit)
         if budget is None:
             return None, "funding_liquidation_budget"
         required = None

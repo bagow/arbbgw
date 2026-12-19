@@ -204,6 +204,47 @@ class MonitorTests(unittest.TestCase):
                      dict(clean=False), dict(net_usdt=float("nan")), dict(wins=5)):
             self.assertFalse(watch.target_met({**base, **args}))
 
+    def test_funding_route_keeps_one_complete_quote_below_ema_threshold(self):
+        f = fixtures.ReplayParityTests()
+        f.setUp()
+        f.funding_snapshot()
+        cfg = dict(f.profile, enabled=True, disabled_exchanges=[])
+        a = watch.Analysis()
+        row = dict(f.sample, capture_reason="discovery")
+        row["funding_b"]["rate"] = -0.0065
+        a.sample(row, cfg)
+        best, = a.snapshot()["funding_routes"]
+        self.assertEqual(best["reason"], "funding_liquidation_budget")
+        self.assertEqual(best["priced"], 1)
+        self.assertLess(best["budget_pct"], 0)
+        self.assertAlmostEqual(best["budget_pct"], best["unwind_pct"] + best["credit_pct"]
+                               - watch.replay.FUNDING_MIN_PROFIT_PCT)
+        stale = self.next_books(row)
+        stale["funding_b"]["rate"] = -0.01
+        stale["book_a"]["received_ms"] -= 1_000
+        a.sample(stale, cfg)
+        a.sample(dict(row, capture_reason="unstable_l1_nomination"), cfg)
+        route, = a.snapshot()["funding_routes"]
+        self.assertEqual(route, dict(best, count=2, reasons={"funding_liquidation_budget": 1,
+                                                           "book_freshness": 1}))
+        self.assertEqual(best["reasons"], {"funding_liquidation_budget": 1})
+        self.assertFalse(a.forward.open)
+        self.assertEqual(a.counters["funding/eligible"], 0)
+        a.sample(dict(row, build_sha="new", funding_b=None), cfg)
+        self.assertEqual(a.snapshot()["funding_routes"], [])
+
+    def test_funding_examples_bound_memory_and_separate_settlements(self):
+        a = watch.Analysis()
+        sp = dict(pair="TESTUSDT", direction="binance>kucoin")
+        for n in range(300):
+            a.record_funding_check(sp, "book_skew", n, dict(settlement_ms=n+100_000, edge_pct=.31))
+        self.assertEqual(len(a.funding_routes), 256)
+        report = json.loads(json.dumps(a.snapshot(), allow_nan=False))
+        self.assertEqual([x["settlement_ms"] for x in report["funding_routes"]],
+                         list(range(100_299, 100_287, -1)))
+        self.assertNotIn("budget_pct", report["funding_routes"][0])
+        self.assertEqual(report["funding_routes"][0]["priced"], 0)
+
     def test_trial_flags_insufficient_fee_lifetime_without_rejecting_or_repricing(self):
         row = self.next_books(self.samples[0], 4_000_000)
         now = row["recorded_ms"]
