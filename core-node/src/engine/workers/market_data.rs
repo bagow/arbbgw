@@ -4,6 +4,30 @@ use tracing::info;
 use serde_json::Value;
 use std::time::Duration;
 
+fn update_kucoin_contract(ctx: &crate::state::EngineContext, contract: &Value, now_ms: i64) {
+    let Some(pair) = contract["symbol"]
+        .as_str()
+        .and_then(crate::engine::utils::kucoin_usdt_pair)
+    else {
+        return;
+    };
+    let key = crate::engine::utils::exchange_pair_key("kucoin", &pair);
+    let Ok(spec) = crate::engine::specification::Specification::parse("kucoin", contract, now_ms)
+    else {
+        // Block new entries but keep the last valid units for owned positions.
+        ctx.specifications.remove(&key);
+        return;
+    };
+    // KuCoin Specification accepts only lotSize == 1, so quantity_step is
+    // exactly the base quantity per contract required by the order adapter.
+    ctx.multipliers.insert(key.clone(), spec.quantity_step);
+    ctx.tick_sizes.insert(key.clone(), spec.price_tick);
+    if let Some(lt) = contract["firstOpenDate"].as_i64() {
+        ctx.launch_times.insert(key.clone(), lt / 1000);
+    }
+    ctx.specifications.insert(key, spec);
+}
+
 pub fn start_multiplier_fetcher(
     http: Client,
     e_ctx: Arc<crate::state::EngineContext>,
@@ -108,35 +132,9 @@ pub fn start_multiplier_fetcher(
                 {
                     if let Ok(json) = resp.json::<Value>().await {
                         if let Some(arr) = json["data"].as_array() {
-                            let map = &e_ctx.multipliers;
-                            let lmap = &e_ctx.launch_times;
-                            let tmap = &e_ctx.tick_sizes;
+                            let now = crate::engine::utils::now_ms();
                             for c in arr {
-                                if let Some(name) = c["symbol"].as_str() {
-                                    let mut std_name =
-                                        name.replace("USDTM", "USDT").replace("USDM", "USDT");
-                                    if std_name == "XBTUSDT" {
-                                        std_name = "BTCUSDT".to_string();
-                                    }
-                                    let full_name = format!("kucoin:{}", std_name);
-
-                                    match crate::engine::specification::Specification::parse("kucoin", c, crate::engine::utils::now_ms()) {
-                                        Ok(spec) => {e_ctx.specifications.insert(full_name.clone(), spec);},
-                                        Err(_) => {e_ctx.specifications.remove(&full_name);},
-                                    }
-                                    if let Some(mult) = c["multiplier"].as_f64() {
-                                        map.insert(full_name.clone(), mult);
-                                    }
-                                    // KuCoin: tickSize is the price increment
-                                    if let Some(tick) = c["tickSize"].as_f64() {
-                                        if tick > 0.0 {
-                                            tmap.insert(full_name.clone(), tick);
-                                        }
-                                    }
-                                    if let Some(lt) = c["firstOpenDate"].as_i64() {
-                                        lmap.insert(full_name, lt / 1000);
-                                    }
-                                }
+                                update_kucoin_contract(&e_ctx, c, now);
                             }
                         }
                     }
@@ -866,4 +864,51 @@ pub fn start_multiplier_fetcher(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn linear(symbol: &str) -> Value {
+        json!({
+            "symbol":symbol, "status":"Open", "isInverse":false, "settleCurrency":"USDT",
+            "supportCross":true, "lotSize":1, "multiplier":"0.001", "tickSize":"0.1",
+            "maxOrderQty":1000000, "firstOpenDate":123000
+        })
+    }
+
+    #[test]
+    fn inverse_contracts_cannot_revoke_or_reprice_linear_contracts() {
+        let ctx = crate::state::EngineContext::default();
+        for (base, pair) in [("XBT", "BTCUSDT"), ("ETH", "ETHUSDT"), ("AIXBT", "AIXBTUSDT")] {
+            update_kucoin_contract(&ctx, &linear(&format!("{base}USDTM")), 1000);
+            let inverse = json!({
+                "symbol":format!("{base}USDM"), "isInverse":true, "multiplier":-1,
+                "tickSize":5, "firstOpenDate":456000
+            });
+            update_kucoin_contract(&ctx, &inverse, 2000);
+            let key = format!("kucoin:{pair}");
+            assert_eq!(ctx.specifications.get(&key).unwrap().fetched_ms, 1000);
+            assert_eq!(*ctx.multipliers.get(&key).unwrap(), 0.001);
+            assert_eq!(*ctx.tick_sizes.get(&key).unwrap(), 0.1);
+            assert_eq!(*ctx.launch_times.get(&key).unwrap(), 123);
+        }
+    }
+
+    #[test]
+    fn invalid_linear_spec_blocks_entry_and_keeps_last_valid_units() {
+        let ctx = crate::state::EngineContext::default();
+        let mut contract = linear("ETHUSDTM");
+        update_kucoin_contract(&ctx, &contract, 1000);
+        contract["lotSize"] = json!(2);
+        contract["multiplier"] = json!(0.02);
+        contract["tickSize"] = json!(5);
+        update_kucoin_contract(&ctx, &contract, 2000);
+        let key = "kucoin:ETHUSDT";
+        assert!(!ctx.specifications.contains_key(key));
+        assert_eq!(*ctx.multipliers.get(key).unwrap(), 0.001);
+        assert_eq!(*ctx.tick_sizes.get(key).unwrap(), 0.1);
+    }
 }

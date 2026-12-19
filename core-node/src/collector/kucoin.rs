@@ -16,6 +16,7 @@ use tokio_tungstenite::{
 };
 use tracing::{info, warn};
 
+use crate::engine::utils::kucoin_usdt_pair;
 use crate::state::{L2OrderbookMap, L2Snapshot, PriceMap, TickerData, UpdateSignal};
 
 // Shared by Classic L1/depth, Pro depth and REST prewarm. A per-connection
@@ -176,14 +177,16 @@ fn parse_contract_universe(
         let Some(symbol) = contract["symbol"].as_str() else {
             continue;
         };
-        if !symbol.ends_with("USDTM") {
+        let Some(normalized) = kucoin_usdt_pair(symbol) else {
+            continue;
+        };
+        if contract["isInverse"].as_bool() == Some(true)
+            || contract["settleCurrency"].as_str().is_some_and(|s| s != "USDT")
+        {
             continue;
         }
-        let normalized = symbol
-            .replace("XBTUSDTM", "BTCUSDT")
-            .replace("USDTM", "USDT");
-        // Never turn a missing or string-valued contract size into one base
-        // unit. That can overstate available depth by orders of magnitude.
+        // Depth reports contracts. Keep pricing owned positions even if the
+        // contract temporarily fails entry rules such as supportCross.
         let Some(multiplier) = number(&contract["multiplier"]).filter(|m| *m > 0.0) else {
             continue;
         };
@@ -1206,6 +1209,21 @@ mod tests {
         assert!(is_classic_depth_baseline("XBTUSDTM"));
         assert!(!is_classic_depth_baseline("ETHUSDTM"));
         assert_eq!(681usize.div_ceil(CLASSIC_SYMBOLS_PER_SHARD), 5);
+    }
+
+    #[test]
+    fn discovery_keeps_aixbt_separate_from_xbt_and_inverse_contracts() {
+        let prices = PriceMap::default();
+        let payload = json!({"data":[
+            {"symbol":"AIXBTUSDTM","multiplier":"10","turnoverOf24h":1805390.5318,"supportCross":false},
+            {"symbol":"XBTUSDTM","multiplier":0.001},
+            {"symbol":"XBTUSDM","multiplier":1},
+            {"symbol":"OTHERUSDTM","multiplier":1,"isInverse":true}
+        ]});
+        let universe = parse_contract_universe(&payload, &prices).unwrap();
+        assert_eq!(universe.symbols, vec!["AIXBTUSDTM", "XBTUSDTM"]);
+        assert_eq!(universe.symbol_map["AIXBTUSDTM"], ("AIXBTUSDT".to_string(), 10.0));
+        assert_eq!(prices.get("kucoin").unwrap()["AIXBTUSDT"].vol, 1805390.5318);
     }
 
     #[test]

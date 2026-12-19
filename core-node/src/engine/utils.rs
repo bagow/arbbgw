@@ -62,6 +62,21 @@ pub fn blocked_until_active(marker: i64, now: i64) -> bool {
     marker > 0 && marker > now
 }
 
+/// Decode the exchange's exact linear futures symbol without folding distinct bases.
+pub(crate) fn kucoin_usdt_pair(raw: &str) -> Option<String> {
+    match raw.strip_suffix("USDTM")? {
+        // BTCUSDT orders always go to XBTUSDTM. Never alias a second contract to it.
+        "" | "BTC" => None,
+        "XBT" => Some("BTCUSDT".into()),
+        // Generic account matching strips delimiters and uppercases input.
+        // Do not turn a noncanonical wire ID into another managed position.
+        base if base.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) => {
+            Some(format!("{base}USDT"))
+        }
+        _ => None,
+    }
+}
+
 /// Normalize exchange-specific symbol format to canonical form (e.g. "BTCUSDT").
 pub fn normalize_symbol(sym: &str) -> String {
     let mut s = sym.to_uppercase();
@@ -168,6 +183,23 @@ pub fn record_ws_connected(exchange: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kucoin_pairs_only_map_the_exact_xbt_contract() {
+        for (raw, pair) in [
+            ("XBTUSDTM", "BTCUSDT"),
+            ("AIXBTUSDTM", "AIXBTUSDT"),
+            ("1000BONKUSDTM", "1000BONKUSDT"),
+            ("AUSDTMBUSDTM", "AUSDTMBUSDT"),
+        ] {
+            assert_eq!(kucoin_usdt_pair(raw).as_deref(), Some(pair));
+        }
+        for raw in [
+            "USDTM", "BTCUSDTM", "ETHUSDM", "XBTUSDM", "AIXBTUSDT", "A_B-USDTM", "xbtUSDTM",
+        ] {
+            assert_eq!(kucoin_usdt_pair(raw), None);
+        }
+    }
 
     #[test]
     fn normalize_symbol_strips_separators_and_case() {

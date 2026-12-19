@@ -490,46 +490,80 @@ impl ExchangeConnector for KucoinConnector {
         if code != "200000" {
             return Err(format!("Kucoin API returned error: {}", v));
         }
-        let mut positions = Vec::new();
-        {
-            let arr = v["data"].as_array().ok_or("Malformed KuCoin positions")?;
-            for p in arr {
-                let qty = crate::engine::orders::number(p, "currentQty")?;
-                if qty.abs() < 1e-12 {
-                    continue;
-                }
-                let raw_sym = p["symbol"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Missing KuCoin position symbol")?;
-                let mut std_sym = raw_sym.replace("USDTM", "USDT").replace("USDM", "USDT");
-                if std_sym == "XBTUSDT" {
-                    std_sym = "BTCUSDT".to_string();
-                }
-                let realized = p["realisedPnl"]
-                    .as_f64()
-                    .or_else(|| p["realisedPnl"].as_str().and_then(|s| s.parse().ok()))
-                    .unwrap_or(0.0);
-                positions.push(PositionInfo {
-                    symbol: std_sym,
-                    size: qty,
-                    entry_price: p["avgEntryPrice"]
-                        .as_f64()
-                        .or_else(|| p["avgEntryPrice"].as_str().and_then(|s| s.parse().ok()))
-                        .unwrap_or(0.0),
-                    unrealized_pnl: p["unrealisedPnl"]
-                        .as_f64()
-                        .or_else(|| p["unrealisedPnl"].as_str().and_then(|s| s.parse().ok()))
-                        .unwrap_or(0.0),
-                    realized_pnl: realized,
-                    accumulated_fee: 0.0,
-                    accumulated_funding: 0.0,
-                });
-            }
-        }
-        Ok(positions)
+        parse_kucoin_positions(&v)
     }
+}
 
+fn parse_kucoin_positions(v: &Value) -> Result<Vec<PositionInfo>, String> {
+    let mut positions = Vec::new();
+    let arr = v["data"].as_array().ok_or("Malformed KuCoin positions")?;
+    for p in arr {
+        let qty = crate::engine::orders::number(p, "currentQty")?;
+        if qty.abs() < 1e-12 {
+            continue;
+        }
+        let raw_sym = p["symbol"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("Missing KuCoin position symbol")?;
+        // An inverse contract has different units. Keep unsupported positions
+        // visible to the unowned-position check without letting symbols_match
+        // alias them to a USDT leg after generic symbol normalization.
+        let std_sym = crate::engine::utils::kucoin_usdt_pair(raw_sym)
+            .unwrap_or_else(|| format!("kucoin:{raw_sym}"));
+        let realized = p["realisedPnl"]
+            .as_f64()
+            .or_else(|| p["realisedPnl"].as_str().and_then(|s| s.parse().ok()))
+            .unwrap_or(0.0);
+        positions.push(PositionInfo {
+            symbol: std_sym,
+            size: qty,
+            entry_price: p["avgEntryPrice"]
+                .as_f64()
+                .or_else(|| p["avgEntryPrice"].as_str().and_then(|s| s.parse().ok()))
+                .unwrap_or(0.0),
+            unrealized_pnl: p["unrealisedPnl"]
+                .as_f64()
+                .or_else(|| p["unrealisedPnl"].as_str().and_then(|s| s.parse().ok()))
+                .unwrap_or(0.0),
+            realized_pnl: realized,
+            accumulated_fee: 0.0,
+            accumulated_funding: 0.0,
+        });
+    }
+    Ok(positions)
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+    use crate::engine::utils::symbols_match;
+
+    #[test]
+    fn inverse_positions_remain_visible_and_never_offset_managed_usdt_contracts() {
+        let v = json!({"data": [
+            {"symbol":"ETHUSDTM","currentQty":2},
+            {"symbol":"ETHUSDM","currentQty":-2},
+            {"symbol":"XBTUSDM","currentQty":"1"},
+            {"symbol":"XBTUSDTM","currentQty":"-1"},
+            {"symbol":"AIXBTUSDTM","currentQty":"3"},
+            {"symbol":"ET-HUSDTM","currentQty":12},
+            {"symbol":"SOLUSDM","currentQty":0}
+        ]});
+        let positions = parse_kucoin_positions(&v).unwrap();
+        assert_eq!(positions.len(), 6);
+        let size = |pair: &str| positions.iter()
+            .filter(|p| symbols_match(&p.symbol, pair))
+            .map(|p| p.size)
+            .sum::<f64>();
+        assert_eq!(size("ETHUSDT"), 2.0);
+        assert_eq!(size("BTCUSDT"), -1.0);
+        assert_eq!(size("AIXBTUSDT"), 3.0);
+        assert_eq!(size("AIBTCUSDT"), 0.0);
+        assert_eq!(positions[1].symbol, "kucoin:ETHUSDM");
+        assert_eq!(positions[2].symbol, "kucoin:XBTUSDM");
+        assert!(parse_kucoin_positions(&json!({"data":[{"currentQty":1}]})).is_err());
+    }
 }
 
 pub(crate) fn managed_kucoin_symbol(pair: &str) -> String {
