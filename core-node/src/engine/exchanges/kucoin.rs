@@ -224,6 +224,7 @@ impl ExchangeConnector for KucoinConnector {
         _http: &Client,
         keys: &ExchangeKeys,
         r: &crate::engine::orders::OrderRequest,
+        entry_since: Option<std::time::Instant>,
     ) -> Result<crate::engine::orders::OrderObservation, String> {
         r.validate()?;
         super::ws_kucoin_private::ensure_private_ws(
@@ -244,14 +245,21 @@ impl ExchangeConnector for KucoinConnector {
             ));
             body["timeInForce"] = json!("IOC");
         }
-        let v = super::ws_kucoin_order::send_order(
+        let v = match super::ws_kucoin_order::send_order(
             &keys.kucoin_key,
             &keys.kucoin_secret,
             &keys.kucoin_passphrase,
             body,
             2000,
-        )
-        .await?;
+            entry_since,
+        ).await {
+            Ok(response) => response,
+            Err(super::ws_queue::Failure::NotSent(reason)) if entry_since.is_some() => {
+                tracing::warn!("[kucoin_order_ws] local entry rejection before write: {reason}");
+                return Ok(crate::engine::orders::OrderObservation::rejected());
+            }
+            Err(error) => return Err(format!("KuCoin submit: {error}")),
+        };
         if v["code"].as_str() != Some("200000") {
             if matches!(
                 v["code"].as_str(),

@@ -95,6 +95,7 @@ impl ExchangeConnector for GateConnector {
         _http: &Client,
         keys: &ExchangeKeys,
         r: &crate::engine::orders::OrderRequest,
+        _entry_since: Option<std::time::Instant>,
     ) -> Result<crate::engine::orders::OrderObservation, String> {
         r.validate()?;
         let size = r.quantity / r.multiplier;

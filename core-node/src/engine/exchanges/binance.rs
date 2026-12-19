@@ -312,7 +312,7 @@ pub async fn fetch_public_depth_snapshot_ws(
             "symbol": crate::engine::utils::normalize_symbol(pair),
             "limit": 5,
         }
-    }))
+    }), None)
     .await
     .map_err(|error| format!("Binance public WS depth request failed: {error}"))?;
     parse_public_depth_ws_response(&response, now_ms() as i64)
@@ -394,10 +394,15 @@ async fn execute_binance_order(
     _http: &Client,
     keys: &ExchangeKeys,
     params: &serde_json::Map<String, Value>,
-    _api_timeout_ms: u64,
-    managed: bool,
+    entry_since: Option<std::time::Instant>,
 ) -> Result<Value, String> {
-    check_ip_ban()?;
+    if let Err(error) = check_ip_ban() {
+        if entry_since.is_some() {
+            tracing::warn!("[binance_ws] local entry rejection before write: {error}");
+            return Ok(json!({"managed_rejection":true}));
+        }
+        return Err(error);
+    }
     use crate::engine::exchanges::ws_trader::send_ws_request;
 
     // 1. Build signature for WS (must include apiKey)
@@ -430,7 +435,7 @@ async fn execute_binance_order(
         "params": ws_params
     });
 
-    match send_ws_request(ws_req).await {
+    match send_ws_request(ws_req, entry_since).await {
         Ok(v_ws) => {
             if let Some(status) = v_ws.get("status") {
                 if status.as_i64() == Some(200) {
@@ -441,28 +446,26 @@ async fn execute_binance_order(
             }
             if let Some(err) = v_ws.get("error") {
                 detect_ban_from_response(err);
-                if managed
-                    && matches!(
-                        err["code"].as_i64(),
-                        Some(
-                            -1021
-                                | -1022
-                                | -1100
-                                | -1102
-                                | -1111
-                                | -1121
-                                | -2010
-                                | -2019
-                                | -2022
-                                | -4003
-                                | -4004
-                                | -4005
-                                | -4014
-                                | -4023
-                                | -4164
-                        )
+                if matches!(
+                    err["code"].as_i64(),
+                    Some(
+                        -1021
+                            | -1022
+                            | -1100
+                            | -1102
+                            | -1111
+                            | -1121
+                            | -2010
+                            | -2019
+                            | -2022
+                            | -4003
+                            | -4004
+                            | -4005
+                            | -4014
+                            | -4023
+                            | -4164
                     )
-                {
+                ) {
                     return Ok(json!({"managed_rejection":true}));
                 }
                 tracing::error!("[binance_ws] order error: {}", err);
@@ -473,7 +476,11 @@ async fn execute_binance_order(
             }
             Ok(v_ws.get("result").cloned().unwrap_or(v_ws))
         }
-        Err(e) => Err(format!("Binance submit outcome UNKNOWN: {}", e)),
+        Err(super::ws_queue::Failure::NotSent(reason)) if entry_since.is_some() => {
+            tracing::warn!("[binance_ws] local entry rejection before write: {reason}");
+            Ok(json!({"managed_rejection":true}))
+        }
+        Err(e) => Err(format!("Binance submit: {e}")),
     }
 }
 
@@ -581,6 +588,7 @@ impl ExchangeConnector for BinanceConnector {
         http: &Client,
         keys: &ExchangeKeys,
         r: &crate::engine::orders::OrderRequest,
+        entry_since: Option<std::time::Instant>,
     ) -> Result<crate::engine::orders::OrderObservation, String> {
         r.validate()?;
         let mut p=json!({"symbol":r.pair,"side":if r.is_buy{"BUY"}else{"SELL"},"quantity":format_binance_qty(r.quantity,r.multiplier),"newClientOrderId":r.client_id,"timestamp":now_ms(),"newOrderRespType":"RESULT","type":if r.limit_price>0.0{"LIMIT"}else{"MARKET"}}).as_object().unwrap().clone();
@@ -597,7 +605,7 @@ impl ExchangeConnector for BinanceConnector {
             );
             p.insert("timeInForce".into(), json!("IOC"));
         }
-        let v = execute_binance_order(http, keys, &p, 2000, true).await?;
+        let v = execute_binance_order(http, keys, &p, entry_since).await?;
         if v["managed_rejection"].as_bool() == Some(true) {
             return Ok(crate::engine::orders::OrderObservation::rejected());
         }

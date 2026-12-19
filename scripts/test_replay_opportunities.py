@@ -95,6 +95,20 @@ class ReplayOpportunityTests(unittest.TestCase):
         self.assertIsNone(replay.quote([[10.0, 1.0]], 2.0, True))
         self.assertIsNone(replay.quote([[11.0, 1.0], [10.0, 1.0]], 2.0, True))
 
+    def test_reserve_requires_notional_and_coin_coverage_on_sorted_levels(self):
+        bids = [[0.008267, 730], [0.008266, 2899], [0.008265, 1]]
+        self.assertAlmostEqual(sum(p * q for p, q in bids[:2]), 29.998044)
+        self.assertFalse(replay.covers_reserve(bids[:2], False, 0.008267, 30))
+        self.assertTrue(replay.covers_reserve(bids, False, 0.008267, 30))
+        self.assertTrue(replay.covers_reserve([[10, 1], [8, 2.5]], False, 10, 30))
+        asks = [[10, 1], [20, 1], [21, 1]]
+        self.assertFalse(replay.covers_reserve(asks[:2], True, 10, 30))
+        self.assertTrue(replay.covers_reserve(asks, True, 10, 30))
+        for bad in ([11, 3], [0, 3], [float("nan"), 3], [9, -1], [9, float("inf")], [9, 1e308]):
+            with self.subTest(bad=bad):
+                self.assertFalse(replay.covers_reserve([[10, 1], bad, [8, 5]], False, 10, 30))
+        self.assertFalse(replay.covers_reserve([[10, 1], [9, 3]], True, 10, 30))
+
     def test_common_grid_matches_both_contract_steps(self):
         self.assertEqual(replay.common_quantity_step(100.0, 1.0), 100.0)
         self.assertEqual(replay.common_quantity_step(0.01, 0.001), 0.01)
@@ -762,8 +776,9 @@ class ReplayParityTests(unittest.TestCase):
         self.assertEqual(replay.simulate_exit([self.sample], entry, self.profile)["outcome"], "TP")
 
     def test_rounded_ioc_prices_must_preserve_the_entry_budget_and_stop(self):
-        self.sample["book_a"]["bids"] = [[101.10, 0.99], [100.40, 0.01]]
-        self.sample["book_b"]["asks"] = [[100, 0.99], [100.30, 0.01]]
+        # Extra depth beyond the one-coin fill covers the 101.10 USDT reserve.
+        self.sample["book_a"]["bids"] = [[101.10, 0.99], [100.40, 0.01], [100.39, 1]]
+        self.sample["book_b"]["asks"] = [[100, 0.99], [100.30, 0.01], [100.31, 1]]
         self.profile.update(min_entry_spread=1.0, hard_stop_percent=2.0)
         self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "ioc_entry_budget")
         diagnostic, _ = replay.diagnose_nomination_sample(self.sample, self.profile)
@@ -782,7 +797,7 @@ class ReplayParityTests(unittest.TestCase):
         self.assertAlmostEqual(event["ioc_limit_b"], 100.02)
         self.assertEqual(event["ioc_movement_pct"], 0.025)
         # A VWAP above the minimum cannot rescue a last level below it.
-        self.sample["book_a"]["bids"] = [[101.10, 0.99], [101.07, 0.01]]
+        self.sample["book_a"]["bids"] = [[101.10, 0.99], [101.07, 0.01], [101.06, 1]]
         self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "ioc_specification_a")
 
     def test_tighter_caps_preserve_the_spread_in_both_directions(self):
@@ -844,6 +859,37 @@ class ReplayParityTests(unittest.TestCase):
         self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "l1_deviation")
         self.profile["k_sigma"] = 1
         self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "eligible")
+
+    def test_each_opening_side_uses_its_own_price_for_the_reserve(self):
+        self.profile.update(notional_usdt=6, min_depth_percent=500, min_entry_spread=1,
+                            min_structural_deviation=0.35, hard_stop_percent=0.4)
+        for short_a in (True, False):
+            with self.subTest(short_a=short_a):
+                high, low = ("a", "b") if short_a else ("b", "a")
+                s = self.sample["spread"]
+                s.update(direction="binance>kucoin" if short_a else "kucoin>binance",
+                         spread=1.29886, structural_spread=0.54)
+                self.sample["spec_a"].update(quantity_step=1, price_tick=0.000001, max_quantity=5000)
+                self.sample["spec_b"].update(quantity_step=10, price_tick=0.000001, max_quantity=5000)
+                sell, buy = self.sample["book_" + high], self.sample["book_" + low]
+                sell.update(bids=[[0.008267, 3660]], asks=[[0.008268, 740]])
+                buy.update(bids=[[0.008160, 740]], asks=[[0.008161, 5000]])
+                for leg in ("a", "b"):
+                    s["bid" + leg.upper()] = self.sample["book_" + leg]["bids"][0][0]
+                    s["ask" + leg.upper()] = self.sample["book_" + leg]["asks"][0][0]
+
+                # The higher venue has 30.25722 USDT. The lower venue's
+                # 3676.02-coin requirement would incorrectly veto its 3660.
+                result, reason = replay.evaluate(self.sample, self.profile)
+                self.assertEqual(reason, "eligible")
+                self.assertEqual(result["quantity"], 730 if short_a else 740)
+                sell["bids"] = [[0.008267, 730], [0.008266, 2899]]
+                self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "reserve_depth")
+                sell["bids"] = [[0.008267, 3660]]
+                buy["asks"] = [[0.008161, 740], [0.010000, 2920]]
+                self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "reserve_depth")
+                self.assertEqual(replay.evaluate(self.sample, dict(self.profile, min_depth_percent=0))[1],
+                                 "eligible")
 
     def test_ema_funding_blackout_and_deadline(self):
         self.sample["funding_a"] = {"rate": 0.0, "next_ts": 700_000}

@@ -830,13 +830,14 @@ trait OrderTransport: Send + Sync {
 }
 struct ConnectorTransport<'a> {
     connector: &'a dyn super::exchanges::traits::ExchangeConnector,
+    entry_since: Option<std::time::Instant>,
     http: &'a Client,
     keys: &'a ExchangeKeys,
 }
 #[async_trait::async_trait]
 impl OrderTransport for ConnectorTransport<'_> {
     async fn submit(&self, r: &OrderRequest) -> Result<OrderObservation, String> {
-        self.connector.submit_managed(self.http, self.keys, r).await
+        self.connector.submit_managed(self.http, self.keys, r, self.entry_since).await
     }
 }
 async fn dispatch_exit_batch<'a, F, Fut>(
@@ -879,13 +880,16 @@ async fn dispatch_prepared(
     o: &JournalOrder,
     http: &Client,
     keys: &ExchangeKeys,
+    entry_since: Option<std::time::Instant>,
 ) -> anyhow::Result<OrderObservation> {
+    anyhow::ensure!(o.request.reduce_only == entry_since.is_none(), "Invalid entry clock");
     let conn = get_connector(&o.exchange).ok_or_else(|| anyhow::anyhow!("Unknown connector"))?;
     dispatch_using(
         j,
         o,
         &ConnectorTransport {
             connector: conn.as_ref(),
+            entry_since,
             http,
             keys,
         },
@@ -1339,10 +1343,12 @@ async fn enter(
             move |signal, profile| commit_check::validate(
                 &check_ctx, &check_prices, signal, profile, prepared,
             ),
-            move |id| claim(&owner_ctx, id),
+            // The same monotonic clock covers the commit, scheduling and both
+            // socket queues. It is never reconstructed for a recovered trade.
+            move |id| claim(&owner_ctx, id).map(|owner| (owner, std::time::Instant::now())),
         ).await?;
         let reservation_us = check_started.elapsed().as_micros();
-        let guard = match reservation {
+        let (guard, entry_since) = match reservation {
             EntryReservation::Reserved(guard) => guard,
             EntryReservation::MarketChanged(reason) => {
                 record_entry_decision(ctx, reason);
@@ -1383,11 +1389,11 @@ async fn enter(
         let (fill_a, fill_b) = tokio::join!(
             async {
                 let offset_ns = entry_clock.elapsed().as_nanos();
-                (offset_ns, dispatch_prepared(j, &order_a, http, keys).await)
+                (offset_ns, dispatch_prepared(j, &order_a, http, keys, Some(entry_since)).await)
             },
             async {
                 let offset_ns = entry_clock.elapsed().as_nanos();
-                (offset_ns, dispatch_prepared(j, &order_b, http, keys).await)
+                (offset_ns, dispatch_prepared(j, &order_b, http, keys, Some(entry_since)).await)
             },
         );
         let dispatch_gap_ns = fill_a.0.abs_diff(fill_b.0);
@@ -1872,7 +1878,7 @@ async fn manage(
         close_orders.push(request(&t, leg, qty, limit, true));
     }
     dispatch_exit_batch(j, &close_orders, Some(decision), |order| {
-        dispatch_prepared(j, order, http, keys)
+        dispatch_prepared(j, order, http, keys, None)
     })
     .await?;
     let updated = j.orders(t.id).await?;

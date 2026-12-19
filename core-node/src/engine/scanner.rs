@@ -167,23 +167,6 @@ pub(super) fn exit_quotes(
     (received_a.abs_diff(received_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some((a, b))
 }
 
-/// Price the complete physical quantity against both executable books.
-/// L1 quotes are only candidate discovery; a signal must be profitable at L2
-/// VWAP in the same direction before any private REST preflight is attempted.
-fn executable_l2_spread(
-    e_ctx: &EngineContext,
-    key_a: &str,
-    key_b: &str,
-    is_a_higher: bool,
-    quantity: f64,
-    now_ms: i64,
-) -> Option<(f64, f64, f64)> {
-    let books = entry_books(e_ctx, key_a, key_b, is_a_higher, quantity, now_ms)?;
-    let (a, b) = (books.entry_a.vwap, books.entry_b.vwap);
-    let spread = books.spread_at(a, b);
-    spread.is_finite().then_some((a, b, spread))
-}
-
 /// Keep the entry and both liquidation valuations on the same book per venue.
 #[derive(Clone, Copy)]
 pub(crate) struct EntryBooks {
@@ -250,11 +233,14 @@ pub(super) fn priced_books(
             return None;
         }
         let quote = |side| super::book::quote(&book.bids, &book.asks, side, quantity);
-        // The last pre-commit check must see the reserve and the executable
-        // quantity on the same book, even if a fresh update arrives mid-check.
+        // The scanner and the final pre-commit check use this leg's own
+        // entry VWAP and the same book for its reserve.
         let entry = quote(buy)?;
         if let Some(usd) = reserve_usd {
-            super::book::quote(&book.bids, &book.asks, buy, usd / entry.vwap)?;
+            let levels = if buy { &book.asks } else { &book.bids };
+            if !super::book::covers_reserve(levels, buy, entry.vwap, usd) {
+                return None;
+            }
         }
         Some((entry, quote(!buy), book.received_ms, book.updated_ms))
     };
@@ -723,41 +709,16 @@ pub fn generate_signals(
             let contracts_a = lot.contracts_a;
             let contracts_b = lot.contracts_b;
 
-            // The configured liquidity cushion must be present cumulatively in
-            // executable L2, not merely at a possibly misleading top level.
-            if let Some(min_depth_usd) = crate::engine::scanner_common::required_depth_usd(
+            let reserve_usd = crate::engine::scanner_common::required_depth_usd(
                 profile.trade_volume,
                 profile.min_depth_percent,
-            ) {
-                let reserve_qty = min_depth_usd / entry_a;
-                if executable_l2_spread(
-                    e_ctx,
-                    &key_a,
-                    &key_b,
-                    is_a_higher,
-                    reserve_qty,
-                    now,
-                )
-                .is_none()
-                {
-                    depth_rejections += 1;
-                    if let Some(p) = &diag_prefix {
-                        tracing::info!(
-                            "{} -> cumulative L2 depth cannot cover ${:.2}",
-                            p,
-                            min_depth_usd,
-                        );
-                    }
-                    continue;
-                }
-            }
-
+            );
             let Some((books, sell_ms, buy_ms)) =
-                priced_books(e_ctx, &key_a, &key_b, is_a_higher, phys_qty, now, None)
+                priced_books(e_ctx, &key_a, &key_b, is_a_higher, phys_qty, now, reserve_usd)
             else {
                 depth_rejections += 1;
                 if let Some(p) = &diag_prefix {
-                    tracing::info!("{} -> no full-quantity executable L2 quote", p);
+                    tracing::info!("{} -> no executable L2 quote covering lot and reserve", p);
                 }
                 continue;
             };
@@ -1341,7 +1302,7 @@ mod l2_gate_tests {
             },
         );
 
-        let (sell_a, buy_b, spread) = executable_l2_spread(
+        let books = entry_books(
             &ctx,
             "binance:TESTUSDT",
             "kucoin:TESTUSDT",
@@ -1350,9 +1311,11 @@ mod l2_gate_tests {
             now,
         )
         .unwrap();
+        let (sell_a, buy_b) = (books.entry_a.vwap, books.entry_b.vwap);
+        let spread = books.spread_at(sell_a, buy_b);
         assert!(sell_a < buy_b);
         assert!(spread < 0.0, "full-depth spread must reject fake L1 edge");
-        assert!(executable_l2_spread(
+        assert!(entry_books(
             &ctx,
             "binance:TESTUSDT",
             "kucoin:TESTUSDT",
@@ -1361,6 +1324,33 @@ mod l2_gate_tests {
             now,
         )
         .is_none());
+    }
+
+    #[test]
+    fn reserve_is_priced_separately_on_each_opening_side() {
+        let ctx = EngineContext::default();
+        for (key, bids, asks) in [
+            ("low", vec![(0.008160, 730.0)], vec![(0.008161, 5000.0)]),
+            ("high", vec![(0.008267, 3660.0)], vec![(0.008268, 730.0)]),
+        ] {
+            ctx.l2_books.insert(key.into(), L2Snapshot {
+                bids, asks, updated_ms: 10_000, received_ms: 10_000,
+            });
+        }
+        for (a, b, short_a) in [("low", "high", false), ("high", "low", true)] {
+            // 3660 coins cover 30 USDT on the high venue, but not on the low one.
+            let price = |usd| priced_books(&ctx, a, b, short_a, 730.0, 10_000, usd);
+            assert!(price(Some(30.0)).is_some());
+            ctx.l2_books.get_mut("high").unwrap().bids =
+                vec![(0.008267, 730.0), (0.008266, 2899.0)];
+            assert!(price(Some(30.0)).is_none());
+            assert!(price(None).is_some());
+            ctx.l2_books.get_mut("high").unwrap().bids = vec![(0.008267, 3660.0)];
+            ctx.l2_books.get_mut("low").unwrap().asks =
+                vec![(0.008161, 730.0), (0.010000, 2930.0)];
+            assert!(price(Some(30.0)).is_none());
+            ctx.l2_books.get_mut("low").unwrap().asks = vec![(0.008161, 5000.0)];
+        }
     }
 
     #[test]

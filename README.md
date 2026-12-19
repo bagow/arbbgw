@@ -60,6 +60,10 @@ Trade states are `ENTRY → OPEN → CLOSING → CLOSED`; `RECONCILING` means an
 
 Net PnL is actual price PnL minus actual fees and funding. `VERIFIED` means evidence was reconciled; pending or legacy rows must not be reported as exact results. Wallet-balance changes are not trading PnL.
 
+The scanner and the final pre-commit check price the displayed depth of each entry side separately. Each side must cover the configured reserve in USDT and the corresponding number of coins at its own entry VWAP.
+
+Binance and KuCoin entry orders have a common 250 ms budget from the journal claim to the start of each socket write. A queued entry cannot cross a reconnect. A proven local refusal before writing is a terminal rejection. If the socket actor has started the write, losing its response requires reconciliation by order identity. The queue deadline does not apply to reduce-only closes or to waiting for an exchange response after a write starts.
+
 Binance order polling reads fill status and quantity without waiting for fee history. Position management reserves fees until post-close settlement retrieves and reconciles exchange fills. The engine saves the reduce-only orders for a close and their `SEND_STARTED` events in one transaction before parallel dispatch. The event detail includes the exit decision for subsequent analysis. A fresh synchronized depth quote can price the exit even if the discovery ticker is stale.
 
 The exit decision can include `exit_marks` for the intact, balanced position. These signed estimates record the best and worst fee-adjusted exit at VWAP and at the last consumed level on each exchange. They cover the first valuation of the open pair through the decision to close. Repeated polls can see the same prices. A restarted supervisor reports partial coverage. Neither these estimates nor forecast funding enter the verified total.

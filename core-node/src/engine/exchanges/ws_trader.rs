@@ -6,19 +6,10 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     OnceLock,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio_tungstenite::{client_async_tls, tungstenite::protocol::Message};
 
-type ResponseSender = oneshot::Sender<Value>;
-
-struct QueuedRequest {
-    id: String,
-    payload: String,
-    enqueued: std::time::Instant,
-    response: ResponseSender,
-}
-
-type RequestSender = mpsc::Sender<QueuedRequest>;
+use super::ws_queue::{self, Failure, QueuedRequest, RequestSender, ResponseSender};
 
 static WS_QUERY_TX: OnceLock<RequestSender> = OnceLock::new();
 static WS_ORDER_TX: OnceLock<RequestSender> = OnceLock::new();
@@ -187,6 +178,7 @@ async fn ws_trader_loop(mut rx: mpsc::Receiver<QueuedRequest>, lane: WsLane) {
             "[binance_ws] lane={} connected to Futures WS Trading API",
             lane.label()
         );
+        let connected = std::time::Instant::now();
         if lane == WsLane::Order {
             ORDER_READY.store(true, Ordering::Release);
         }
@@ -209,8 +201,8 @@ async fn ws_trader_loop(mut rx: mpsc::Receiver<QueuedRequest>, lane: WsLane) {
                     }
                 },
                 next=rx.recv()=>{
-                    let QueuedRequest{id,payload,enqueued,response:sender}=match next{Some(x)=>x,None=>return};
-                    if sender.is_closed(){continue;}
+                    let Some(request) = next else { return; };
+                    let Some((id, payload, enqueued, sender)) = request.begin(connected) else { continue; };
                     pending.insert(id,sender);
                     if !matches!(tokio::time::timeout(tokio::time::Duration::from_secs(1),ws.send(Message::Text(payload))).await,Ok(Ok(()))){break;}
                     if lane == WsLane::Order {
@@ -237,7 +229,7 @@ async fn ws_trader_loop(mut rx: mpsc::Receiver<QueuedRequest>, lane: WsLane) {
                 }
             }
         }
-        // A disconnect drops waiters. No queued or possibly accepted order is replayed.
+        // Started writes become unknown. Queued entries cannot cross sessions.
         drop(pending);
         if lane == WsLane::Order {
             ORDER_READY.store(false, Ordering::Release);
@@ -250,45 +242,27 @@ async fn ws_trader_loop(mut rx: mpsc::Receiver<QueuedRequest>, lane: WsLane) {
     }
 }
 
-pub async fn send_ws_request(req: Value) -> Result<Value, String> {
+pub(super) async fn send_ws_request(
+    req: Value,
+    entry_since: Option<std::time::Instant>,
+) -> Result<Value, Failure> {
     let lane = request_lane(&req);
-    let id = req["id"]
-        .as_str()
-        .ok_or_else(|| "WS request is missing an id".to_string())?
-        .to_owned();
-    let payload = req.to_string();
+    let id = req["id"].as_str().ok_or(Failure::NotSent("missing request id"))?.to_owned();
     let tx = get_or_init_lane(lane);
-    let (resp_tx, resp_rx) = oneshot::channel();
-    let started = std::time::Instant::now();
-
-    // try_send: if the WS is disconnected and channel is full, fail immediately
-    // instead of blocking the entire trade cycle forever
-    tx.try_send(QueuedRequest {
-        id,
-        payload,
-        enqueued: started,
-        response: resp_tx,
-    }).map_err(|e| {
-        format!(
-            "WS {} channel full/closed (is Binance WS connected?): {}",
-            lane.label(),
-            e
-        )
-    })?;
-
-    match tokio::time::timeout(tokio::time::Duration::from_millis(2500), resp_rx).await {
-        Ok(Ok(val)) => {
-            if lane == WsLane::Order {
-                tracing::info!(
-                    "[binance_ws] order response client_rtt_us={}",
-                    started.elapsed().as_micros(),
-                );
-            }
-            Ok(val)
-        }
-        Ok(Err(_)) => Err("Response sender dropped".to_string()),
-        Err(_) => Err("Timeout waiting for WS response".to_string()),
+    if entry_since.is_some() && !order_lane_ready() {
+        return Err(Failure::NotSent("order lane disconnected"));
     }
+    let started = std::time::Instant::now();
+    let response = ws_queue::request(
+        &tx, id, req.to_string(), std::time::Duration::from_millis(2500), entry_since,
+    ).await?;
+    if lane == WsLane::Order {
+        tracing::info!(
+            "[binance_ws] order response client_rtt_us={}",
+            started.elapsed().as_micros(),
+        );
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -297,7 +271,7 @@ mod tests {
 
     #[test]
     fn closed_response_waiter_marks_request_channel_stale() {
-        let (sender, receiver) = oneshot::channel();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
         drop(receiver);
         let mut pending = HashMap::new();
         pending.insert("request-1".to_string(), sender);

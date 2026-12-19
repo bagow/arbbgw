@@ -44,6 +44,7 @@ pub trait ExchangeConnector: Send + Sync {
         _http: &Client,
         _keys: &ExchangeKeys,
         _request: &crate::engine::orders::OrderRequest,
+        _entry_since: Option<std::time::Instant>,
     ) -> Result<crate::engine::orders::OrderObservation, String> {
         Err("Managed order submission unsupported".into())
     }

@@ -14,18 +14,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{atomic::{AtomicUsize, Ordering}, OnceLock};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::{client_async_tls, tungstenite::protocol::Message};
 use uuid::Uuid;
 
-type ResponseSender = oneshot::Sender<Value>;
-struct QueuedRequest {
-    id: String,
-    payload: String,
-    enqueued: std::time::Instant,
-    response: ResponseSender,
-}
-type RequestSender = mpsc::Sender<QueuedRequest>;
+use super::ws_queue::{self, Failure, QueuedRequest, RequestSender, ResponseSender};
 
 #[derive(Clone)]
 struct Credentials {
@@ -233,6 +226,7 @@ async fn order_loop(
         };
 
         backoff = Duration::from_secs(1);
+        let connected = std::time::Instant::now();
         let _ = ready.send(true);
         tracing::info!("[kucoin_order_ws] authenticated persistent futures order channel");
         let mut pending: HashMap<String, ResponseSender> = HashMap::new();
@@ -283,13 +277,8 @@ async fn order_loop(
                     }
                 }
                 queued = rx.recv() => {
-                    let QueuedRequest { id, payload, enqueued, response: sender } = match queued {
-                        Some(queued) => queued,
-                        None => return,
-                    };
-                    if sender.is_closed() {
-                        continue;
-                    }
+                    let Some(request) = queued else { return; };
+                    let Some((id, payload, enqueued, sender)) = request.begin(connected) else { continue; };
                     pending.insert(id, sender);
                     if !matches!(
                         tokio::time::timeout(Duration::from_millis(500), ws.send(Message::Text(payload))).await,
@@ -320,7 +309,7 @@ async fn order_loop(
         }
 
         // Dropping the response senders marks every in-flight order outcome as
-        // unknown.  Requests are never replayed after reconnect.
+        // unknown. Queued entries cannot cross sessions.
         drop(pending);
         let _ = ready.send(false);
         tracing::warn!("[kucoin_order_ws] order channel disconnected; reconnecting");
@@ -328,19 +317,20 @@ async fn order_loop(
     }
 }
 
-pub async fn send_order(
+pub(super) async fn send_order(
     api_key: &str,
     api_secret: &str,
     passphrase: &str,
     args: Value,
     timeout_ms: u64,
-) -> Result<Value, String> {
+    entry_since: Option<std::time::Instant>,
+) -> Result<Value, Failure> {
     if !args.is_object() || args["clientOid"].as_str().is_none() {
-        return Err("KuCoin WS order args must contain clientOid".into());
+        return Err(Failure::NotSent("missing clientOid"));
     }
     let lane = init_lane(api_key, api_secret, passphrase);
     if !*lane.ready.borrow() {
-        return Err("KuCoin Pro order WS is not authenticated".into());
+        return Err(Failure::NotSent("order lane not authenticated"));
     }
     let request_id = Uuid::new_v4().simple().to_string();
     let request = json!({
@@ -351,32 +341,20 @@ pub async fn send_order(
     // Serialize in the caller before handing off to the dedicated socket task;
     // the actor's critical section now only updates the response map and writes.
     let payload = request.to_string();
-    let (response_tx, response_rx) = oneshot::channel();
     let started = std::time::Instant::now();
-    lane.tx
-        .try_send(QueuedRequest {
-            id: request_id,
-            payload,
-            enqueued: started,
-            response: response_tx,
-        })
-        .map_err(|error| format!("KuCoin Pro order WS queue unavailable: {error}"))?;
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), response_rx).await {
-        Ok(Ok(response)) => {
-            let exchange_ns = response["outTime"]
-                .as_i64()
-                .zip(response["inTime"].as_i64())
-                .map(|(out_time, in_time)| out_time.saturating_sub(in_time));
-            tracing::info!(
-                "[kucoin_order_ws] response client_rtt_us={} exchange_processing_ns={:?}",
-                started.elapsed().as_micros(),
-                exchange_ns,
-            );
-            Ok(response)
-        }
-        Ok(Err(_)) => Err("KuCoin Pro order WS disconnected with outcome unknown".into()),
-        Err(_) => Err("KuCoin Pro order WS response timeout; outcome unknown".into()),
-    }
+    let response = ws_queue::request(
+        &lane.tx, request_id, payload, Duration::from_millis(timeout_ms), entry_since,
+    ).await?;
+    let exchange_ns = response["outTime"]
+        .as_i64()
+        .zip(response["inTime"].as_i64())
+        .map(|(out_time, in_time)| out_time.saturating_sub(in_time));
+    tracing::info!(
+        "[kucoin_order_ws] response client_rtt_us={} exchange_processing_ns={:?}",
+        started.elapsed().as_micros(),
+        exchange_ns,
+    );
+    Ok(response)
 }
 
 #[cfg(test)]

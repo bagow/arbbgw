@@ -42,6 +42,8 @@ pub(super) fn validate(
     for (exchange, fee) in [(&s.exchange_a, fees.0), (&s.exchange_b, fees.1)] {
         let key = utils::exchange_pair_key(exchange, &s.pair);
         if !order_ws_ready(exchange)
+            || (exchange == "binance"
+                && crate::engine::exchanges::binance::check_before_binance_rest().is_err())
             || !ticker_is_fresh(prices, exchange, &s.pair, now)
             || ctx.fee_rates.get(&key).map(|value| *value) != Some(fee)
             || (exchange == "kucoin" && !crate::collector::kucoin::pro_depth_is_fresh(&s.pair, now))

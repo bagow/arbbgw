@@ -1022,11 +1022,11 @@ function renderSettingsForm(profile) {
                                 <div class="field-hint">24h volume floor per exchange</div>
                             </div>
                             <div class="field-item">
-                                <label for="sf-depth-${p.id}">L1 Book Depth (%)</label>
+                                <label for="sf-depth-${p.id}">Cumulative L2 Depth (%)</label>
                                 <div class="field-input-wrap">
                                     <input type="number" id="sf-depth-${p.id}" step="5" min="0" value="${p.min_depth_percent??100}" />
                                 </div>
-                                <div class="field-hint">% of volume required in top level</div>
+                                <div class="field-hint">Each entry side must cover this % of trade size in USDT and in coins at its entry VWAP</div>
                             </div>
                         </div>
                     </div>

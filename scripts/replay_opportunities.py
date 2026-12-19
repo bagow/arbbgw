@@ -83,6 +83,25 @@ def valid_levels(levels, buy):
     return True
 
 
+def covers_reserve(levels, buy, entry_vwap, usd):
+    """Match book::covers_reserve on this venue's opening side."""
+    if not finite_positive(entry_vwap) or not finite_positive(usd) or not valid_levels(levels, buy):
+        return False
+    required_qty = usd / entry_vwap
+    if not finite_positive(required_qty):
+        return False
+    quantity = notional = 0.0
+    for price, size in levels:
+        quantity += size
+        notional += price * size
+        if not math.isfinite(quantity) or not math.isfinite(notional):
+            return False
+        if (required_qty - quantity <= required_qty * 1e-10
+                and usd - notional <= usd * (8.0 * sys.float_info.epsilon)):
+            return True
+    return False
+
+
 def common_quantity_step(a, b):
     def units(value):
         if not finite_positive(value):
@@ -401,14 +420,15 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
 
     opening_a = book_a["bids" if short_a else "asks"]
     opening_b = book_b["asks" if short_a else "bids"]
-    if profile["min_depth_percent"] > 0:
-        reserve_qty = target * profile["min_depth_percent"] / 100 / discovery_a
-        if quote(opening_a, reserve_qty, not short_a) is None or quote(opening_b, reserve_qty, short_a) is None:
-            return None, "reserve_depth"
     entry_a = quote(opening_a, quantity, not short_a)
     entry_b = quote(opening_b, quantity, short_a)
     if entry_a is None or entry_b is None:
         return None, "entry_depth"
+    if profile["min_depth_percent"] > 0:
+        reserve_usd = target * profile["min_depth_percent"] / 100
+        if (not covers_reserve(opening_a, not short_a, entry_a["vwap"], reserve_usd)
+                or not covers_reserve(opening_b, short_a, entry_b["vwap"], reserve_usd)):
+            return None, "reserve_depth"
     unwind_a = quote(book_a["asks" if short_a else "bids"], quantity, short_a)
     unwind_b = quote(book_b["bids" if short_a else "asks"], quantity, not short_a)
     stop = profile["hard_stop_percent"]
