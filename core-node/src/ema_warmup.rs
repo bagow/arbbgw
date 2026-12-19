@@ -55,6 +55,13 @@ fn normalize_candles(exchange: &str, candles: &mut Vec<(f64, f64)>, requested_at
     }
 }
 
+fn market_headroom(books: &L2OrderbookMap, now: i64) -> bool {
+    let binance_fresh = books.get("binance:BTCUSDT")
+        .is_some_and(|book| (0..=750).contains(&now.saturating_sub(book.updated_ms)));
+    binance_fresh && books.iter().any(|book| book.key().starts_with("kucoin:")
+        && (0..=750).contains(&now.saturating_sub(book.updated_ms)))
+}
+
 async fn wait_for_market_headroom(books: &L2OrderbookMap) {
     // Bounded: on startup the BTC baseline or a KuCoin book may never become
     // fresh (subscription failure, disabled venue, quiet market). Waiting
@@ -63,11 +70,7 @@ async fn wait_for_market_headroom(books: &L2OrderbookMap) {
     let max_wait = std::time::Duration::from_secs(60);
     loop {
         let now = crate::engine::utils::now_ms();
-        let binance_fresh = books.get("binance:BTCUSDT")
-            .is_some_and(|book| (0..=750).contains(&(now - book.updated_ms)));
-        let kucoin_fresh = books.iter().any(|book| book.key().starts_with("kucoin:")
-            && (0..=750).contains(&(now - book.updated_ms)));
-        if (binance_fresh && kucoin_fresh) || started.elapsed() >= max_wait {
+        if market_headroom(books, now) || started.elapsed() >= max_wait {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -401,6 +404,7 @@ fn history_jobs(
     profiles: &[shared::TradingSettings],
     now: i64,
     both_blocked: impl Fn(&str, i64) -> bool,
+    early_only: bool,
 ) -> (Vec<(String, String)>, [usize; 3]) {
     if prices.len() < 2 {
         return (Vec::new(), [0; 3]);
@@ -470,6 +474,11 @@ fn history_jobs(
                 }
             }
         }
+        // Only advance work for viable lots. Never freeze the rest of the
+        // queue on incomplete startup quotes from the first connected shards.
+        if early_only && (priority != HistoryPriority::LotReady || !possible) {
+            continue;
+        }
         venues.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         counts[priority as usize] += 1;
         groups.push(((priority, possible), score, pair, venues));
@@ -482,22 +491,41 @@ fn history_jobs(
     (jobs, counts)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryPass {
+    Early,
+    Initial,
+    Retry,
+}
+
 async fn ordered_history_jobs(
     prices: &PriceMap,
     ctx: &EngineContext,
     settings: &RwLock<shared::TechnicalSettings>,
     profiles: &RwLock<Vec<shared::TradingSettings>>,
-    first_pass: bool,
+    pass: HistoryPass,
 ) -> Vec<(String, String)> {
     loop {
+        let early = pass == HistoryPass::Early;
+        if early && !market_headroom(&ctx.l2_books, crate::engine::utils::now_ms()) {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            continue;
+        }
         let ts = settings.read().await.clone();
         let active = profiles.read().await.clone();
         let (jobs, counts) = history_jobs(
             prices, ctx, &ts, &active, crate::engine::utils::now_ms(),
-            crate::spreads::crossings::both_directions_blocked,
+            crate::spreads::crossings::both_directions_blocked, early,
         );
-        if !first_pass {
+        if pass == HistoryPass::Retry {
             return jobs;
+        }
+        if early {
+            if !jobs.is_empty() && market_headroom(&ctx.l2_books, crate::engine::utils::now_ms()) {
+                return jobs;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            continue;
         }
         if !jobs.is_empty() {
             info!(
@@ -533,17 +561,29 @@ fn retry_routes(
     routes
 }
 
-// Lazily stamp each symbol when its first venue gets a fetch slot. A slow
-// peer, a weight-limit wait or a retry must use that same closed window.
-fn anchored_history_jobs(
-    jobs: Vec<(String, String)>,
-    mut clock: impl FnMut() -> u64,
-) -> impl Iterator<Item = (String, String, u64)> {
-    let mut anchors = std::collections::HashMap::new();
-    jobs.into_iter().map(move |(venue, pair)| {
-        let anchor = *anchors.entry(pair.clone()).or_insert_with(&mut clock);
-        (venue, pair, anchor)
-    })
+// A second snapshot can add symbols or venues. Never repeat a venue
+// download, even after an error, or move its peer across a candle boundary.
+#[derive(Default)]
+struct HistoryQueue {
+    scheduled: std::collections::HashSet<(String, String)>,
+    anchors: std::collections::HashMap<String, u64>,
+}
+
+impl HistoryQueue {
+    fn anchored_jobs<'a>(
+        &'a mut self,
+        jobs: Vec<(String, String)>,
+        mut clock: impl FnMut() -> u64 + 'a,
+    ) -> impl Iterator<Item = (String, String, u64)> + 'a {
+        jobs.into_iter().filter_map(move |job| {
+            if !self.scheduled.insert(job.clone()) {
+                return None;
+            }
+            let (venue, pair) = job;
+            let anchor = *self.anchors.entry(pair.clone()).or_insert_with(&mut clock);
+            Some((venue, pair, anchor))
+        })
+    }
 }
 
 async fn seed_route(
@@ -614,43 +654,60 @@ pub async fn run(
 ) {
     use futures_util::{stream, StreamExt};
 
-    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-    // One bounded headroom wait for the initial cohort, even if a public
-    // stream stays offline. A separate 60 s wait per job could take hours.
-    wait_for_market_headroom(&ctx.l2_books).await;
-    let jobs = ordered_history_jobs(&prices, &ctx, &settings, &profiles, true).await;
     let started = std::time::Instant::now();
-    // Spawn lazily. Each slot covers one venue request including retries
-    // and pacing. A stalled request cannot hold the other completed symbols.
-    let mut pending = stream::iter(anchored_history_jobs(jobs, now_secs))
-        .map(|(venue, pair, anchor)| {
-            let client = http.clone();
-            tokio::spawn(async move {
-                let candles = fetch_candles_for_with_retry(&client, &venue, &pair, anchor).await;
-                (venue, pair, candles)
-            })
-        })
-        .buffer_unordered(MAX_CONCURRENT);
+    let initial_at = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut queue = HistoryQueue::default();
     let mut histories = std::collections::HashMap::<String, SymbolHistory>::new();
     let mut rejected = HistoryRejections::default();
     let (mut warmed, mut completed, mut empty, mut failed) = (0usize, 0usize, 0usize, 0usize);
-    while let Some(result) = pending.next().await {
-        completed += 1;
-        let Ok((venue, pair, candles)) = result else {
-            failed += 1;
-            continue;
+    // Use the otherwise idle startup interval only for symbols already
+    // ranked lot-ready on live metadata. The full pass still ranks from
+    // fresh quotes at 15 s or later and shares the same two request slots.
+    for pass in [HistoryPass::Early, HistoryPass::Initial] {
+        let jobs = if pass == HistoryPass::Early {
+            let Ok(jobs) = tokio::time::timeout_at(
+                initial_at, ordered_history_jobs(&prices, &ctx, &settings, &profiles, pass),
+            ).await else {
+                continue;
+            };
+            info!("[ema_warmup] Advancing {} venue jobs after {}ms",
+                jobs.len(), started.elapsed().as_millis());
+            jobs
+        } else {
+            tokio::time::sleep_until(initial_at).await;
+            // One bounded wait even if a public stream stays offline.
+            wait_for_market_headroom(&ctx.l2_books).await;
+            ordered_history_jobs(&prices, &ctx, &settings, &profiles, pass).await
         };
-        if candles.is_empty() {
-            empty += 1;
-            continue;
+        // Spawn lazily. Each slot covers one venue request including retries
+        // and pacing. A stalled request cannot hold the other completed symbols.
+        let mut pending = stream::iter(queue.anchored_jobs(jobs, now_secs))
+            .map(|(venue, pair, anchor)| {
+                let client = http.clone();
+                tokio::spawn(async move {
+                    let candles = fetch_candles_for_with_retry(&client, &venue, &pair, anchor).await;
+                    (venue, pair, candles)
+                })
+            })
+            .buffer_unordered(MAX_CONCURRENT);
+        while let Some(result) = pending.next().await {
+            completed += 1;
+            let Ok((venue, pair, candles)) = result else {
+                failed += 1;
+                continue;
+            };
+            if candles.is_empty() {
+                empty += 1;
+                continue;
+            }
+            let added = histories.entry(pair.clone()).or_default()
+                .insert(&pair, venue, candles, &settings, &mut rejected).await;
+            if added > 0 && warmed == 0 {
+                info!("[ema_warmup] First verified history after {}ms and {} venue jobs",
+                      started.elapsed().as_millis(), completed);
+            }
+            warmed += added;
         }
-        let added = histories.entry(pair.clone()).or_default()
-            .insert(&pair, venue, candles, &settings, &mut rejected).await;
-        if added > 0 && warmed == 0 {
-            info!("[ema_warmup] First verified history after {}ms and {} venue jobs",
-                  started.elapsed().as_millis(), completed);
-        }
-        warmed += added;
     }
     let paired: usize = histories.values().map(|h| {
         let n = h.venues.len();
@@ -694,7 +751,7 @@ async fn run_retry_unverified(
 
     // Share the bounded startup wait across this entire retry round.
     wait_for_market_headroom(&ctx.l2_books).await;
-    let jobs = ordered_history_jobs(prices, ctx, settings, profiles, false).await;
+    let jobs = ordered_history_jobs(prices, ctx, settings, profiles, HistoryPass::Retry).await;
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT));
     let mut handles = Vec::new();
 
@@ -988,6 +1045,24 @@ fn now_secs() -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn early_history_needs_fresh_headroom_on_both_venues() {
+        let books = L2OrderbookMap::default();
+        let put = |key: &str, updated_ms| {
+            books.insert(key.into(), crate::state::L2Snapshot { updated_ms, ..Default::default() });
+        };
+        put("binance:BTCUSDT", 10_000);
+        assert!(!market_headroom(&books, 10_000));
+        put("kucoin:BTCUSDT", 9_249);
+        assert!(!market_headroom(&books, 10_000));
+        put("kucoin:BTCUSDT", 9_250);
+        assert!(market_headroom(&books, 10_000));
+        put("binance:BTCUSDT", 10_001);
+        assert!(!market_headroom(&books, 10_000));
+        put("binance:BTCUSDT", 9_249);
+        assert!(!market_headroom(&books, 10_000));
+    }
+
     #[tokio::test]
     async fn an_empty_start_waits_locally_for_the_first_shared_symbol() {
         let prices = PriceMap::default();
@@ -999,8 +1074,8 @@ mod tests {
                 .insert("LATE".into(), shared::TickerData::default());
         };
         add("binance");
-        assert!(ordered_history_jobs(&prices, &ctx, &settings, &profiles, false).await.is_empty());
-        let initial = ordered_history_jobs(&prices, &ctx, &settings, &profiles, true);
+        assert!(ordered_history_jobs(&prices, &ctx, &settings, &profiles, HistoryPass::Retry).await.is_empty());
+        let initial = ordered_history_jobs(&prices, &ctx, &settings, &profiles, HistoryPass::Initial);
         tokio::pin!(initial);
         assert!(futures_util::poll!(initial.as_mut()).is_pending());
         add("kucoin");
@@ -1031,7 +1106,7 @@ mod tests {
             });
         }
         let ts = shared::TechnicalSettings { spread_max: 5.0, ..Default::default() };
-        let (jobs, counts) = history_jobs(&prices, &EngineContext::default(), &ts, &[], 1_000, |_, _| false);
+        let (jobs, counts) = history_jobs(&prices, &EngineContext::default(), &ts, &[], 1_000, |_, _| false, false);
         assert_eq!(counts, [4, 0, 0]); // Four shared symbols across nine venue jobs.
         let labels: Vec<_> = jobs.iter().map(|(ex, pair)| format!("{ex}:{pair}")).collect();
         assert_eq!(labels, [
@@ -1080,7 +1155,7 @@ mod tests {
             }
         }
         let order = |profiles: &[shared::TradingSettings]| {
-            let (jobs, counts) = history_jobs(&prices, &ctx, &ts, profiles, now, |_, _| false);
+            let (jobs, counts) = history_jobs(&prices, &ctx, &ts, profiles, now, |_, _| false, false);
             let pairs = jobs.chunks(2).map(|jobs| {
                 assert_eq!(jobs[0].0, "binance");
                 assert_eq!(jobs[1].0, "kucoin");
@@ -1104,9 +1179,18 @@ mod tests {
             &prices, &ctx, &ts, std::slice::from_ref(&profile), now, |key, at| {
                 assert_eq!(at, now);
                 matches!(key, "READY|binance|kucoin" | "LARGE|binance|kucoin" | "BLOCKED|binance|kucoin")
-            },
+            }, false,
         );
         assert_eq!(after, counts);
+        let (early, early_counts) = history_jobs(
+            &prices, &ctx, &ts, std::slice::from_ref(&profile), now,
+            |key, _| key == "READY|binance|kucoin", true,
+        );
+        assert_eq!(early_counts, [0, 0, 1]);
+        assert_eq!(early, [
+            ("binance".to_owned(), "SMALL".to_owned()),
+            ("kucoin".to_owned(), "SMALL".to_owned()),
+        ]);
         let symbols: Vec<_> = ordered.chunks(2).map(|pair| pair[0].1.as_str()).collect();
         assert_eq!(symbols, ["SMALL", "READY", "COLD", "LARGE", "STALE", "THIN", "BLOCKED"]);
         let retry = retry_routes(&ordered, vec![
@@ -1229,7 +1313,8 @@ mod tests {
     fn first_fetch_slot_fixes_the_closed_window_for_each_symbol() {
         let boundary = 1_800_000_000u64;
         let now = std::cell::Cell::new(boundary - 2);
-        let mut jobs = anchored_history_jobs(vec![
+        let mut queue = HistoryQueue::default();
+        let mut jobs = queue.anchored_jobs(vec![
             ("binance".into(), "A".into()),
             ("kucoin".into(), "A".into()),
             ("binance".into(), "B".into()),
@@ -1244,6 +1329,18 @@ mod tests {
         assert_eq!(second, boundary);
         now.set(boundary + 30);
         assert_eq!(jobs.next().unwrap().2, second);
+        drop(jobs);
+        // The full snapshot reorders A, adds a late venue and a new pair.
+        let later = queue.anchored_jobs(vec![
+            ("kucoin".into(), "A".into()),
+            ("binance".into(), "A".into()),
+            ("gate".into(), "A".into()),
+            ("kucoin".into(), "C".into()),
+        ], || now.get()).collect::<Vec<_>>();
+        assert_eq!(later, [
+            ("gate".to_owned(), "A".to_owned(), first),
+            ("kucoin".to_owned(), "C".to_owned(), boundary + 30),
+        ]);
         for (anchor, close) in [(first, boundary - CANDLE_SECS), (second, boundary)] {
             let (start_ms, end_ms) = closed_window_ms(anchor);
             assert_eq!(start_ms, (close - LOOKBACK_SECS - CANDLE_SECS) * 1_000);

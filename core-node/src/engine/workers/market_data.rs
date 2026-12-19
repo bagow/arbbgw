@@ -99,32 +99,95 @@ fn apply_binance_contracts(
     Ok(count)
 }
 
+enum BinanceRefresh {
+    Loaded(usize),
+    GuardBlocked(String),
+    Transport(String),
+    Http(u16),
+    Invalid(String),
+}
+
+fn binance_retry_after(headers: &reqwest::header::HeaderMap, now_secs: i64) -> Duration {
+    // The shared ban handles 418/429. A 503 can also ask us to wait.
+    let Some(value) = headers.get(reqwest::header::RETRY_AFTER) else {
+        return Duration::ZERO;
+    };
+    let seconds = value.to_str().ok().and_then(|s| {
+        s.parse::<u64>().ok().or_else(|| {
+            let until = chrono::DateTime::parse_from_rfc2822(s).ok()?.timestamp();
+            Some(until.saturating_sub(now_secs).max(0) as u64)
+        })
+    });
+    // Never shorten the normal cached interval on an ambiguous header.
+    Duration::from_secs(seconds.unwrap_or(300))
+}
+
+fn binance_refresh_delay(
+    result: &BinanceRefresh,
+    cached: bool,
+    retried: &mut bool,
+    retry_after: Duration,
+    ban_secs: i64,
+) -> Duration {
+    use BinanceRefresh::*;
+    let normal = Duration::from_secs(300);
+    let cold = Duration::from_secs(30);
+    // The weight window resets strictly after the end of the minute.
+    let recheck = Duration::from_millis(60_001);
+    let delay = match result {
+        Loaded(0) => cold,
+        Loaded(_) => {
+            *retried = false;
+            normal
+        }
+        // No request left the process. Keep the transport retry budget intact.
+        GuardBlocked(_) => recheck,
+        Http(403 | 429) => normal,
+        Http(418) => Duration::from_secs(600),
+        Transport(_) | Http(500..=599) if cached && !*retried => {
+            *retried = true;
+            recheck
+        }
+        _ if cached => normal,
+        _ => cold,
+    };
+    // The shared ban's remaining seconds are truncated.
+    delay.max(retry_after).max(Duration::from_secs(ban_secs.max(0) as u64 + 1))
+}
+
 async fn refresh_binance_contracts(
     http: &Client,
     ctx: &crate::state::EngineContext,
-) -> Result<usize, (String, u64)> {
+) -> (BinanceRefresh, Duration) {
     use crate::engine::exchanges::binance;
-    binance::check_before_binance_rest().map_err(|reason| (reason, 30))?;
+    if let Err(reason) = binance::check_before_binance_rest() {
+        return (BinanceRefresh::GuardBlocked(reason), Duration::ZERO);
+    }
     let requested_ms = crate::engine::utils::now_ms();
-    let response = http
+    let response = match http
         .get("https://fapi.binance.com/fapi/v1/exchangeInfo")
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|err| (err.to_string(), 30))?;
+    {
+        Ok(response) => response,
+        Err(err) => return (BinanceRefresh::Transport(err.to_string()), Duration::ZERO),
+    };
     let status = response.status();
     binance::record_binance_response(status.as_u16(), response.headers());
+    let retry_after = binance_retry_after(response.headers(), crate::engine::utils::now_secs());
     if status != reqwest::StatusCode::OK {
-        let retry = match status.as_u16() {
-            403 | 429 => 300,
-            418 => 600,
-            _ => 30,
-        };
-        return Err((format!("HTTP {status}"), retry));
+        return (BinanceRefresh::Http(status.as_u16()), retry_after);
     }
-    let body = response.json::<Value>().await.map_err(|err| (err.to_string(), 30))?;
-    apply_binance_contracts(ctx, &body, requested_ms)
-        .map_err(|reason| (reason.to_string(), 30))
+    let result = match response.json::<Value>().await {
+        Ok(body) => match apply_binance_contracts(ctx, &body, requested_ms) {
+            Ok(count) => BinanceRefresh::Loaded(count),
+            Err(reason) => BinanceRefresh::Invalid(reason.into()),
+        },
+        Err(err) if err.is_timeout() || err.is_body() => BinanceRefresh::Transport(err.to_string()),
+        Err(err) => BinanceRefresh::Invalid(err.to_string()),
+    };
+    (result, retry_after)
 }
 
 pub fn start_multiplier_fetcher(
@@ -220,6 +283,7 @@ pub fn start_multiplier_fetcher(
         let e_ctx = e_ctx.clone();
         let settings = settings.clone();
         async move {
+            let mut retried = false;
             loop {
                 let disabled = {
                     let profiles = settings.read().await;
@@ -232,24 +296,24 @@ pub fn start_multiplier_fetcher(
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     continue;
                 }
-                let retry = match refresh_binance_contracts(&http, &e_ctx).await {
-                    Ok(count) => {
-                        info!("[multipliers] Binance: loaded {} symbols", count);
-                        if count > 0 { 300 } else { 30 }
+                let (result, retry_after) = refresh_binance_contracts(&http, &e_ctx).await;
+                match &result {
+                    BinanceRefresh::Loaded(count) => info!("[multipliers] Binance: loaded {} symbols", count),
+                    BinanceRefresh::Http(status) => {
+                        tracing::warn!("[multipliers] Binance: exchangeInfo unavailable: HTTP {status}");
                     }
-                    Err((error, minimum)) => {
+                    BinanceRefresh::GuardBlocked(error)
+                    | BinanceRefresh::Transport(error)
+                    | BinanceRefresh::Invalid(error) => {
                         tracing::warn!("[multipliers] Binance: exchangeInfo unavailable: {}", error);
-                        if e_ctx.specifications.iter().any(|e| e.key().starts_with("binance:")) {
-                            minimum.max(300)
-                        } else {
-                            minimum
-                        }
                     }
-                };
-                // Honor the full shared cooldown, including any Retry-After.
-                let pause = crate::engine::exchanges::binance::binance_ban_remaining_secs();
-                let delay = retry.max(pause.max(0) as u64 + 1);
-                tokio::time::sleep(Duration::from_secs(delay)).await;
+                }
+                let cached = e_ctx.specifications.iter().any(|e| e.key().starts_with("binance:"));
+                let delay = binance_refresh_delay(
+                    &result, cached, &mut retried, retry_after,
+                    crate::engine::exchanges::binance::binance_ban_remaining_secs(),
+                );
+                tokio::time::sleep(delay).await;
             }
         }
     });
@@ -827,6 +891,78 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn binance_local_deferral_neither_spends_nor_resets_the_single_cached_retry() {
+        use BinanceRefresh::*;
+        let mut retried = false;
+        let mut wait = |result, ban| {
+            binance_refresh_delay(&result, true, &mut retried, Duration::ZERO, ban)
+        };
+        let minute = Duration::from_millis(60_001);
+        let normal = Duration::from_secs(300);
+        assert_eq!(wait(GuardBlocked("weight".into()), 0), minute);
+        assert_eq!(wait(GuardBlocked("ban".into()), 403), Duration::from_secs(404));
+        assert_eq!(wait(Transport("timeout".into()), 0), minute);
+        assert_eq!(wait(GuardBlocked("weight".into()), 0), minute);
+        assert_eq!(wait(Http(503), 0), normal);
+        assert_eq!(wait(Transport("timeout".into()), 0), normal);
+        assert_eq!(wait(Loaded(1), 0), normal);
+        assert_eq!(wait(Http(500), 0), minute);
+        assert_eq!(wait(Http(599), 0), normal);
+    }
+
+    #[test]
+    fn binance_refresh_preserves_cold_and_protected_intervals() {
+        use BinanceRefresh::*;
+        for cached in [false, true] {
+            let mut retried = false;
+            let mut wait = |result, ban| {
+                binance_refresh_delay(&result, cached, &mut retried, Duration::ZERO, ban)
+            };
+            let ordinary_error = Duration::from_secs(if cached { 300 } else { 30 });
+            assert_eq!(wait(Loaded(0), 0), Duration::from_secs(30));
+            assert_eq!(wait(Loaded(10), 0), Duration::from_secs(300));
+            assert_eq!(wait(Invalid("missing symbols".into()), 0), ordinary_error);
+            assert_eq!(wait(Http(400), 0), ordinary_error);
+            assert_eq!(wait(Http(403), 0), Duration::from_secs(300));
+            assert_eq!(wait(Http(429), 120), Duration::from_secs(300));
+            assert_eq!(wait(Http(418), 0), Duration::from_secs(600));
+            assert_eq!(wait(Http(418), 719), Duration::from_secs(720));
+            if !cached {
+                assert_eq!(wait(Transport("timeout".into()), 0), ordinary_error);
+                assert_eq!(wait(Http(502), 0), ordinary_error);
+            }
+            assert!(!retried);
+        }
+    }
+
+    #[test]
+    fn binance_retry_after_and_shared_ban_bound_the_first_server_retry() {
+        use reqwest::header::{HeaderMap, RETRY_AFTER};
+        let mut headers = HeaderMap::new();
+        let now = 784_111_000;
+        assert_eq!(binance_retry_after(&headers, now), Duration::ZERO);
+        for (value, seconds) in [
+            ("910", 910),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", 777),
+            ("invalid", 300),
+        ] {
+            headers.insert(RETRY_AFTER, value.parse().unwrap());
+            let after = binance_retry_after(&headers, now);
+            assert_eq!(after, Duration::from_secs(seconds));
+            let mut retried = false;
+            assert_eq!(
+                binance_refresh_delay(&BinanceRefresh::Http(503), true, &mut retried, after, 0),
+                after
+            );
+            assert!(retried);
+            assert_eq!(
+                binance_refresh_delay(&BinanceRefresh::Http(429), true, &mut retried, after, 990),
+                Duration::from_secs(991)
+            );
+        }
+    }
+
     fn binance_symbol(symbol: &str) -> Value {
         json!({
             "symbol":symbol, "contractType":"PERPETUAL", "status":"TRADING",
@@ -837,6 +973,29 @@ mod tests {
                 {"filterType":"MIN_NOTIONAL","notional":"5"}
             ]
         })
+    }
+
+    #[test]
+    fn one_timeout_can_recover_before_expiry_without_extending_the_old_grid() {
+        use crate::engine::specification::current_grid;
+        let ctx = crate::state::EngineContext::default();
+        let key = "binance:COINUSDT";
+        let payload = json!({"symbols":[binance_symbol("COINUSDT")]});
+        let first = 1_000;
+        assert_eq!(apply_binance_contracts(&ctx, &payload, first), Ok(1));
+        let mut retried = false;
+        let failed_at = first + 350 + 300_000 + 15_000;
+        let delay = binance_refresh_delay(
+            &BinanceRefresh::Transport("timeout".into()), true, &mut retried, Duration::ZERO, 0,
+        );
+        let retry_at = failed_at + delay.as_millis() as i64;
+        assert!(current_grid(&ctx, key, retry_at + 350).is_some());
+        assert!(apply_binance_contracts(&ctx, &json!({"symbols":[]}), retry_at).is_err());
+        assert!(current_grid(&ctx, key, first + 600_000).is_some());
+        assert!(current_grid(&ctx, key, first + 600_001).is_none());
+        assert_eq!(ctx.specifications.get(key).unwrap().fetched_ms, first);
+        assert_eq!(apply_binance_contracts(&ctx, &payload, retry_at), Ok(1));
+        assert!(current_grid(&ctx, key, first + 600_001).is_some());
     }
 
     #[test]

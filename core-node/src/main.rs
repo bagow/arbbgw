@@ -858,8 +858,17 @@ fn stable_warm_route(row: &shared::SpreadRow) -> bool {
     )
 }
 
-// Freeze the veto before sorting. Both directions share a subscription and
-// a canonical history key. No history is needed to keep an ordinary slot.
+// Both directions share a subscription and a canonical history key.
+fn public_crossing_key(row: &shared::SpreadRow) -> String {
+    let (a, b) = if row.exchange_a < row.exchange_b {
+        (&row.exchange_a, &row.exchange_b)
+    } else {
+        (&row.exchange_b, &row.exchange_a)
+    };
+    format!("{}|{a}|{b}", row.pair)
+}
+
+// Freeze the veto before sorting. No history is needed to keep an ordinary slot.
 fn public_crossing_priority(
     row: &shared::SpreadRow,
     priority: WarmPriority,
@@ -869,15 +878,24 @@ fn public_crossing_priority(
     if priority != WarmPriority::Ordinary || stable_warm_route(row) {
         return priority;
     }
-    let (a, b) = if row.exchange_a < row.exchange_b {
-        (&row.exchange_a, &row.exchange_b)
-    } else {
-        (&row.exchange_b, &row.exchange_a)
-    };
-    if both_blocked(&format!("{}|{a}|{b}", row.pair), now) {
+    if both_blocked(&public_crossing_key(row), now) {
         WarmPriority::Crossed
     } else {
         priority
+    }
+}
+
+fn rank_held_public_warm_routes(
+    held: &mut [(usize, String)],
+    mut both_blocked: impl FnMut(&str) -> bool,
+) {
+    held.sort_unstable();
+    let missing = held.partition_point(|(rank, _)| *rank != usize::MAX);
+    if held.len() - missing > 1 {
+        // Eviction takes the tail. Among absent routes, release those with
+        // a current veto in both directions first. Sample each veto once and
+        // keep the original key order inside each group.
+        held[missing..].sort_by_cached_key(|(_, key)| both_blocked(key));
     }
 }
 
@@ -998,7 +1016,10 @@ fn refresh_public_warm_routes(
             }).unwrap_or(usize::MAX);
             (rank, lease.key().clone())
         }).collect();
-        held.sort_unstable();
+        rank_held_public_warm_routes(&mut held, |key| {
+            leases.get(key).map(|lease| public_crossing_key(&lease.row))
+                .is_some_and(|route| spreads::crossings::both_directions_blocked(&route, now))
+        });
         for (_, key) in held.iter().skip(limit - overlap) {
             leases.remove(key);
         }
@@ -3105,6 +3126,37 @@ mod diagnostic_l2_tests {
         row.structural_verified = true;
         row.has_structural_spread = true;
         assert_eq!(public_crossing_priority(&row, Ordinary, 123, |_, _| unreachable!()), Ordinary);
+    }
+
+    #[test]
+    fn missing_public_leases_release_both_vetoed_routes_first() {
+        let mut held: Vec<_> = ["ZEREBRO", "GRAM", "TRUST", "ALLO"]
+            .into_iter()
+            .map(|key| (usize::MAX, key.to_string()))
+            .collect();
+        held.push((3, "LIVE".into()));
+        let mut checked = std::collections::HashSet::new();
+        rank_held_public_warm_routes(&mut held, |key| {
+            assert_ne!(key, "LIVE");
+            assert!(checked.insert(key.to_owned()));
+            matches!(key, "GRAM" | "ALLO")
+        });
+        assert_eq!(checked.len(), 4);
+        // Removal starts at the end. Equal vetoes retain the usual key order.
+        assert_eq!(
+            held.iter().map(|(_, key)| key.as_str()).collect::<Vec<_>>(),
+            ["LIVE", "TRUST", "ZEREBRO", "ALLO", "GRAM"]
+        );
+    }
+
+    #[test]
+    fn held_public_leases_preserve_live_ranks_and_single_missing_route() {
+        let mut held = [(usize::MAX, "A".into()), (5, "B".into()), (2, "Z".into())];
+        rank_held_public_warm_routes(&mut held, |_| unreachable!());
+        assert_eq!(held.map(|(rank, _)| rank), [2, 5, usize::MAX]);
+        let mut tied = [(usize::MAX, "Z".into()), (usize::MAX, "A".into())];
+        rank_held_public_warm_routes(&mut tied, |_| false);
+        assert_eq!(tied.last().unwrap().1, "Z");
     }
 
     #[test]
