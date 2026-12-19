@@ -235,8 +235,8 @@ fn public_funding_warm_score(
 ) -> Option<f64> {
     use engine::{funding_guard, scanner_common as risk};
     let edge = |a, b| risk::directional_funding_edge_pct(&row.exchange_a, &row.direction, a, b);
-    let public = edge(row.funding_a, row.funding_b)?;
-    if public < risk::FUNDING_CAPTURE_WATCH_EDGE_PCT
+    let discovery_edge = edge(row.funding_a, row.funding_b)?;
+    if discovery_edge < risk::FUNDING_CAPTURE_WATCH_EDGE_PCT
         || row.spread.abs() > risk::FUNDING_CAPTURE_MAX_BASIS_PCT
     {
         return None;
@@ -257,7 +257,7 @@ fn public_funding_warm_score(
         .zip(funding_guard::cached_info(ctx, &row.exchange_b, &row.pair))
     {
         Some((a, b)) => edge(a.rate, b.rate)?,
-        None => public,
+        None => discovery_edge,
     };
     if raw < risk::FUNDING_CAPTURE_WATCH_EDGE_PCT {
         return None;
@@ -344,6 +344,20 @@ struct FundingWatch {
     score: f64,
 }
 
+impl FundingWatch {
+    fn priority(&self, spread: f64, entry_threshold: f64) -> Option<u8> {
+        // A positive capture after crossing both books is time sensitive.
+        // EMA candidates take precedence over marginal funding watches.
+        if self.near && self.prepare && self.score > 0.0 {
+            Some(2)
+        } else if spread >= entry_threshold {
+            Some(1)
+        } else {
+            self.near.then_some(0)
+        }
+    }
+}
+
 fn funding_watch(
     row: &shared::SpreadRow,
     profiles: &[settings::TradingSettings],
@@ -356,7 +370,9 @@ fn funding_watch(
 
     let mut watch = FundingWatch::default();
     let edge = |a, b| risk::directional_funding_edge_pct(&row.exchange_a, &row.direction, a, b);
-    let Some(public_edge) = edge(row.funding_a, row.funding_b)
+    // Both rates come from one discovery pass. Only material routes need
+    // another cache read in case the funding schedule changed since then.
+    let Some(discovery_edge) = edge(row.funding_a, row.funding_b)
         .filter(|v| *v >= risk::FUNDING_CAPTURE_WATCH_EDGE_PCT)
     else { return watch; };
     if !row.spread.is_finite() || row.spread.abs() > risk::FUNDING_CAPTURE_MAX_BASIS_PCT
@@ -386,7 +402,21 @@ fn funding_watch(
     }
     let rates = funding_guard::cached_info(ctx, &row.exchange_a, &row.pair)
         .zip(funding_guard::cached_info(ctx, &row.exchange_b, &row.pair));
-    let raw = rates.and_then(|(a, b)| edge(a.rate, b.rate)).unwrap_or(public_edge);
+    let raw = match rates {
+        Some((a, b)) => {
+            let Some(current) = edge(a.rate, b.rate)
+                .filter(|v| *v >= risk::FUNDING_CAPTURE_WATCH_EDGE_PCT)
+            else { return FundingWatch::default(); };
+            current
+        }
+        None => {
+            // A leg can expire between capture_watch and cached_info. Keep
+            // discovery data for a public refresh only.
+            watch.near = false;
+            watch.probe = true;
+            discovery_edge
+        }
+    };
     let credit = risk::conservative_funding_credit_pct(raw).unwrap_or_default();
     let fee = |exchange| engine::utils::get_exchange_fee(exchange, &row.pair, default_fee, ctx);
     let (fa, fb) = (fee(&row.exchange_a), fee(&row.exchange_b));
@@ -401,9 +431,8 @@ fn funding_watch(
             .is_some_and(|t| now >= *t && now - *t <= engine::utils::FEE_TTL_MS)
     });
     let above_floor = credit > 0.99 * 200.0 * (fa + fb) + risk::FUNDING_CAPTURE_MIN_PROFIT_PCT;
-    let eligible = watch.near && raw >= risk::FUNDING_CAPTURE_WATCH_EDGE_PCT;
-    watch.prepare = eligible && above_floor;
-    watch.check_fees_only = eligible && !above_floor && !fees_known;
+    watch.prepare = watch.near && above_floor;
+    watch.check_fees_only = watch.near && !above_floor && !fees_known;
     watch
 }
 
@@ -426,12 +455,15 @@ fn preparation_for_profile(
     now: i64,
 ) -> Preparation {
     use engine::scanner_common as risk;
-    let funding = (watch.prepare || watch.check_fees_only)
-        && row.spread.abs() <= profile.max_entry_spread
-        && engine::funding_guard::capture_watch(
-            ctx, &row.exchange_a, &row.exchange_b, &row.pair, profile.max_holding_time_ms, now,
-        ) == engine::funding_guard::CaptureWatch::Near;
-    if funding && watch.prepare {
+    // A refresh between ranking and preparation can change the rates or
+    // fees without moving either settlement. Revalidate only shortlisted
+    // funding routes and never promote a fee-only probe on this path.
+    let current = if watch.prepare || watch.check_fees_only {
+        funding_watch(row, std::slice::from_ref(profile), ctx, default_fee, now)
+    } else {
+        FundingWatch::default()
+    };
+    if watch.prepare && current.prepare {
         return Preparation::Full;
     }
     let ema_ready = row.spread >= profile.min_entry_spread * DISCOVERY_PREWARM_RATIO
@@ -453,7 +485,7 @@ fn preparation_for_profile(
         });
     if ema_ready {
         Preparation::Full
-    } else if funding && watch.check_fees_only {
+    } else if watch.check_fees_only && current.check_fees_only {
         Preparation::FeesOnly
     } else {
         Preparation::Skip
@@ -886,7 +918,7 @@ async fn main() -> Result<()> {
                     if real_profiles.iter().any(|profile| profile.is_active) {
                         discovery_ts.spread_threshold = 0.0;
                     }
-                    let observation_spreads = compute_spreads(&t_prices, 0.0, &discovery_ts);
+                    let observation_spreads = compute_spreads(&t_prices, 0.0, &discovery_ts, &t_e_ctx);
                     let watch_ms = engine::utils::now_ms();
                     let mut ranked = Vec::new();
                     let mut probes = Vec::new();
@@ -901,16 +933,7 @@ async fn main() -> Result<()> {
                         if watch.near && !watch.prepare && !watch.check_fees_only {
                             fee_filtered += 1;
                         }
-                        if row.spread >= entry_discovery_threshold || watch.near {
-                            // A positive capture after crossing both books is time sensitive.
-                            // EMA candidates take precedence over marginal funding watches.
-                            let priority = if watch.prepare && watch.score > 0.0 {
-                                2
-                            } else if row.spread >= entry_discovery_threshold {
-                                1
-                            } else {
-                                0
-                            };
+                        if let Some(priority) = watch.priority(row.spread, entry_discovery_threshold) {
                             ranked.push((row, watch, priority));
                         }
                     }
@@ -1074,7 +1097,7 @@ async fn main() -> Result<()> {
                                     return false;
                                 }
                                 match preparation_for_profile(
-                                    row, profile, watch, &t_e_ctx, ts.default_fee_rate, watch_ms,
+                                    row, profile, watch, &t_e_ctx, ts.default_fee_rate, now_ms as i64,
                                 ) {
                                     Preparation::Full => true,
                                     Preparation::FeesOnly => {
@@ -1870,6 +1893,111 @@ mod diagnostic_l2_tests {
         row.spread = -0.3;
         ctx.funding_rates.get_mut("kucoin:MOVRUSDT").unwrap().next_ts += 120_000;
         assert!(!watch(&row).near);
+    }
+
+    #[test]
+    fn both_capture_directions_recheck_rates_after_ranking() {
+        let p = settings::TradingSettings {
+            max_holding_time_ms: 600_000, hard_stop_percent: 0.4,
+            slippage_percent: 0.05, ..profile()
+        };
+        for (direction, rate_a) in [("kucoin>binance", 0.006), ("binance>kucoin", -0.006)] {
+            let ctx = state::EngineContext::default();
+            let now = engine::utils::now_ms();
+            let mut row = unstable_row();
+            row.direction = direction.into();
+            row.ask_a = 10.001;
+            row.bid_b = 10.019;
+            row.ask_b = 10.02;
+            row.spread = if rate_a > 0.0 {
+                (row.bid_a / row.ask_b - 1.0) * 100.0
+            } else {
+                (row.bid_b / row.ask_a - 1.0) * 100.0
+            };
+            row.funding_a = rate_a;
+            for (ex, rate) in [("kucoin", rate_a), ("binance", 0.0)] {
+                ctx.funding_rates.insert(format!("{ex}:{}", row.pair), state::FundingInfo {
+                    rate, next_ts: now + 240_000, fetched_at: now - 1,
+                });
+            }
+            let watch = || funding_watch(&row, std::slice::from_ref(&p), &ctx, 0.0005, now);
+            let prepare = |w| preparation_for_profile(&row, &p, w, &ctx, 0.0005, now);
+            let warm = || public_funding_warm_score(&row, &p, &ctx, now, 0.0006, 0.0005);
+            let threshold = p.min_entry_spread * DISCOVERY_PREWARM_RATIO;
+            let ranked = watch();
+            assert_eq!(ranked.priority(row.spread, threshold), Some(2));
+            assert_eq!(prepare(ranked), Preparation::Full);
+            assert!(warm().unwrap() > 0.0);
+
+            // A confirmed fee increase can also invalidate the old budget.
+            for ex in ["kucoin", "binance"] {
+                let key = format!("{ex}:{}", row.pair);
+                ctx.fee_rates.insert(key.clone(), 0.002);
+                ctx.fee_updated_ms.insert(key, now - 1);
+            }
+            assert_eq!(prepare(ranked), Preparation::Skip);
+            ctx.fee_updated_ms.clear();
+
+            // Same schedule, but the latest rate no longer covers the fees.
+            ctx.funding_rates.get_mut("kucoin:MOVRUSDT").unwrap().rate = rate_a / 3.0;
+            let fee_only = watch();
+            assert_eq!(prepare(fee_only), Preparation::FeesOnly);
+            assert_eq!(prepare(ranked), Preparation::Skip);
+            for weak in [0.0, -rate_a, f64::NAN] {
+                ctx.funding_rates.get_mut("kucoin:MOVRUSDT").unwrap().rate = weak;
+                let latest = watch();
+                assert_eq!(latest.priority(row.spread, threshold), None);
+                assert!(!latest.probe && !latest.prepare && !latest.check_fees_only);
+                assert_eq!(warm(), None);
+                assert_eq!(prepare(ranked), Preparation::Skip);
+                assert_eq!(prepare(fee_only), Preparation::Skip);
+            }
+
+            // A stale or missing rate leaves only the public schedule probe.
+            ctx.funding_rates.get_mut("kucoin:MOVRUSDT").unwrap().rate = rate_a;
+            ctx.funding_rates.get_mut("binance:MOVRUSDT").unwrap().fetched_at = now - 31_000;
+            let stale = watch();
+            assert!(stale.probe && !stale.near && !stale.prepare);
+            assert_eq!(prepare(ranked), Preparation::Skip);
+            ctx.funding_rates.remove("kucoin:MOVRUSDT");
+            let missing = watch();
+            assert!(missing.probe && !missing.near && !missing.prepare);
+            assert_eq!(prepare(ranked), Preparation::Skip);
+        }
+    }
+
+    #[test]
+    fn weaker_funding_keeps_eligible_ema_priority_and_preparation() {
+        let ctx = state::EngineContext::default();
+        let now = engine::utils::now_ms();
+        let p = settings::TradingSettings {
+            min_entry_spread: 0.4, min_structural_deviation: 0.05,
+            max_holding_time_ms: 600_000, ..profile()
+        };
+        let mut row = unstable_row();
+        row.has_structural_spread = true;
+        row.structural_min = 0.01;
+        row.bid_a = 10.045;
+        row.ask_a = 10.046;
+        row.bid_b = 9.999;
+        row.ask_b = 10.0;
+        row.spread = 0.45;
+        row.funding_a = 0.006;
+        for (ex, rate) in [("kucoin", row.funding_a), ("binance", 0.0)] {
+            ctx.funding_rates.insert(format!("{ex}:{}", row.pair), state::FundingInfo {
+                rate, next_ts: now + 240_000, fetched_at: now - 1,
+            });
+        }
+        let watch = || funding_watch(&row, std::slice::from_ref(&p), &ctx, 0.0005, now);
+        let ranked = watch();
+        assert!(ranked.prepare);
+        ctx.funding_rates.get_mut("kucoin:MOVRUSDT").unwrap().rate = 0.0001;
+        let weak = watch();
+        assert!(!weak.near && !weak.prepare && !weak.check_fees_only);
+        assert_eq!(weak.priority(row.spread, p.min_entry_spread * DISCOVERY_PREWARM_RATIO), Some(1));
+        for w in [ranked, weak] {
+            assert_eq!(preparation_for_profile(&row, &p, w, &ctx, 0.0005, now), Preparation::Full);
+        }
     }
 
     #[test]

@@ -196,6 +196,31 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(trade["estimated_metadata"])
         self.assertFalse(a.forward.open)
 
+    def test_closed_spreads_use_rounded_ioc_prices_and_keep_vwap_in_both_directions(self):
+        for short_a in (True, False):
+            with self.subTest(short_a=short_a):
+                analysis = watch.Analysis()
+                rows = copy.deepcopy(self.samples)
+                rows[-1]["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+                if not short_a:
+                    for row in rows:
+                        row["book_a"], row["book_b"] = row["book_b"], row["book_a"]
+                        sp = row["spread"]
+                        sp["direction"] = "kucoin>binance"
+                        sp["bidA"], sp["bidB"] = sp["bidB"], sp["bidA"]
+                        sp["askA"], sp["askB"] = sp["askB"], sp["askA"]
+                for row in rows[:6]:
+                    analysis.sample(row, self.profile)
+                analysis.sample(rows[-1], self.profile)
+                analysis.sample(self.next_books(rows[-1]), self.profile)
+                trade, = analysis.forward.closed
+                self.assertEqual(trade["outcome"], "TP")
+                self.assertAlmostEqual(trade["entry_vwap_gross_pct"], 1.1)
+                self.assertAlmostEqual(trade["entry_gross_pct"], (101.05 - 100.05) / 100.05 * 100)
+                short_fee, long_fee = (0.0005, 0.0006) if short_a else (0.0006, 0.0005)
+                fees = (101.05 + 100.01) * short_fee + (100.05 + 99.99) * long_fee
+                self.assertAlmostEqual(trade["net_usdt"], trade["quantity"] * (0.98 - fees))
+
     def test_gap_cannot_turn_into_virtual_winner(self):
         a = watch.Analysis()
         for row in self.samples[:6]:

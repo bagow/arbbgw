@@ -53,6 +53,36 @@ pub fn cached_info(ctx: &EngineContext, exchange: &str, pair: &str) -> Option<Fu
         .and_then(|info| valid_cached_timestamp(info.value(), now).map(|_| info.value().clone()))
 }
 
+/// Snapshot the small set of fresh, per-contract probes once per scan.
+/// Do not mix a single fresh leg with the other venue's slower ticker feed.
+#[derive(Default)]
+pub(crate) struct FundingSnapshot(
+    std::collections::HashMap<String, std::collections::HashMap<String, f64>>,
+);
+
+impl FundingSnapshot {
+    pub(crate) fn at(ctx: &EngineContext, now: i64) -> Self {
+        let mut rates = Self::default();
+        for row in ctx.funding_rates.iter() {
+            let Some((exchange, symbol)) = row.key().split_once(':') else {
+                continue;
+            };
+            let info = row.value();
+            if valid_cached_timestamp(info, now).is_some()
+                && info.rate.is_finite() && info.rate.abs() <= 0.1
+            {
+                rates.0.entry(symbol.to_owned()).or_default().insert(exchange.to_owned(), info.rate);
+            }
+        }
+        rates
+    }
+
+    pub(crate) fn pair(&self, pair: &str, a: &str, b: &str) -> Option<(f64, f64)> {
+        let venues = self.0.get(pair)?;
+        Some((*venues.get(a)?, *venues.get(b)?))
+    }
+}
+
 /// A clock probe needs public HTTP only. Keep leverage, open-order and depth
 /// requests out of this lane until the two settlements are actually close.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -386,6 +416,26 @@ mod tests {
             kucoin_current_cycle_rate(&serde_json::json!({"fundingFeeRate":-0.002})),
             None,
         );
+    }
+
+    #[test]
+    fn snapshot_requires_two_valid_funding_rates_at_the_same_clock() {
+        let ctx = EngineContext::default();
+        let now = 500_000;
+        let rate = |value, ts| FundingInfo { rate: value, next_ts: now + 90_000, fetched_at: ts };
+        let snapshot = || FundingSnapshot::at(&ctx, now).pair("TUSDT", "binance", "kucoin");
+        ctx.funding_rates.insert("binance:TUSDT".into(), rate(0.0002, now));
+        assert_eq!(snapshot(), None);
+        for bad in [
+            rate(0.005, now - CACHE_TTL_MS - 1), rate(0.005, now + 1),
+            rate(f64::NAN, now), rate(0.11, now),
+            FundingInfo { next_ts: now, ..rate(0.005, now) },
+        ] {
+            ctx.funding_rates.insert("kucoin:TUSDT".into(), bad);
+            assert_eq!(snapshot(), None);
+        }
+        ctx.funding_rates.insert("kucoin:TUSDT".into(), rate(-0.002, now - CACHE_TTL_MS));
+        assert_eq!(snapshot(), Some((0.0002, -0.002)));
     }
 
     #[test]

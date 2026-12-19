@@ -231,9 +231,14 @@ class Forward:
         pos = self.open.pop(key)
         lane, pair = key
         entry = pos["entry"]
+        # Forward prices both legs at their rounded IOC limits. Keep the
+        # signal's VWAP spread separate from the spread used for paper PnL.
+        sell, buy = ((entry["entry_a"], entry["entry_b"]) if entry["is_a_higher"]
+                     else (entry["entry_b"], entry["entry_a"]))
         trade = dict(lane=lane, pair=pair, direction=entry["route"][3],
                      entry_ms=entry["recorded_ms"], end_ms=when, outcome=reason,
-                     quantity=entry["quantity"], entry_gross_pct=entry["gross_pct"],
+                     quantity=entry["quantity"], entry_gross_pct=(sell - buy) / buy * 100,
+                     entry_vwap_gross_pct=entry["gross_pct"],
                      estimated_metadata=entry.get("estimated_metadata", False),
                      net_usdt=value)
         self.closed = (self.closed + [trade])[-24:]

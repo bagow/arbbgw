@@ -1,7 +1,7 @@
 //! Spread computation — ported from rust-collector, runs in-process.
 //! No HTTP serialization overhead; reads PriceMap directly from memory.
 
-use crate::state::PriceMap;
+use crate::state::{EngineContext, PriceMap};
 use dashmap::{DashMap, DashSet};
 use shared::{SpreadRow, TechnicalSettings, TradingSettings};
 use std::collections::HashMap;
@@ -358,6 +358,7 @@ pub fn compute_spreads(
     price_map: &PriceMap,
     min_vol_m: f64,
     ts: &TechnicalSettings,
+    ctx: &EngineContext,
 ) -> Vec<SpreadRow> {
     use std::sync::atomic::{AtomicI64, Ordering};
     static LAST_DIAG: AtomicI64 = AtomicI64::new(0);
@@ -371,6 +372,8 @@ pub fn compute_spreads(
         .as_secs_f64();
     let now_secs = now_f64 as u64;
     let now_ms = (now_f64 * 1000.0) as i64;
+
+    let funding = crate::engine::funding_guard::FundingSnapshot::at(ctx, now_ms);
 
     // Diagnostic logging — throttled to once per 30s
     let last_d = LAST_DIAG.load(Ordering::Relaxed);
@@ -520,7 +523,11 @@ pub fn compute_spreads(
                 let a_over_b = (data_a.bid - data_b.ask) / data_b.ask * 100.0;
                 let b_over_a = (data_b.bid - data_a.ask) / data_a.ask * 100.0;
                 let price_a_first = a_over_b >= b_over_a;
-                let funding_a_first = funding_direction(data_a.funding_rate, data_b.funding_rate);
+                // Resolve the direction before dropping the reverse price row.
+                // A later scanner check cannot recover a discarded funding route.
+                let (funding_a, funding_b) = funding.pair(sym, name_a, name_b)
+                    .unwrap_or((data_a.funding_rate, data_b.funding_rate));
+                let funding_a_first = funding_direction(funding_a, funding_b);
 
                 // ── STRUCTURAL SPREAD (MID-PRICE PREMIUM EMA) ──
                 let is_a_first = name_a < name_b;
@@ -635,8 +642,8 @@ pub fn compute_spreads(
                             .unwrap_or((data_b.last_updated as i64).saturating_mul(1_000)),
                         vol_a: data_a.vol,
                         vol_b: data_b.vol,
-                        funding_a: data_a.funding_rate,
-                        funding_b: data_b.funding_rate,
+                        funding_a,
+                        funding_b,
                         structural_spread: (structural_spread * 10000.0).round() / 10000.0,
                         spread_sigma_pct: (sigma_pct * 10000.0).round() / 10000.0,
                         structural_max: premium.max,
@@ -932,7 +939,7 @@ mod quality_tests {
             ..Default::default()
         };
         let prices = test_prices(pair, 0.0, 0.002);
-        let initial = compute_spreads(&prices, 0.0, &ts);
+        let initial = compute_spreads(&prices, 0.0, &ts, &EngineContext::default());
         assert_eq!(initial.len(), 2);
         assert!(initial
             .iter()
@@ -942,7 +949,7 @@ mod quality_tests {
             1
         );
 
-        let rows = compute_spreads(&prices, 0.0, &ts);
+        let rows = compute_spreads(&prices, 0.0, &ts, &EngineContext::default());
         assert_eq!(rows.len(), 2);
         let (price, funding) = (&rows[0], &rows[1]);
         assert_eq!(price.direction, "binance>kucoin");
@@ -1048,11 +1055,11 @@ mod quality_tests {
         assert_eq!(map.get(&key).unwrap().last_ts, history.last().unwrap().0);
 
         map.get_mut(&key).unwrap().last_ts -= 60.0;
-        let rows = compute_spreads(&prices, 0.0, &ts);
+        let rows = compute_spreads(&prices, 0.0, &ts, &EngineContext::default());
         assert!(rows[0].structural_verified && rows[0].has_structural_spread);
 
         map.get_mut(&key).unwrap().last_ts -= MAX_HISTORY_GAP_SECS + 1.0;
-        let rows = compute_spreads(&prices, 0.0, &ts);
+        let rows = compute_spreads(&prices, 0.0, &ts, &EngineContext::default());
         assert!(!rows[0].structural_verified && !rows[0].has_structural_spread);
         assert!(unverified_ema_keys().contains(&key));
 
@@ -1062,7 +1069,7 @@ mod quality_tests {
         }
         assert_eq!(warmup_ema_from_premiums(&stale, &ts), 0);
         assert_eq!(warmup_ema_from_premiums(&history, &ts), 1);
-        let rows = compute_spreads(&prices, 0.0, &ts);
+        let rows = compute_spreads(&prices, 0.0, &ts, &EngineContext::default());
         assert!(rows[0].structural_verified && rows[0].has_structural_spread);
     }
 
@@ -1075,7 +1082,7 @@ mod quality_tests {
             warmup_ema_from_premiums(&positive_history(pair, 80), &ts),
             1
         );
-        let rows = compute_spreads(&prices, 0.0, &ts);
+        let rows = compute_spreads(&prices, 0.0, &ts, &EngineContext::default());
         assert_eq!(rows.len(), 1);
         assert!(rows[0].structural_verified);
         assert!(!rows[0].has_structural_spread);
@@ -1091,10 +1098,57 @@ mod quality_tests {
             ..Default::default()
         };
         for (a, b) in [(0.002, 0.0), (0.0, 0.0001), (f64::NAN, 0.002)] {
-            let rows = compute_spreads(&test_prices("TESTALIGNEDUSDT", a, b), 0.0, &ts);
+            let rows = compute_spreads(&test_prices("TESTALIGNEDUSDT", a, b), 0.0, &ts, &EngineContext::default());
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].direction, "binance>kucoin");
         }
+    }
+
+    #[test]
+    fn per_contract_rates_can_add_or_remove_the_opposing_direction() {
+        let pair = "TESTCONTRACTWATCHUSDT";
+        let market = |a, b| {
+            let quotes = test_prices(pair, a, b);
+            {
+                let mut venue = quotes.get_mut("binance").unwrap();
+                let quote = venue.get_mut(pair).unwrap();
+                quote.bid = 100.25;
+                quote.ask = 100.26;
+                quote.price = 100.255;
+            }
+            quotes
+        };
+        let prices = market(0.0008, 0.0);
+        let ctx = EngineContext::default();
+        let ts = TechnicalSettings { spread_threshold: 0.2, ..Default::default() };
+        let now = crate::engine::utils::now_ms();
+        let set = |exchange: &str, rate, fetched_at| {
+            ctx.funding_rates.insert(format!("{exchange}:{pair}"), crate::state::FundingInfo {
+                rate, next_ts: now + 120_000, fetched_at,
+            });
+        };
+        set("kucoin", 0.005, now);
+        assert_eq!(compute_spreads(&prices, 0.0, &ts, &ctx).len(), 1);
+        set("binance", 0.0, now);
+        let rows = compute_spreads(&prices, 0.0, &ts, &ctx);
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert!(row.spread.abs() <= crate::engine::scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT);
+            let rates = if row.exchange_a == "binance" {
+                (row.funding_a, row.funding_b)
+            } else {
+                (row.funding_b, row.funding_a)
+            };
+            assert_eq!(rates, (0.0, 0.005));
+        }
+        assert!(rows.iter().any(|r| r.direction == "kucoin>binance"));
+        set("binance", 0.0, now - 60_000);
+        assert_eq!(compute_spreads(&prices, 0.0, &ts, &ctx).len(), 1);
+        let outdated = market(0.0, 0.005);
+        set("binance", 0.0049, now);
+        let rows = compute_spreads(&outdated, 0.0, &ts, &ctx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].direction, "binance>kucoin");
     }
 
     #[test]
@@ -1104,11 +1158,11 @@ mod quality_tests {
             spread_threshold: 2.0,
             ..Default::default()
         };
-        let rows = compute_spreads(&prices, 0.0, &ts);
+        let rows = compute_spreads(&prices, 0.0, &ts, &EngineContext::default());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].direction, "kucoin>binance");
         ts.spread_max = 0.5;
-        assert!(compute_spreads(&prices, 0.0, &ts).is_empty());
+        assert!(compute_spreads(&prices, 0.0, &ts, &EngineContext::default()).is_empty());
     }
 
     #[test]

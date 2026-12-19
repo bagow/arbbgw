@@ -42,14 +42,15 @@ class ResultsTests(unittest.TestCase):
         row = dict(lane="ema_next", pair="ALLOUSDT", entry_ms=now-993, end_ms=now,
                    outcome="MISSING_BOOKS", entry_gross_pct=0.70567, net_usdt=None)
         self.state["analysis"]["paper_closed"] = [row, dict(row, lane="tight_next", outcome="TP",
-                                                            net_usdt=0.011)]
+                                                            entry_gross_pct=0.65239,
+                                                            entry_vwap_gross_pct=0.7001, net_usdt=0.011)]
         report = results.render(self.state, now)
         live, paper = report.split("## Виртуальные сделки")
         self.assertIn("прибыльных пар 0", live)
         self.assertNotIn("ALLOUSDT", live)
         self.assertIn("Ожидается первый снимок", live)
-        self.assertIn("0.7057 | 0.993 | нет оценки выхода более 750 мс | —", paper)
-        self.assertIn("цель | +0.01100000", paper)
+        self.assertIn("0.7057 | — | 0.993 | нет оценки выхода более 750 мс | —", paper)
+        self.assertIn("0.7001 | 0.6524 | 0.993 | цель | +0.01100000", paper)
 
     def test_display_reconciled_costs_and_exit_signal_only_where_available(self):
         now = self.state["as_of_ms"]

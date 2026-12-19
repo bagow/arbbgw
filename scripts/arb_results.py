@@ -226,18 +226,21 @@ def render(s, now, offline=False):
     if closed:
         lines += ["", "### Последние проверки в моделях", "",
                   "Время сигнала указано по Киеву. Длительность отсчитывается от сигнала до конца проверки. "
-                  "Спред рассчитан по средним ценам на весь объём. Итог оценивается по предельным "
-                  "ценам входа и худшим уровням выхода с комиссиями. Прочерк означает, что итог неизвестен.",
-                  "", "| Сигнал | Пара | Модель | Спред, % | Длительность, с | Исход | Чистыми, USDT |",
-                  "|---|---|---|---:|---:|---|---:|"]
+                  "VWAP показывает спред по средним ценам на весь объём, IOC — по округлённым лимитам входа. "
+                  "Итог учитывает лимиты входа, худшие уровни выхода и комиссии. Прочерк означает, что данных нет.",
+                  "", "| Сигнал | Пара | Модель | VWAP, % | IOC, % | Длительность, с | Исход | Чистыми, USDT |",
+                  "|---|---|---|---:|---:|---:|---|---:|"]
         for row in reversed(closed[-24:]):
             net = row["net_usdt"]
             result = "—" if net is None else f"{net:+.8f}"
             duration = (row["end_ms"] - row["entry_ms"]) / 1000
             name = MODEL.get(row["lane"], row["lane"])
             reason = OUTCOME.get(row["outcome"], row["outcome"])
+            # Older reports contain only the original VWAP in entry_gross_pct.
+            vwap = row.get("entry_vwap_gross_pct", row["entry_gross_pct"])
+            ioc = f"{row['entry_gross_pct']:.4f}" if "entry_vwap_gross_pct" in row else "—"
             lines.append(f"| {stamp(row['entry_ms'])} | {row['pair']} | {name} | "
-                         f"{row['entry_gross_pct']:.4f} | {duration:.3f} | {reason} | {result} |")
+                         f"{vwap:.4f} | {ioc} | {duration:.3f} | {reason} | {result} |")
     return "\n".join(lines) + "\n"
 
 

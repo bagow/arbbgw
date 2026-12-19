@@ -12,14 +12,11 @@ use reqwest::Client;
 use shared::{TechnicalSettings, TradeSignal, TradingSettings};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
 };
 
 static ENTRY_BUSY: AtomicBool = AtomicBool::new(false);
-static LAST_CANDIDATE_PREWARM: std::sync::atomic::AtomicI64 =
-    std::sync::atomic::AtomicI64::new(0);
-static CANDIDATE_PREWARM_INFLIGHT: OnceLock<DashSet<String>> = OnceLock::new();
-static CANDIDATE_PREWARM_LAST_ATTEMPT: OnceLock<DashMap<String, i64>> = OnceLock::new();
+static CANDIDATE_PREWARM: OnceLock<Mutex<CandidatePrewarm>> = OnceLock::new();
 static BINANCE_DEPTH_PREWARM_INFLIGHT: OnceLock<DashSet<String>> = OnceLock::new();
 static LAST_BINANCE_DEPTH_PREWARM: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
@@ -598,10 +595,64 @@ pub fn prewarm_kucoin_execution_book(
     true
 }
 
-/// Warm the slow, pair-specific checks while L2 is approaching the entry
-/// threshold. This never opens exposure. The final entry still fetches live
-/// positions, orders and balances and re-prices both executable books.
-/// Returns true when this route consumed the single scheduling slot for the tick.
+#[derive(Default)]
+struct CandidatePrewarm {
+    last_start: Option<i64>,
+    attempts: std::collections::HashMap<String, i64>,
+    inflight: std::collections::HashSet<String>,
+}
+
+struct CandidateSlot<'a> {
+    lane: &'a Mutex<CandidatePrewarm>,
+    pair: String,
+}
+
+impl Drop for CandidateSlot<'_> {
+    fn drop(&mut self) {
+        let mut state = self.lane.lock().unwrap_or_else(|e| e.into_inner());
+        state.inflight.remove(&self.pair);
+    }
+}
+
+enum PrewarmDecision<'a> {
+    Next,
+    Busy,
+    Start(CandidateSlot<'a>),
+}
+
+fn reserve_candidate<'a>(
+    lane: &'a Mutex<CandidatePrewarm>,
+    exchange_a: &str,
+    exchange_b: &str,
+    pair: &str,
+    leverage: f64,
+    fees_only: bool,
+    now: i64,
+) -> PrewarmDecision<'a> {
+    // A fee probe and a full preflight share one pair lock. Keep their retry
+    // clocks separate so a completed probe can be upgraded on a later tick.
+    let route = format!("{exchange_a}:{exchange_b}:{pair}:{leverage}:{fees_only}");
+    let mut state = lane.lock().unwrap_or_else(|e| e.into_inner());
+    if state.inflight.contains(pair)
+        || state.attempts.get(&route)
+            .is_some_and(|stamp| now.saturating_sub(*stamp) < CANDIDATE_PREWARM_RETRY_MS)
+    {
+        return PrewarmDecision::Next;
+    }
+    if state.inflight.len() >= 2
+        || state.last_start.is_some_and(|t| now.saturating_sub(t) < CANDIDATE_PREWARM_INTERVAL_MS)
+    {
+        return PrewarmDecision::Busy;
+    }
+    state.attempts.retain(|_, t| now.saturating_sub(*t) < CANDIDATE_PREWARM_RETRY_MS);
+    state.last_start = Some(now);
+    state.attempts.insert(route, now);
+    state.inflight.insert(pair.to_owned());
+    PrewarmDecision::Start(CandidateSlot { lane, pair: pair.to_owned() })
+}
+
+/// Returns true when a job started or the global lane is full for this tick.
+/// A pending job for one pair leaves other ranked candidates eligible.
 pub fn prewarm_candidate(
     exchange_a: &str,
     exchange_b: &str,
@@ -615,39 +666,20 @@ pub fn prewarm_candidate(
     if candidate_is_prepared(exchange_a, exchange_b, pair, leverage, &ctx) {
         return false;
     }
-    let route_key = format!("{exchange_a}:{exchange_b}:{pair}:{leverage}:{fees_only}");
-    let inflight = CANDIDATE_PREWARM_INFLIGHT.get_or_init(DashSet::new);
-    if inflight.contains(&route_key) {
-        return true;
-    }
-    let now = now_ms();
-    if CANDIDATE_PREWARM_LAST_ATTEMPT
-        .get_or_init(DashMap::new)
-        .get(&route_key)
-        .is_some_and(|stamp| now >= *stamp && now - *stamp < CANDIDATE_PREWARM_RETRY_MS)
-    {
-        // Let the caller consider the next candidate instead of allowing one
-        // persistently unsupported symbol to monopolize the prewarm lane.
-        return false;
-    }
-    let previous = LAST_CANDIDATE_PREWARM.load(Ordering::Acquire);
-    if now - previous < CANDIDATE_PREWARM_INTERVAL_MS
-        || LAST_CANDIDATE_PREWARM
-            .compare_exchange(previous, now, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-    {
-        return true;
-    }
-    if !inflight.insert(route_key.clone()) {
-        return true;
-    }
-    CANDIDATE_PREWARM_LAST_ATTEMPT
-        .get_or_init(DashMap::new)
-        .insert(route_key.clone(), now);
+    let lane = CANDIDATE_PREWARM.get_or_init(Mutex::default);
+    let slot = match reserve_candidate(
+        lane, exchange_a, exchange_b, pair, leverage, fees_only, now_ms(),
+    ) {
+        PrewarmDecision::Next => return false,
+        PrewarmDecision::Busy => return true,
+        PrewarmDecision::Start(slot) => slot,
+    };
     let exchange_a = exchange_a.to_string();
     let exchange_b = exchange_b.to_string();
     let pair = pair.to_string();
     tokio::spawn(async move {
+        // Release the pair on success, error, panic or cancellation.
+        let _slot = slot;
         let started_ms = now_ms();
         let result = match (get_connector(&exchange_a), get_connector(&exchange_b)) {
             (Some(ca), Some(cb)) if fees_only => {
@@ -752,9 +784,6 @@ pub fn prewarm_candidate(
                 error,
             ),
         }
-        CANDIDATE_PREWARM_INFLIGHT
-            .get_or_init(DashSet::new)
-            .remove(&route_key);
     });
     true
 }
@@ -1859,6 +1888,49 @@ async fn manage(
 #[cfg(test)]
 mod transport_tests {
     use super::*;
+
+    #[test]
+    fn pending_top_candidate_leaves_the_next_tick_available_to_another_pair() {
+        use super::PrewarmDecision::{Busy, Next, Start};
+        let lane = Mutex::default();
+        let reserve = |pair: &str, now| {
+            reserve_candidate(&lane, "binance", "kucoin", pair, 2.0, false, now)
+        };
+        let Start(a) = reserve("AUSDT", 10_000) else { panic!("first slot") };
+        assert!(matches!(reserve("BUSDT", 10_000), Busy));
+        assert!(matches!(reserve("BUSDT", 10_999), Busy));
+
+        // A remains first in the new tick's ranking while its HTTP calls run.
+        assert!(matches!(reserve("AUSDT", 11_000), Next));
+        let Start(b) = reserve("BUSDT", 11_000) else { panic!("second slot") };
+        assert!(matches!(reserve("CUSDT", 12_000), Busy));
+        drop(a);
+        assert!(matches!(reserve("AUSDT", 12_001), Next));
+        let Start(c) = reserve("CUSDT", 12_001) else { panic!("released slot") };
+        drop((b, c));
+        assert!(matches!(reserve("AUSDT", 14_999), Next));
+        assert!(matches!(reserve("AUSDT", 15_000), Start(_)));
+    }
+
+    #[test]
+    fn fee_probe_and_full_preflight_exclude_each_other_even_across_ticks() {
+        use super::PrewarmDecision::{Next, Start};
+        let lane = Mutex::default();
+        let reserve = |fees_only, now| {
+            reserve_candidate(&lane, "binance", "kucoin", "AUSDT", 2.0, fees_only, now)
+        };
+        let Start(probe) = reserve(true, 10_000) else { panic!("fee probe") };
+        assert!(matches!(reserve(false, 11_000), Next));
+        // Dropping an unpolled task releases the pair. A probe doesn't consume
+        // the five-second retry window for a full preflight.
+        drop(async move {
+            let _slot = probe;
+        });
+        let Start(full) = reserve(false, 11_001) else { panic!("full preflight") };
+        assert!(matches!(reserve(true, 16_000), Next));
+        drop(full);
+        assert!(matches!(reserve(true, 16_001), Start(_)));
+    }
 
     #[test]
     fn hot_path_requires_a_fresh_open_order_clear_verdict() {

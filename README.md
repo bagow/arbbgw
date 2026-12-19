@@ -29,6 +29,10 @@ The default strategy uses an executable L2 spread, a verified EMA structural bas
 
 ### Candidate selection and execution
 
+Discovery uses the two per-contract funding rates together if both were refreshed within 30 seconds and their settlement times are still valid. Otherwise it keeps the two ticker rates for public discovery. The scanner rechecks the rates, settlement times and fee budget before scheduling private work.
+
+The preparation queue starts at most one job per second and can work on two different symbols at once. A pending job leaves the next free slot available for another symbol. Fee-only and full preparation for the same symbol never overlap.
+
 A public probe checks the two settlement clocks before a funding watch can use the private preflight queue. A near-settlement route below the estimated four-fee floor can use an idle slot to verify fees without changing leverage. The scanner estimates the remaining funding credit after unwinding the actual quantity. The order of the candidates can change without restarting confirmation on another venue pair. At most one confirmed route per profile and symbol goes to the executor in a cycle.
 
 The scanner confirms updates from the same books it priced. The full stop buffer is required at VWAP. Before reserving any orders the executor tests both rounded IOC prices at the initial movement allowance, then half, a quarter and zero if needed. Both limits must reach the last consumed level and pass the remaining budget and stop checks. This search happens locally and never resubmits an order. Closing quotes use each leg's remaining size and the receipt times of the exact snapshots that supplied the prices.
