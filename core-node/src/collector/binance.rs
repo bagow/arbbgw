@@ -955,7 +955,14 @@ fn apply_book_ticker(
     received_ms: i64,
     l2_books: Option<&L2OrderbookMap>,
 ) -> bool {
-    if !ticker.symbol.ends_with("USDT") {
+    // Receipt time can be newer than an in-flight depth snapshot even
+    // when the discovery quote predates it. Never advance the exchange
+    // clock from an undated WS or REST row.
+    let event_ms = ticker.event_ms;
+    if !ticker.symbol.ends_with("USDT")
+        || event_ms <= 0
+        || !(0..=2_000).contains(&(received_ms - event_ms))
+    {
         return false;
     }
     // While a fresh execution-depth stream owns a candidate, its top of book
@@ -987,17 +994,6 @@ fn apply_book_ticker(
         || bid_quantity < 0.0
         || ask_quantity < 0.0
     {
-        return false;
-    }
-    let event_ms = if ticker.event_ms > 0 {
-        ticker.event_ms
-    } else {
-        received_ms
-    };
-    // A ten-second-old discovery quote manufactures phantom spreads and churns
-    // L2 subscriptions; executable books are gated at 750 ms anyway. Keep a
-    // generous bound for slow discovery streams without accepting stale prices.
-    if !(0..=2_000).contains(&(received_ms - event_ms)) {
         return false;
     }
     // Second-precision ordering allowed an older WS/REST quote from the same
@@ -2255,6 +2251,37 @@ mod tests {
         };
         assert!(!apply_book_ticker(&mut venue, stale, 1_000_100, None));
         assert_eq!(venue[symbol].bid, 100.0);
+    }
+
+    #[test]
+    fn undated_discovery_cannot_mask_fresh_depth_or_poison_the_source_clock() {
+        let symbol = "NOCLOCKUSDT";
+        let mut venue = std::collections::HashMap::from([(
+            symbol.to_string(),
+            TickerData {
+                vol: 42.0,
+                ..Default::default()
+            },
+        )]);
+        let raw = serde_json::json!({
+            "s": symbol, "b": "99.99", "B": "1", "a": "100.01", "A": "1"
+        });
+        for key in ["E", "time"] {
+            for stamp in [None, Some(0), Some(-1)] {
+                let mut row = raw.clone();
+                if let Some(stamp) = stamp {
+                    row[key] = serde_json::json!(stamp);
+                }
+                let ticker = serde_json::from_value(row).unwrap();
+                assert!(!apply_book_ticker(&mut venue, ticker, 1_001_000, None));
+                assert_eq!(ticker_source_ms(symbol), None);
+                assert_eq!(venue[symbol].last_updated, 0);
+            }
+        }
+        publish_depth_ticker(&mut venue, symbol, (101.99, 3.0), (102.01, 2.0), 1_000_950);
+        assert_eq!(ticker_source_ms(symbol), Some(1_000_950));
+        assert_eq!(venue[symbol].price, 102.0);
+        assert_eq!(venue[symbol].vol, 42.0);
     }
 
     #[test]
