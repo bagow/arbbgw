@@ -42,14 +42,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Offline report tests and JavaScript syntax
+        id: offline
         run: |
-          python3 -B -m unittest discover -s scripts -p 'test_*.py'
-          node --check public/trading.js
-          node --check public/chart.js
-          node --check src/index.js
+          set -eo pipefail
+          python3 --version | tee ci-offline.log
+          python3 -B -m unittest discover -s scripts -p 'test_*.py' 2>&1 | tee -a ci-offline.log
+          node --version | tee -a ci-offline.log
+          for file in public/trading.js public/chart.js src/index.js; do
+            node --check "$file" 2>&1 | tee -a ci-offline.log
+          done
       - name: Setup Rust
+        id: toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo
+        id: cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "."
@@ -70,6 +76,8 @@ jobs:
         timeout-minutes: 2
         run: |
           set -eu
+          # Record setup failures even if the workspace check never started.
+          printf '%s\n' 'offline=${{ steps.offline.outcome }}' 'toolchain=${{ steps.toolchain.outcome }}' 'cache=${{ steps.cache.outcome }}' > ci-setup.log
           export GIT_INDEX_FILE="$RUNNER_TEMP/arb-ci-report-index"
           git read-tree --empty
           git add -f ci-*.log
