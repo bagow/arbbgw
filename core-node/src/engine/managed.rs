@@ -2198,6 +2198,7 @@ async fn manage(
         .is_some_and(|d| now_ms() >= d);
     let timed =
         t.plan.settings.max_holding_time_ms > 0 && elapsed > t.plan.settings.max_holding_time_ms;
+    let quote_clock = std::time::Instant::now();
     let quote_ms = now_ms();
     // The full-size exit quote validates both exchange and local receipt
     // clocks on both books. A separate, slower discovery ticker must not
@@ -2363,9 +2364,6 @@ async fn manage(
         decision["exit_marks"] = serde_json::json!(&*marks);
     }
     let decision = decision.to_string();
-    if t.state == "OPEN" {
-        tracing::info!(id = t.id, decision = %decision, "[managed] exit_decision");
-    }
     let mut legs = vec![
         ("A", a.remaining(), quotes.map(|(qa, _)| qa.worst_price)),
         ("B", b.remaining(), quotes.map(|(_, qb)| qb.worst_price)),
@@ -2410,10 +2408,32 @@ async fn manage(
         }
         close_orders.push(request(&t, leg, qty, limit, true));
     }
-    dispatch_exit_batch(j, &close_orders, Some(decision), |order| {
-        dispatch_prepared(j, order, http, keys, None)
+    // Keep the durable decision in both intents, but defer diagnostic
+    // output until after both dispatches. A blocked logger must not hold
+    // either order between the quote and the connector.
+    let log_decision = (t.state == "OPEN").then(|| decision.clone());
+    let starts = [AtomicU64::new(0), AtomicU64::new(0)];
+    let offsets = &starts;
+    let quote_to_prepare_us = quote_clock.elapsed().as_micros();
+    let dispatched = dispatch_exit_batch(j, &close_orders, Some(decision), |order| async move {
+        let leg = usize::from(order.leg == "B");
+        offsets[leg].store(quote_clock.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        dispatch_prepared(j, order, http, keys, None).await
     })
-    .await?;
+    .await;
+    if let Some(decision) = log_decision {
+        let offset = |leg: usize| {
+            let ns = starts[leg].load(Ordering::Relaxed);
+            (ns != 0).then_some(ns / 1_000)
+        };
+        tracing::info!(
+            id = t.id, quote_to_prepare_us = %quote_to_prepare_us,
+            quote_to_start_a_us = ?offset(0), quote_to_start_b_us = ?offset(1),
+            quote_to_join_us = %quote_clock.elapsed().as_micros(),
+            decision = %decision, "[managed] exit_decision"
+        );
+    }
+    dispatched?;
     // A disconnected lane must not generate a fresh intent and a FULL
     // transaction every 10 ms. Always project a newly flat position, even
     // when the final fill arrived by reconciliation and no send was needed.

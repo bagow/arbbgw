@@ -678,11 +678,7 @@ impl Journal {
         let (persist, local_peak) = {
             let mut entry = throttle.entry(id).or_insert((0, 0.0));
             entry.1 = entry.1.max(net_percent);
-            let due = now.saturating_sub(entry.0) >= PERSIST_INTERVAL_MS;
-            if due {
-                entry.0 = now;
-            }
-            (due, entry.1)
+            (now.saturating_sub(entry.0) >= PERSIST_INTERVAL_MS, entry.1)
         };
         if !persist {
             return Ok(local_peak);
@@ -691,7 +687,10 @@ impl Journal {
             c.execute("UPDATE trades SET last_price_a=?,last_price_b=?,curr_gross_pnl=?,peak_net_percent=MAX(peak_net_percent,?),current_net_estimate=?*entry_price_a*opened_qty_a/100.0,valuation_ms=? WHERE id=?",params![pa,pb,gross,local_peak,net_percent,now,id])?;
             c.query_row("SELECT peak_net_percent FROM trades WHERE id=?",[id],|r|r.get(0)).map_err(Into::into)
         }).await?;
+        // The first write after a restart also loads the durable peak.
+        // A failed write or read must leave the next tick eligible to retry.
         if let Some(mut entry) = throttle.get_mut(&id) {
+            entry.0 = now;
             entry.1 = entry.1.max(peak);
         }
         Ok(peak)
@@ -1758,6 +1757,35 @@ mod tests {
             j.reserve_and_prepare_entry(next, &new_entry_orders()).await.unwrap(),
             EntryReservation::DailyLossLimit(loss) if (loss + 0.4).abs() < 1e-10
         ));
+    }
+
+    #[tokio::test]
+    async fn valuation_failure_does_not_hide_the_persisted_peak_until_the_next_interval() {
+        let j = setup().await;
+        let id = 42_050i64;
+        j.db.call(move |c| {
+            c.execute(
+                "INSERT INTO trades(id,pair,exchange_a,exchange_b,direction,volume,entry_price_a,entry_price_b,
+                     entry_spread,entry_time,highest_spread_reached,status,opened_qty_a,peak_net_percent)
+                 VALUES(?,'PEAKUSDT','gate','binance','gate>binance',100,10,9,1,1,1,'OPEN',10,0.60)",
+                [id],
+            )?;
+            c.execute_batch(
+                "CREATE TEMP TRIGGER fail_mark BEFORE UPDATE OF valuation_ms ON trades
+                 BEGIN SELECT RAISE(ABORT, 'valuation unavailable'); END;",
+            )?;
+            Ok(())
+        }).await.unwrap();
+        assert!(j.mark_to_market(id, 10.0, 9.0, -0.01, -0.01).await.is_err());
+        let cache = MARK_TO_MARKET_THROTTLE.get().unwrap();
+        assert_eq!(cache.get(&id).unwrap().0, 0);
+        j.db.call(|c| {
+            c.execute_batch("DROP TRIGGER fail_mark")?;
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(j.mark_to_market(id, 10.0, 9.0, -0.02, -0.02).await.unwrap(), 0.60);
+        assert!(cache.get(&id).unwrap().0 > 0);
+        assert_eq!(cache.remove(&id).unwrap().1.1, 0.60);
     }
 
     #[tokio::test]

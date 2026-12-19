@@ -79,6 +79,8 @@ The entry transaction stages the trade and both orders, then rechecks local read
 
 Each acknowledged leg normally persists its receipt and dispatch events in one synchronous SQLite transaction. These events use the receipt timestamp. Read them in event ID order. If the audit write fails, the engine attempts to persist the receipt separately with the same timestamp, reports the error and never resends the order. Both send intents are still committed before dispatch.
 
+On the first exit from an open position, the engine logs elapsed microseconds from quote evaluation to the start of journal preparation, each leg's local dispatch after the intent commit, and the return of the dispatch batch. A missing leg has no start offset. These timings include local work and can include network waits in the batch duration. Use actual fills for realized spread and fees.
+
 ## Safety and accounting
 
 Trade states are `ENTRY → OPEN → CLOSING → CLOSED`; `RECONCILING` means an exchange outcome is still unknown, and `CANCELLED` means no entry fill. Each leg tracks opened and closed base quantity separately.
