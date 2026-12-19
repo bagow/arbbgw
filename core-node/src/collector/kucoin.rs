@@ -745,20 +745,19 @@ fn pro_nanosecond_timestamp_ms(value: &Value) -> Option<i64> {
 /// without ever treating a delayed delta as current market data.
 fn pro_book_update_ms(message: &Value, received_ms: i64) -> Option<(i64, bool)> {
     let push_ms = pro_nanosecond_timestamp_ms(&message["P"])?;
-    if !crate::engine::utils::local_timestamp_is_fresh(received_ms, push_ms, 750) {
+    // Both wire timestamps precede this read. The tolerance for a concurrent
+    // local cache writer would let a future push supersede valid later frames.
+    if !(0..=750).contains(&received_ms.saturating_sub(push_ms)) {
         return None;
     }
     let matching_ms = pro_nanosecond_timestamp_ms(&message["d"]["M"])?;
+    let matching_age = received_ms.saturating_sub(matching_ms);
+    if matching_age < 0 {
+        return None;
+    }
     match message["t"].as_str()? {
-        "snapshot" => Some((
-            push_ms,
-            !crate::engine::utils::local_timestamp_is_fresh(received_ms, matching_ms, 750),
-        )),
-        "delta"
-            if crate::engine::utils::local_timestamp_is_fresh(received_ms, matching_ms, 750) =>
-        {
-            Some((push_ms, false))
-        }
+        "snapshot" => Some((push_ms, matching_age > 750)),
+        "delta" if matching_age <= 750 => Some((push_ms, false)),
         _ => None,
     }
 }
@@ -2175,6 +2174,50 @@ mod tests {
             "d": {"M": 9_000_000_000i64}
         });
         assert_eq!(pro_book_update_ms(&stale_push, 10_100), None);
+    }
+
+    #[test]
+    fn pro_wire_clocks_enforce_receipt_and_the_exact_freshness_limit() {
+        let check = |kind: &str, push: i64, matched: i64| {
+            pro_book_update_ms(&json!({
+                "t":kind, "P":push * 1_000_000, "d":{"M":matched * 1_000_000}
+            }), 10_000)
+        };
+        for kind in ["snapshot", "delta"] {
+            assert_eq!(check(kind, 10_000, 10_000), Some((10_000, false)));
+            assert_eq!(check(kind, 9_250, 9_250), Some((9_250, false)));
+            assert_eq!(check(kind, 9_249, 9_249), None);
+            assert_eq!(check(kind, 10_001, 10_000), None);
+            assert_eq!(check(kind, 10_000, 10_001), None);
+            assert_eq!(check(kind, 10_000, 50_000), None);
+        }
+        assert_eq!(check("snapshot", 10_000, 9_249), Some((10_000, true)));
+        assert_eq!(check("delta", 10_000, 9_249), None);
+    }
+
+    #[test]
+    fn future_pro_frames_cannot_replace_the_base_or_advance_its_sequence() {
+        let mut book = ProBook::default();
+        let event = |kind: &str, seq: i64, push: i64, matched: i64, bid: i64| {
+            json!({"t":kind, "P":push * 1_000_000, "d":{
+                "O":seq, "C":seq, "M":matched * 1_000_000,
+                "b":[[bid, 1]], "a":[[103, 1]]
+            }})
+        };
+        let base = event("snapshot", 10, 9_900, 1_000, 100);
+        assert_eq!(advance_pro_book(&mut book, &base, 10_000).unwrap(), Some((9_900, true)));
+        for kind in ["snapshot", "delta"] {
+            for (push, matched) in [(10_001, 10_000), (10_000, 10_001), (9_000, 10_001)] {
+                let bad = event(kind, 11, push, matched, 102);
+                assert_eq!(advance_pro_book(&mut book, &bad, 10_000).unwrap(), None);
+                assert_eq!(book.sequence, 10);
+                assert_eq!(book.bids.keys().next_back().unwrap().0, 100.0);
+            }
+        }
+        let valid = event("delta", 11, 10_000, 9_999, 101);
+        assert_eq!(advance_pro_book(&mut book, &valid, 10_000).unwrap(), Some((10_000, false)));
+        assert_eq!(book.sequence, 11);
+        assert_eq!(book.bids.keys().next_back().unwrap().0, 101.0);
     }
 
     #[test]

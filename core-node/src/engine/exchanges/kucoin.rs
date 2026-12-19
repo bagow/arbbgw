@@ -72,11 +72,11 @@ fn parse_public_depth_snapshot(
         .or_else(|| data["ts"].as_str().and_then(|raw| raw.parse().ok()))
         .ok_or("KuCoin public depth response has no timestamp")?;
     let updated_ms = timestamp_ns / 1_000_000;
-    if !crate::engine::utils::local_timestamp_is_fresh(received_ms, updated_ms, 750) {
-        return Err(format!(
-            "Stale KuCoin public depth snapshot: {}ms",
-            received_ms.saturating_sub(updated_ms),
-        ));
+    // This is the timestamp on the response itself. A later concurrent
+    // cache write cannot explain an exchange time after receipt.
+    let age_ms = received_ms.saturating_sub(updated_ms);
+    if updated_ms <= 0 || !(0..=750).contains(&age_ms) {
+        return Err(format!("Stale KuCoin public depth snapshot: {age_ms}ms"));
     }
     let bids = parse_public_depth_side(&data["bids"], multiplier)?;
     let asks = parse_public_depth_side(&data["asks"], multiplier)?;
@@ -626,6 +626,20 @@ mod public_depth_tests {
     }
 
     #[test]
+    fn public_depth_rejects_future_exchange_times_before_book_replacement() {
+        let parse = |updated: i64, received| {
+            parse_public_depth_snapshot(&response(updated * 1_000_000), "NILUSDT", 10.0, received)
+        };
+        assert!(parse(0, 5).is_err());
+        assert!(parse(9_249, 10_000).is_err());
+        assert!(parse(9_250, 10_000).is_ok());
+        assert!(parse(10_000, 10_000).is_ok());
+        for ahead in [1, 900, 1_000, 1_001] {
+            assert!(parse(10_000 + ahead, 10_000).is_err());
+        }
+    }
+
+    #[test]
     fn newer_rest_book_immediately_revokes_pro_eligibility() {
         use crate::collector::kucoin::{pro_depth_is_fresh, publish_depth_book};
         use crate::state::{L2OrderbookMap, PriceMap};
@@ -639,7 +653,10 @@ mod public_depth_tests {
         for (updated, received) in [(9_800, 10_000), (10_000, 9_800)] {
             let books = L2OrderbookMap::default();
             assert!(!pro_depth_is_fresh(&books, pair, 10_000));
-            let mut pro = snapshot(updated, received);
+            // Exercise both cache clocks independently. Only synthesize
+            // the reversed clocks here, outside the strict wire parser.
+            let mut pro = snapshot(updated, updated);
+            pro.received_ms = received;
             pro.kucoin_pro = true;
             pro.kucoin_pro_sequence = 1;
             assert!(publish_depth_book(&books, &prices, pair, pro));
