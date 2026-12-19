@@ -117,6 +117,8 @@ OUTCOME = {
     "EXIT_MISSED": "обе цены выхода ушли",
     "EXIT_ONE_SIDED": "доступна одна сторона выхода",
     "MISSING_BOOKS": "нет оценки выхода более 750 мс",
+    "L1_HARD_STOP": "стоп по лучшим ценам, стоимость выхода неизвестна",
+    "L1_UNAVAILABLE": "не удалось проверить стоп по лучшим ценам",
     "NO_DEADLINE_QUOTE": "нет цены на момент выхода",
     "MISSING_CONFIG": "нет настроек профиля",
     "INVALID_DATA": "ошибка данных",
@@ -408,6 +410,11 @@ def render(s, now, offline=False):
               f"История позволила войти в {analysis.get('history_passed', 0)} случаях "
               f"из {analysis.get('history_checked', 0)} проверок."]
     closed = analysis.get("paper_closed", [])
+    if any(row["outcome"] in ("L1_HARD_STOP", "L1_UNAVAILABLE") for row in closed):
+        lines.append("Если стаканы не позволяют оценить выход на весь объём, модель проверяет стоп "
+                     "по лучшим ценам обеих бирж. При пересечении стопа или нехватке данных для "
+                     "этой проверки результат остаётся неизвестным. Сохранённая номинация не даёт "
+                     "текущих цен.")
     if "min_lot" in analysis["paper_totals"] or any(row["lane"] == "min_lot" for row in closed):
         lines.append("В модели «Профиль с меньшим лотом» меняется только количество монет. "
                      "Все проверки профиля, включая глубину стаканов и расходы, сохраняются.")

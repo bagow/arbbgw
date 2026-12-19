@@ -2,6 +2,7 @@
 //! No I/O, order updates, awaiting or changes to the previously fitted prices.
 use super::{
     candidate_is_prepared, entry_budget, entry_spread_is_widening, order_ws_ready, ticker_is_fresh,
+    EntrySizeRules,
 };
 use crate::engine::{funding_guard, scanner, scanner_common, utils};
 use crate::state::{EngineContext, PriceMap};
@@ -9,6 +10,7 @@ use shared::{TradeSignal, TradingSettings};
 use std::sync::atomic::Ordering;
 
 pub(super) struct Prepared {
+    pub size_rules: EntrySizeRules,
     pub fees: (f64, f64),
     pub spread: f64,
     pub deadline: Option<i64>,
@@ -21,6 +23,7 @@ pub(super) fn validate(
     s: &TradeSignal,
     profile: &TradingSettings,
     Prepared {
+        size_rules,
         fees,
         spread,
         deadline,
@@ -69,7 +72,7 @@ pub(super) fn validate(
     if !valid {
         return Err("rejected_commit_funding");
     }
-    check_books(ctx, s, profile, fees, spread, utils::now_ms())?;
+    check_books(ctx, s, profile, size_rules, fees, spread, utils::now_ms())?;
     if ctx.is_killed.load(Ordering::Acquire) {
         return Err("rejected_commit_preflight");
     }
@@ -80,6 +83,7 @@ fn check_books(
     ctx: &EngineContext,
     s: &TradeSignal,
     profile: &TradingSettings,
+    size_rules: EntrySizeRules,
     (fa, fb): (f64, f64),
     prepared_spread: f64,
     now: i64,
@@ -109,20 +113,20 @@ fn check_books(
             return Err("rejected_commit_ioc");
         }
     }
-    let gross = books.spread_at(books.entry_a.vwap, books.entry_b.vwap);
+    // A better fill can move either leg outside its allowed notional.
+    // An updated venue filter can also invalidate an unchanged limit.
+    let vwap = [books.entry_a.vwap, books.entry_b.vwap];
+    let limits = [s.limit_price_a, s.limit_price_b];
+    if !size_rules.permits(ctx, s, profile, now, &[vwap, limits]) {
+        return Err("rejected_commit_specification");
+    }
+    let gross = books.spread_at(vwap[0], vwap[1]);
     if !s.funding_capture && entry_spread_is_widening(s.spread.min(prepared_spread), gross) {
         return Err("rejected_commit_widening");
     }
     // A move on the *opposite* sides can consume the stop buffer or the
     // funding credit even if neither entry price has changed.
-    for (pa, pb, movement) in [
-        (
-            books.entry_a.vwap,
-            books.entry_b.vwap,
-            profile.slippage_percent,
-        ),
-        (s.limit_price_a, s.limit_price_b, 0.0),
-    ] {
+    for ([pa, pb], movement) in [(vwap, profile.slippage_percent), (limits, 0.0)] {
         let spread = books.spread_at(pa, pb);
         entry_budget(
             profile,
@@ -141,7 +145,13 @@ fn check_books(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::specification::Specification;
     use crate::state::L2Snapshot;
+
+    const SIZE_RULES: EntrySizeRules = EntrySizeRules {
+        tolerance_pct: 15.0,
+        min_notional: 5.05,
+    };
 
     fn fixture(short_a: bool) -> (EngineContext, TradeSignal, TradingSettings) {
         let ctx = EngineContext::default();
@@ -153,6 +163,19 @@ mod tests {
         };
         ctx.l2_books.insert("high:TEST".into(), book(101.3, 101.31));
         ctx.l2_books.insert("low:TEST".into(), book(99.99, 100.0));
+        for key in ["high:TEST", "low:TEST"] {
+            ctx.specifications.insert(
+                key.into(),
+                Specification {
+                    fetched_ms: 10_000,
+                    quantity_step: 1.0,
+                    price_tick: 0.01,
+                    min_quantity: 1.0,
+                    max_quantity: 100.0,
+                    min_notional: 5.0,
+                },
+            );
+        }
         let profile = TradingSettings {
             trade_volume: 100.0,
             min_depth_percent: 500.0,
@@ -207,10 +230,101 @@ mod tests {
             ctx,
             signal,
             profile,
+            SIZE_RULES,
             (0.0005, 0.0006),
             signal.spread,
             10_100,
         )
+    }
+
+    #[test]
+    fn improved_short_fill_must_stay_inside_the_six_dollar_profile() {
+        let (ctx, mut s, mut profile) = fixture(false);
+        profile.trade_volume = 6.0;
+        s.target_qty_a = 40.0;
+        s.target_qty_b = 40.0;
+        s.mult_a = 10.0;
+        s.contracts_a = 4.0;
+        s.contracts_b = 40.0;
+        s.tick_a = 0.00001;
+        s.tick_b = 0.00001;
+        s.entry_a = 0.17000;
+        s.entry_b = 0.17249;
+        s.limit_price_a = 0.17008;
+        s.limit_price_b = 0.17241;
+        s.actual_vol_a_usd = s.target_qty_a * s.limit_price_a;
+        s.actual_vol_b_usd = s.target_qty_b * s.entry_b;
+        s.spread = (s.entry_b - s.entry_a) / s.entry_a * 100.0;
+        for (key, step) in [("low:TEST", s.mult_a), ("high:TEST", s.mult_b)] {
+            let mut spec = ctx.specifications.get_mut(key).unwrap();
+            spec.quantity_step = step;
+            spec.price_tick = 0.00001;
+        }
+        let update = |buy, sell| {
+            for (key, bid, ask) in [
+                ("low:TEST", buy - s.tick_a, buy),
+                ("high:TEST", sell, sell + s.tick_b),
+            ] {
+                let mut book = ctx.l2_books.get_mut(key).unwrap();
+                book.bids = vec![(bid, 2000.0)];
+                book.asks = vec![(ask, 2000.0)];
+            }
+        };
+        update(s.entry_a, s.entry_b);
+        assert_eq!(evaluate(&ctx, &s, &profile), Ok(()));
+        update(0.17001, 0.17250); // Exactly $6.90 on the short leg.
+        assert_eq!(evaluate(&ctx, &s, &profile), Ok(()));
+        update(0.17002, 0.17251); // $6.9004 despite a narrower spread.
+        assert_eq!(
+            evaluate(&ctx, &s, &profile),
+            Err("rejected_commit_specification")
+        );
+    }
+
+    #[test]
+    fn better_buy_vwap_must_respect_both_notional_floors() {
+        for short_a in [true, false] {
+            let (ctx, s, mut p) = fixture(short_a);
+            p.trade_volume = 100.0 / 0.85;
+            assert_eq!(evaluate(&ctx, &s, &p), Ok(()));
+            ctx.l2_books.get_mut("low:TEST").unwrap().bids[0].0 = 99.98;
+            ctx.l2_books.get_mut("low:TEST").unwrap().asks[0].0 = 99.99;
+            ctx.l2_books.get_mut("high:TEST").unwrap().bids[0].0 = 101.28;
+            assert_eq!(evaluate(&ctx, &s, &p), Err("rejected_commit_specification"));
+            p.trade_volume = 100.0;
+            assert_eq!(evaluate(&ctx, &s, &p), Ok(()));
+            let rules = EntrySizeRules {
+                min_notional: 100.0,
+                ..SIZE_RULES
+            };
+            assert_eq!(
+                check_books(&ctx, &s, &p, rules, (0.0005, 0.0006), s.spread, 10_100),
+                Err("rejected_commit_specification")
+            );
+        }
+    }
+
+    #[test]
+    fn commit_rechecks_fixed_limits_against_current_venue_filters() {
+        for short_a in [true, false] {
+            let (ctx, s, p) = fixture(short_a);
+            assert_eq!(evaluate(&ctx, &s, &p), Ok(()));
+            // The VWAP still clears the venue floor, the sell IOC does not.
+            ctx.specifications
+                .get_mut("high:TEST")
+                .unwrap()
+                .min_notional = 101.28;
+            assert_eq!(evaluate(&ctx, &s, &p), Err("rejected_commit_specification"));
+            ctx.specifications
+                .get_mut("high:TEST")
+                .unwrap()
+                .min_notional = 101.26;
+            assert_eq!(evaluate(&ctx, &s, &p), Ok(()));
+            ctx.specifications.get_mut("low:TEST").unwrap().price_tick = 0.02;
+            assert_eq!(evaluate(&ctx, &s, &p), Err("rejected_commit_specification"));
+            ctx.specifications.remove("low:TEST");
+            assert_eq!(evaluate(&ctx, &s, &p), Err("rejected_commit_specification"));
+        }
     }
 
     #[test]
@@ -246,7 +360,7 @@ mod tests {
     fn entry_rechecks_clocks_reserve_and_opposite_prices() {
         let (ctx, s, p) = fixture(true);
         assert_eq!(
-            check_books(&ctx, &s, &p, (0.0005, 0.0006), s.spread, 10_751),
+            check_books(&ctx, &s, &p, SIZE_RULES, (0.0005, 0.0006), s.spread, 10_751),
             Err("rejected_commit_depth")
         );
         ctx.l2_books.get_mut("low:TEST").unwrap().received_ms = 9_599;
@@ -271,7 +385,7 @@ mod tests {
         ctx.l2_books.get_mut("low:TEST").unwrap().asks[0].1 = 5.0;
         assert_eq!(evaluate(&ctx, &s, &p), Ok(()));
         assert_eq!(
-            check_books(&ctx, &s, &p, (0.0005, 0.0006), 1.28, 10_100),
+            check_books(&ctx, &s, &p, SIZE_RULES, (0.0005, 0.0006), 1.28, 10_100),
             Err("rejected_commit_widening")
         );
     }

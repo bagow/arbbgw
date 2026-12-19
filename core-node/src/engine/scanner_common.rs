@@ -320,8 +320,9 @@ pub fn volumes_within_tolerance(
         .all(|actual| *actual >= lower - epsilon && *actual <= upper + epsilon)
 }
 
-/// Choose the closest common quantity step to the leg-A target inside the
-/// intersection of both venues' permitted notional ranges.
+/// Choose the common lot nearest the target on the higher-priced leg,
+/// constrained by both venues. Map traversal order must not affect quantity.
+/// With the same bounds this is the smaller of the two leg-based choices.
 pub fn compute_lot_size(
     trade_volume: f64,
     entry_a: f64,
@@ -345,7 +346,7 @@ pub fn compute_lot_size(
     if !lower.is_finite() || !upper.is_finite() || lower > upper {
         return None;
     }
-    let preferred = (trade_volume / entry_a / step).round();
+    let preferred = (trade_volume / entry_a.max(entry_b) / step).round();
     let phys_qty = preferred.clamp(lower, upper) * step;
     if !volumes_within_tolerance(
         trade_volume, vol_tolerance_pct, phys_qty * entry_a, phys_qty * entry_b,
@@ -653,6 +654,16 @@ mod tests {
         assert!(compute_lot_size(1000.0, 100.0, 100.0, 4.0, 4.0, 15.0).is_none());
         assert!(compute_lot_size(6.0, 0.10, 0.20, 1.0, 1.0, 15.0).is_none());
         assert!(compute_lot_size(6.0, 0.10, f64::NAN, 1.0, 1.0, 15.0).is_none());
+    }
+
+    #[test]
+    fn common_lot_is_invariant_to_venue_order() {
+        let ab = compute_lot_size(6.0, 0.008267, 0.008161, 1.0, 10.0, 15.0).unwrap();
+        let ba = compute_lot_size(6.0, 0.008161, 0.008267, 10.0, 1.0, 15.0).unwrap();
+        assert_eq!(ab.phys_qty, 730.0);
+        assert_eq!(ab.phys_qty, ba.phys_qty);
+        assert_eq!(ab.contracts_a, ba.contracts_b);
+        assert_eq!(ab.contracts_b, ba.contracts_a);
     }
 
     #[test]

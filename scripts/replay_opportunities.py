@@ -155,7 +155,8 @@ def lot_size(notional, price, step_a, step_b, tolerance_pct, price_b=None, *, sm
     if maximum < minimum:
         return None
     # Rust f64::round rounds positive half-steps up, unlike Python round.
-    preferred = math.floor(notional / price / step + 0.5)
+    # Anchor to the larger notional, independent of venue ordering.
+    preferred = math.floor(notional / max(price, price_b) / step + 0.5)
     quantity = (minimum if smallest else min(max(preferred, minimum), maximum)) * step
     epsilon = notional * 1e-9
     if not all(lower - epsilon <= quantity * p <= upper + epsilon for p in (price, price_b)):
@@ -852,9 +853,9 @@ def group_windows(events, gap_ms):
 def confirmed_entry(rows, confirmation_ms, max_observation_gap_ms=250, *, require_convergence=False):
     """Model the non-blocking production confirmation state machine.
 
-    Eligibility must be observed continuously at the recorder cadence, both
-    venue books must advance, and the entry spread cannot widen. Only
-    the experimental variants require a cheaper unwind at the same size.
+    Require one eligible quantity throughout the window, monotone clocks
+    with updates from both venues and a non-widening spread at confirmation.
+    Only the experimental variants additionally require a cheaper unwind.
     """
     minimum_gap = None
     initial = None
@@ -865,17 +866,17 @@ def confirmed_entry(rows, confirmation_ms, max_observation_gap_ms=250, *, requir
             observed.get("book_a_updated_ms"),
             observed.get("book_b_updated_ms"),
         )
-        if not all(isinstance(value, (int, float)) for value in timestamps):
+        if (not finite_positive(observed.get("quantity"))
+                or not all(isinstance(value, (int, float)) and math.isfinite(value) for value in timestamps)):
             initial = previous = None
             continue
         if require_convergence:
             gap, tick = observed.get("exit_gap"), observed.get("min_tick")
-            if (not finite_positive(tick) or not finite_positive(observed.get("quantity"))
+            if (not finite_positive(tick)
                     or not isinstance(gap, (int, float)) or not math.isfinite(gap)):
                 initial = previous = None
                 continue
-            if (initial is None or observed["quantity"] != initial["quantity"]
-                    or tick != initial["min_tick"]):
+            if initial is None or tick != initial["min_tick"]:
                 initial = None
                 minimum_gap = gap
             else:
@@ -883,16 +884,11 @@ def confirmed_entry(rows, confirmation_ms, max_observation_gap_ms=250, *, requir
         discontinuous = (
             previous is not None
             and (
-                observed["recorded_ms"] - previous["recorded_ms"] > max_observation_gap_ms
+                not 0 <= observed["recorded_ms"] - previous["recorded_ms"] <= max_observation_gap_ms
+                or observed["quantity"] != previous["quantity"]
                 or observed.get("reset_at_ms") != previous.get("reset_at_ms")
-            )
-        )
-        regressed = (
-            initial is not None
-            and (
-                observed["recorded_ms"] < initial["recorded_ms"]
-                or observed["book_a_updated_ms"] < initial["book_a_updated_ms"]
-                or observed["book_b_updated_ms"] < initial["book_b_updated_ms"]
+                or observed["book_a_updated_ms"] < previous["book_a_updated_ms"]
+                or observed["book_b_updated_ms"] < previous["book_b_updated_ms"]
             )
         )
         confirmation_due = (
@@ -908,7 +904,7 @@ def confirmed_entry(rows, confirmation_ms, max_observation_gap_ms=250, *, requir
             epsilon = tick * 1e-6
             failed_reversal = (initial["exit_gap"] - gap < tick - epsilon
                                or gap - minimum_gap > tick + epsilon)
-        if initial is None or discontinuous or regressed or widened_at_confirmation or failed_reversal:
+        if initial is None or discontinuous or widened_at_confirmation or failed_reversal:
             initial = observed
             minimum_gap = observed.get("exit_gap")
         elif (
@@ -979,6 +975,51 @@ def exit_valuation(entry, sample, max_book_skew_ms=MAX_EXECUTION_BOOK_SKEW_MS):
     }
 
 
+def l1_exit_guard(entry, sample, hard_stop, position):
+    """After a missing full L2 quote, veto unverifiable exits or an L1 stop.
+
+    The supervisor uses the ticker only for risk. A crossed stop tells us
+    nothing about the price available for the full market close.
+    """
+    route = entry["route"]
+    if hard_stop <= 0 or books_for_route(sample, route) is None:
+        return None
+    # Unlabelled legacy archives retain the original L2-only gap policy.
+    if "capture_reason" not in sample and sample.get("nomination_ms") is None:
+        return None
+    unavailable = ("l1_unavailable", None)
+    now = sample["recorded_ms"]
+    if sample.get("capture_reason") != "discovery" or sample.get("nomination_ms") is not None:
+        # A nomination stores its original ticker. A followup stores no ticker.
+        # Diagnostics follow discovery in a batch. Do not lose a live check
+        # already made for this exact position and timestamp.
+        return None if position.get("l1_checked_ms") == now else unavailable
+    sp = sample["spread"]
+    # Map to the trade's original A and B even after the spread reverses.
+    a, b = ("A", "B") if sp["exchangeA"] == route[1] else ("B", "A")
+    sources = (sp.get("sourceMs" + a), sp.get("sourceMs" + b))
+    if any(type(t) is not int or t < 1_000 or t > now for t in sources):
+        return unavailable
+    # managed::manage compares whole seconds and does not apply L2 skew to L1.
+    if any(now // 1_000 - t // 1_000 > 2 for t in sources):
+        return None
+    short_a = entry["is_a_higher"]
+    pa = sp.get(("ask" if short_a else "bid") + a)
+    pb = sp.get(("bid" if short_a else "ask") + b)
+    if not all(type(v) in (float, int) and finite_positive(v) for v in (pa, pb)):
+        return unavailable
+    mark = initial_liquidation_net_pct(
+        short_a, entry["entry_a"], entry["entry_b"], pa, pb,
+        entry["quantity"], entry["fee_a"], entry["fee_b"],
+    )
+    if mark is None:
+        return unavailable
+    if mark <= -hard_stop:
+        return "l1_hard_stop", mark
+    position["l1_checked_ms"] = now
+    return None
+
+
 def simulate_exit(samples, entry, profile):
     first_ms = entry["recorded_ms"]
     holding_ms = profile["max_holding_time_ms"]
@@ -1005,6 +1046,8 @@ def simulate_exit(samples, entry, profile):
     last = None
     last_stamp = first_ms
     max_gap_ms = 0
+    position = {}
+    veto = None
     for sample in samples:
         stamp = sample.get("recorded_ms")
         if not isinstance(stamp, int) or stamp < last_stamp:
@@ -1020,6 +1063,10 @@ def simulate_exit(samples, entry, profile):
             break
         valuation = exit_valuation(entry, sample, profile["max_book_skew_ms"])
         if valuation is None:
+            if stamp > last_stamp:
+                veto = l1_exit_guard(entry, sample, hard_stop, position)
+                if veto:
+                    break
             continue
         last = valuation
         last_stamp = stamp
@@ -1057,7 +1104,7 @@ def simulate_exit(samples, entry, profile):
             "worst_pct": worst_pct,
         }
     gap = max_gap_ms > MAX_EXIT_GAP_MS
-    if not gap and time_stop_is_exit and deadline_ms is not None and last is not None:
+    if not veto and not gap and time_stop_is_exit and deadline_ms is not None and last is not None:
         return {
             "outcome": "TIME_STOP",
             "max_gap_ms": max_gap_ms,
@@ -1067,7 +1114,7 @@ def simulate_exit(samples, entry, profile):
             "best_pct": best_pct,
             "worst_pct": worst_pct,
         }
-    return {
+    unresolved = {
         "outcome": "UNRESOLVED",
         "unresolved_reason": "observation_gap" if gap else "no_exit",
         "max_gap_ms": max_gap_ms,
@@ -1077,6 +1124,11 @@ def simulate_exit(samples, entry, profile):
         "best_pct": None if not math.isfinite(best_pct) else best_pct,
         "worst_pct": None if not math.isfinite(worst_pct) else worst_pct,
     }
+    if veto:
+        unresolved["unresolved_reason"] = veto[0]
+        if veto[1] is not None:
+            unresolved.update(l1_stop_ms=stamp, l1_stop_net_pct=veto[1])
+    return unresolved
 
 
 def select_sequential_cycles(cycles, max_holding_ms):
@@ -1088,7 +1140,9 @@ def select_sequential_cycles(cycles, max_holding_ms):
         if cycle["entry_ms"] < available_at[pair]:
             continue
         selected.append(cycle)
-        if cycle["exit_ms"] is None:
+        if cycle.get("l1_stop_ms") is not None:
+            available_at[pair] = cycle["l1_stop_ms"] + 30 * 60_000
+        elif cycle["exit_ms"] is None:
             available_at[pair] = cycle["entry_ms"] + max_holding_ms if max_holding_ms > 0 else math.inf
         else:
             cooldown = 60_000 if cycle["outcome"] in ("TP", "FUNDING_BOUNDARY") else 30 * 60_000
@@ -1211,7 +1265,8 @@ def summarize_evaluated(
             "Recorded snapshots cannot prove fills, queue position, or prices between samples.",
             "Older books without received_ms use exchange event times for skew. Their local freshness cannot be established.",
             "Funding counts cover instantaneous entry economics. They exclude confirmation, orders and realized payments. Only EMA entries have simulated exits.",
-            "Snapshots omit account preflight, listing age, L1 emergency exits and some settlement deadlines.",
+            "Snapshots omit account preflight, listing age and some settlement deadlines.",
+            "Without a full exit quote, a discovery L1 stop or unverifiable ticker leaves PnL unresolved. Unlabelled legacy rows use L2 only.",
             "Windows are independent. UNRESOLVED has null PnL. Observation gaps over 750 ms end the exit scan.",
             "Confirmation resets after a gap over 250 ms between eligible observations.",
         ],
@@ -1470,6 +1525,7 @@ def main():
                     "The nominated structural/volume gate and fee-timestamp gate are intentionally bypassed for diagnosis.",
                     "Paper trades assume full VWAP fills at the first confirmed opportunity with the frozen nomination baseline.",
                     "Private readiness and funding blackout are unverified. Missing quotes can hide earlier exits.",
+                    "Saved nominations and followups cannot verify an L1 stop without a contemporaneous discovery ticker.",
                     "Observation gaps over 750 ms end the exit scan with UNRESOLVED and null PnL.",
                     "Each nomination is independent. These estimates are excluded from realized PnL.",
                 ],

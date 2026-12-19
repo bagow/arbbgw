@@ -209,6 +209,17 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("0.7057 | — | 0.993 | нет оценки выхода более 750 мс | —", paper)
         self.assertIn("0.7001 | 0.6524 | 0.993 | цель | +0.01100000", paper)
 
+    def test_paper_l1_stop_and_unavailable_ticker_have_separate_unpriced_outcomes(self):
+        now = self.state["as_of_ms"]
+        row = dict(lane="profile", pair="TESTUSDT", entry_ms=now-610, end_ms=now,
+                   outcome="L1_HARD_STOP", entry_gross_pct=1.2, net_usdt=None)
+        self.state["analysis"]["paper_closed"] = [row, dict(row, outcome="L1_UNAVAILABLE")]
+        live, paper = results.render(self.state, now).split("## Виртуальные сделки")
+        self.assertNotIn("TESTUSDT", live)
+        self.assertIn("стоп по лучшим ценам, стоимость выхода неизвестна | —", paper)
+        self.assertIn("не удалось проверить стоп по лучшим ценам | —", paper)
+        self.assertIn("Сохранённая номинация не даёт текущих цен", paper)
+
     def test_display_reconciled_costs_and_exit_signal_only_where_available(self):
         now = self.state["as_of_ms"]
         row = dict(id=14, pair="EXAMPLEUSDT", entry_time=now-1234, exit_time=now,

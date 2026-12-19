@@ -51,9 +51,12 @@ const ENTRY_WIDENING_EPSILON_PCT: f64 = 0.000001;
 struct EntryConfirmation {
     first_seen_ms: i64,
     last_seen_ms: i64,
+    quantity: f64,
     initial_spread: f64,
     initial_sell_book_ms: i64,
     initial_buy_book_ms: i64,
+    last_sell_book_ms: i64,
+    last_buy_book_ms: i64,
 }
 
 static ENTRY_CONFIRMATIONS: OnceLock<DashMap<String, EntryConfirmation>> = OnceLock::new();
@@ -64,21 +67,30 @@ fn advance_entry_confirmation(
     spread: f64,
     sell_book_ms: i64,
     buy_book_ms: i64,
+    quantity: f64,
 ) -> (EntryConfirmation, bool) {
     let reset = || EntryConfirmation {
         first_seen_ms: now_ms,
         last_seen_ms: now_ms,
+        quantity,
         initial_spread: spread,
         initial_sell_book_ms: sell_book_ms,
         initial_buy_book_ms: buy_book_ms,
+        last_sell_book_ms: sell_book_ms,
+        last_buy_book_ms: buy_book_ms,
     };
     let Some(mut state) = previous else {
         return (reset(), false);
     };
-    if now_ms < state.first_seen_ms
+    // Quantity is the exact common lot computed for both legs. A different
+    // lot has its own depth, VWAP and unwind. Start its own observation even
+    // when the new spread looks better. A rollback to a book newer than the
+    // first sample still breaks continuity with the last priced sample.
+    if quantity != state.quantity
+        || now_ms < state.last_seen_ms
         || now_ms.saturating_sub(state.last_seen_ms) > MAX_CONFIRMATION_GAP_MS
-        || sell_book_ms < state.initial_sell_book_ms
-        || buy_book_ms < state.initial_buy_book_ms
+        || sell_book_ms < state.last_sell_book_ms
+        || buy_book_ms < state.last_buy_book_ms
     {
         return (reset(), false);
     }
@@ -91,6 +103,8 @@ fn advance_entry_confirmation(
     let both_books_advanced = sell_book_ms > state.initial_sell_book_ms
         && buy_book_ms > state.initial_buy_book_ms;
     state.last_seen_ms = now_ms;
+    state.last_sell_book_ms = sell_book_ms;
+    state.last_buy_book_ms = buy_book_ms;
     (
         state,
         elapsed >= ENTRY_CONFIRMATION_MS && both_books_advanced,
@@ -928,6 +942,7 @@ pub fn generate_signals(
             confirmation_value,
             sell_book_ms,
             buy_book_ms,
+            signal.target_qty_a,
         );
         if ready {
             confirmations.remove(&route_key);
@@ -1159,59 +1174,95 @@ mod l2_gate_tests {
 
     #[test]
     fn entry_confirmation_is_non_blocking_and_requires_both_books_to_advance() {
-        let (initial, ready) = advance_entry_confirmation(None, 1_000, 1.0, 990, 995);
+        let (initial, ready) = advance_entry_confirmation(None, 1_000, 1.0, 990, 995, 1.0);
         assert!(!ready);
 
-        let (middle, ready) = advance_entry_confirmation(Some(initial), 1_250, 0.9, 1_100, 995);
+        let (middle, ready) = advance_entry_confirmation(Some(initial), 1_250, 0.9, 1_100, 995, 1.0);
         assert!(!ready);
-        let (_, ready) = advance_entry_confirmation(Some(middle), 1_500, 0.9, 1_100, 995);
+        let (_, ready) = advance_entry_confirmation(Some(middle), 1_500, 0.9, 1_100, 995, 1.0);
         assert!(!ready, "one unchanged venue book cannot confirm entry");
 
-        let (_, ready) = advance_entry_confirmation(Some(middle), 1_499, 0.9, 1_100, 1_105);
+        let (_, ready) = advance_entry_confirmation(Some(middle), 1_499, 0.9, 1_100, 1_105, 1.0);
         assert!(!ready, "fresh books cannot bypass the duration guard");
 
         let (confirmed, ready) =
-            advance_entry_confirmation(Some(middle), 1_500, 0.9, 1_100, 1_105);
+            advance_entry_confirmation(Some(middle), 1_500, 0.9, 1_100, 1_105, 1.0);
         assert!(ready);
         assert_eq!(confirmed.first_seen_ms, initial.first_seen_ms);
         assert_eq!(confirmed.last_seen_ms, 1_500);
     }
 
     #[test]
+    fn changing_the_common_lot_restarts_the_full_confirmation_period() {
+        use super::super::scanner_common::compute_lot_size;
+        let qty = |buy, sell| compute_lot_size(6.0, buy, sell, 10.0, 1.0, 15.0).unwrap().phys_qty;
+        let small = qty(0.17150, 0.17360);
+        let large = qty(0.16935, 0.17138);
+        assert_eq!((small, large), (30.0, 40.0));
+
+        for (old, new) in [(small, large), (large, small)] {
+            let (start, _) = advance_entry_confirmation(None, 1_000, 1.22449, 990, 995, old);
+            let (mid, _) = advance_entry_confirmation(Some(start), 1_250, 1.22449, 1_240, 1_245, old);
+            let (reset, ready) = advance_entry_confirmation(Some(mid), 1_500, 1.2, 1_490, 1_495, new);
+            assert!(!ready);
+            assert_eq!(reset.first_seen_ms, 1_500);
+            let (mid, ready) = advance_entry_confirmation(Some(reset), 1_750, 1.2, 1_740, 1_745, new);
+            assert!(!ready);
+            let (_, ready) = advance_entry_confirmation(Some(mid), 2_000, 1.2, 1_990, 1_995, new);
+            assert!(ready);
+        }
+    }
+
+    #[test]
+    fn confirmation_rejects_a_rollback_even_above_the_initial_clocks() {
+        let (start, _) = advance_entry_confirmation(None, 1_000, 0.0, 990, 995, 30.0);
+        let (mid, _) = advance_entry_confirmation(Some(start), 1_250, 0.0, 1_240, 1_245, 30.0);
+        for (now, sell, buy) in [
+            (1_500, 1_230, 1_495),
+            (1_500, 1_490, 1_235),
+            (1_249, 1_240, 1_245),
+        ] {
+            let (state, ready) = advance_entry_confirmation(Some(mid), now, 0.0, sell, buy, 30.0);
+            assert!(!ready);
+            assert_eq!(state.first_seen_ms, now);
+        }
+    }
+
+    #[test]
     fn observation_gap_restarts_confirmation_only_above_250_ms() {
-        let (initial, _) = advance_entry_confirmation(None, 1_000, 1.0, 990, 995);
-        let (middle, _) = advance_entry_confirmation(Some(initial), 1_249, 1.0, 1_200, 1_205);
-        let (reset, ready) = advance_entry_confirmation(Some(middle), 1_500, 0.9, 1_490, 1_495);
+        let (initial, _) = advance_entry_confirmation(None, 1_000, 1.0, 990, 995, 1.0);
+        let (middle, _) = advance_entry_confirmation(Some(initial), 1_249, 1.0, 1_200, 1_205, 1.0);
+        let (reset, ready) = advance_entry_confirmation(Some(middle), 1_500, 0.9, 1_490, 1_495, 1.0);
         assert!(!ready, "251 ms without a scan breaks continuous eligibility");
         assert_eq!(reset.first_seen_ms, 1_500);
         assert_eq!(reset.last_seen_ms, 1_500);
         assert_eq!(reset.initial_spread, 0.9);
-        let (middle, ready) = advance_entry_confirmation(Some(reset), 1_750, 0.9, 1_740, 1_745);
+        let (middle, ready) = advance_entry_confirmation(Some(reset), 1_750, 0.9, 1_740, 1_745, 1.0);
         assert!(!ready);
-        let (_, ready) = advance_entry_confirmation(Some(middle), 2_000, 0.9, 1_990, 1_995);
+        let (_, ready) = advance_entry_confirmation(Some(middle), 2_000, 0.9, 1_990, 1_995, 1.0);
         assert!(ready, "two intervals of exactly 250 ms are continuous");
     }
 
     #[test]
     fn widening_at_the_confirmation_boundary_resets_the_window() {
-        let (initial, _) = advance_entry_confirmation(None, 1_000, 1.0, 990, 995);
-        let (middle, _) = advance_entry_confirmation(Some(initial), 1_200, 1.0, 1_100, 1_105);
+        let (initial, _) = advance_entry_confirmation(None, 1_000, 1.0, 990, 995, 1.0);
+        let (middle, _) = advance_entry_confirmation(Some(initial), 1_200, 1.0, 1_100, 1_105, 1.0);
         let (before_boundary, ready) =
-            advance_entry_confirmation(Some(middle), 1_400, 1.1, 1_100, 1_105);
+            advance_entry_confirmation(Some(middle), 1_400, 1.1, 1_100, 1_105, 1.0);
         assert!(!ready);
         assert_eq!(before_boundary.first_seen_ms, initial.first_seen_ms);
         assert_eq!(before_boundary.initial_spread, initial.initial_spread);
 
         let (reset, ready) =
-            advance_entry_confirmation(Some(before_boundary), 1_500, 1.1, 1_200, 1_205);
+            advance_entry_confirmation(Some(before_boundary), 1_500, 1.1, 1_200, 1_205, 1.0);
         assert!(!ready);
         assert_eq!(reset.first_seen_ms, 1_500);
         assert_eq!(reset.initial_spread, 1.1);
 
-        let (middle, _) = advance_entry_confirmation(Some(reset), 1_750, 1.0, 1_300, 1_305);
-        let (_, ready) = advance_entry_confirmation(Some(middle), 1_999, 1.0, 1_700, 1_705);
+        let (middle, _) = advance_entry_confirmation(Some(reset), 1_750, 1.0, 1_300, 1_305, 1.0);
+        let (_, ready) = advance_entry_confirmation(Some(middle), 1_999, 1.0, 1_700, 1_705, 1.0);
         assert!(!ready);
-        let (_, ready) = advance_entry_confirmation(Some(middle), 2_000, 1.0, 1_700, 1_705);
+        let (_, ready) = advance_entry_confirmation(Some(middle), 2_000, 1.0, 1_700, 1_705, 1.0);
         assert!(ready);
     }
 

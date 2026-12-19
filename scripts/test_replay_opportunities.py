@@ -56,6 +56,7 @@ class ReplayOpportunityTests(unittest.TestCase):
                 stamp = sample["recorded_ms"]
                 return {
                     "route": route,
+                    "quantity": 1.0,
                     "recorded_ms": stamp,
                     "gross_pct": 1.0,
                     "headroom_pct": 0.1,
@@ -176,15 +177,32 @@ class ReplayOpportunityTests(unittest.TestCase):
 
     def test_confirmation_requires_a_non_widening_future_sample(self):
         rows = [
-            {"recorded_ms": 1_000, "gross_pct": 1.0, "book_a_updated_ms": 990, "book_b_updated_ms": 995},
-            {"recorded_ms": 1_200, "gross_pct": 1.0, "book_a_updated_ms": 1_190, "book_b_updated_ms": 1_195},
-            {"recorded_ms": 1_400, "gross_pct": 1.1, "book_a_updated_ms": 1_390, "book_b_updated_ms": 1_395},
-            {"recorded_ms": 1_500, "gross_pct": 1.1, "book_a_updated_ms": 1_490, "book_b_updated_ms": 1_495},
-            {"recorded_ms": 1_700, "gross_pct": 1.0, "book_a_updated_ms": 1_690, "book_b_updated_ms": 1_695},
-            {"recorded_ms": 1_900, "gross_pct": 0.9, "book_a_updated_ms": 1_890, "book_b_updated_ms": 1_895},
-            {"recorded_ms": 2_000, "gross_pct": 0.9, "book_a_updated_ms": 1_990, "book_b_updated_ms": 1_995},
+            {"quantity": 1, "recorded_ms": 1_000, "gross_pct": 1.0, "book_a_updated_ms": 990, "book_b_updated_ms": 995},
+            {"quantity": 1, "recorded_ms": 1_200, "gross_pct": 1.0, "book_a_updated_ms": 1_190, "book_b_updated_ms": 1_195},
+            {"quantity": 1, "recorded_ms": 1_400, "gross_pct": 1.1, "book_a_updated_ms": 1_390, "book_b_updated_ms": 1_395},
+            {"quantity": 1, "recorded_ms": 1_500, "gross_pct": 1.1, "book_a_updated_ms": 1_490, "book_b_updated_ms": 1_495},
+            {"quantity": 1, "recorded_ms": 1_700, "gross_pct": 1.0, "book_a_updated_ms": 1_690, "book_b_updated_ms": 1_695},
+            {"quantity": 1, "recorded_ms": 1_900, "gross_pct": 0.9, "book_a_updated_ms": 1_890, "book_b_updated_ms": 1_895},
+            {"quantity": 1, "recorded_ms": 2_000, "gross_pct": 0.9, "book_a_updated_ms": 1_990, "book_b_updated_ms": 1_995},
         ]
         self.assertEqual(replay.confirmed_entry(rows, 500), rows[6])
+
+    def test_same_lot_and_monotone_clocks_for_the_entire_confirmation(self):
+        def sample(t, q):
+            return dict(recorded_ms=t, gross_pct=1.2, quantity=q,
+                        book_a_updated_ms=t-10, book_b_updated_ms=t-5)
+
+        for old, new in ((30, 40), (40, 30)):
+            rows = [sample(1000, old), sample(1250, old), sample(1500, new),
+                    sample(1750, new), sample(2000, new)]
+            self.assertIsNone(replay.confirmed_entry(rows[:4], 500))
+            self.assertEqual(replay.confirmed_entry(rows, 500), rows[-1])
+
+        for changes in (dict(book_a_updated_ms=1230), dict(book_b_updated_ms=1235),
+                        dict(recorded_ms=1249), dict(quantity=None), dict(quantity=0)):
+            rows = [sample(1000, 30), sample(1250, 30), dict(sample(1500, 30), **changes),
+                    sample(1700, 30)]
+            self.assertIsNone(replay.confirmed_entry(rows, 500))
 
     def test_require_executable_unwind_improvement_without_late_rebound(self):
         def run(gaps, **change):
@@ -203,16 +221,16 @@ class ReplayOpportunityTests(unittest.TestCase):
 
     def test_confirmation_rejects_sparse_or_one_sided_book_updates(self):
         sparse = [
-            {"recorded_ms": 1_000, "gross_pct": 1.0, "book_a_updated_ms": 990, "book_b_updated_ms": 995},
-            {"recorded_ms": 1_600, "gross_pct": 0.9, "book_a_updated_ms": 1_590, "book_b_updated_ms": 1_595},
+            {"quantity": 1, "recorded_ms": 1_000, "gross_pct": 1.0, "book_a_updated_ms": 990, "book_b_updated_ms": 995},
+            {"quantity": 1, "recorded_ms": 1_600, "gross_pct": 0.9, "book_a_updated_ms": 1_590, "book_b_updated_ms": 1_595},
         ]
         self.assertIsNone(replay.confirmed_entry(sparse, 500))
 
         one_sided = [
-            {"recorded_ms": 1_000, "gross_pct": 1.0, "book_a_updated_ms": 990, "book_b_updated_ms": 995},
-            {"recorded_ms": 1_200, "gross_pct": 0.9, "book_a_updated_ms": 1_190, "book_b_updated_ms": 995},
-            {"recorded_ms": 1_400, "gross_pct": 0.9, "book_a_updated_ms": 1_390, "book_b_updated_ms": 995},
-            {"recorded_ms": 1_600, "gross_pct": 0.9, "book_a_updated_ms": 1_590, "book_b_updated_ms": 995},
+            {"quantity": 1, "recorded_ms": 1_000, "gross_pct": 1.0, "book_a_updated_ms": 990, "book_b_updated_ms": 995},
+            {"quantity": 1, "recorded_ms": 1_200, "gross_pct": 0.9, "book_a_updated_ms": 1_190, "book_b_updated_ms": 995},
+            {"quantity": 1, "recorded_ms": 1_400, "gross_pct": 0.9, "book_a_updated_ms": 1_390, "book_b_updated_ms": 995},
+            {"quantity": 1, "recorded_ms": 1_600, "gross_pct": 0.9, "book_a_updated_ms": 1_590, "book_b_updated_ms": 995},
         ]
         self.assertIsNone(replay.confirmed_entry(one_sided, 500))
 
@@ -364,6 +382,45 @@ class ReplayOpportunityTests(unittest.TestCase):
             samples, entry, {**profile, "tp_from_headroom": True}
         )
         self.assertEqual(bounded["outcome"], "TP")
+
+    def test_l1_stop_uses_entry_direction_and_exchange_clocks_only_without_full_l2(self):
+        entry = dict(self._exit_entry(), recorded_ms=10_000)
+        p = dict(max_holding_time_ms=60_000, max_book_skew_ms=400,
+                 take_profit_percent=0.1, hard_stop_percent=0.5)
+        row = self._exit_sample(10_500, 100, 100.5)
+        row.update(capture_reason="discovery")
+        # L1 shows a loss. A full valid exit must still use L2 first.
+        row["spread"].update(sourceMsA=10_500, sourceMsB=8_000, askA=100.5, bidB=100)
+        self.assertEqual(replay.simulate_exit([row], entry, p)["outcome"], "TP")
+        row["book_a"]["asks"][0][1] = 0.1
+        # The supervisor compares whole seconds, so even 2500 ms here is fresh.
+        self.assertEqual(replay.l1_exit_guard(entry, row, 0.5, {}), ("l1_hard_stop", -0.5))
+        self.assertIsNone(replay.l1_exit_guard(entry, row, 0, {}))
+        row["spread"]["sourceMsB"] = 7_999
+        self.assertIsNone(replay.l1_exit_guard(entry, row, 0.5, {}))
+        row["spread"].update(sourceMsB=10_500, pair="OTHERUSDT")
+        self.assertIsNone(replay.l1_exit_guard(entry, row, 0.5, {}))
+
+        # Original B is short. The snapshot swaps the venues and direction.
+        entry.update(route=("TESTUSDT", "binance", "kucoin", "kucoin>binance"), is_a_higher=False)
+        row["spread"].update(exchangeA="kucoin", exchangeB="binance", pair="TESTUSDT",
+                             direction="binance>kucoin")
+        self.assertEqual(replay.l1_exit_guard(entry, row, 0.5, {}), ("l1_hard_stop", -0.5))
+        row["spread"]["exchangeB"] = "other"
+        self.assertIsNone(replay.l1_exit_guard(entry, row, 0.5, {}))
+
+    def test_favorable_l1_never_proves_profit_or_renews_l2_coverage(self):
+        p = dict(max_holding_time_ms=60_000, max_book_skew_ms=400,
+                 take_profit_percent=0.1, hard_stop_percent=0.5)
+        row = self._exit_sample(1_500, 100, 100.5)
+        row.update(capture_reason="discovery")
+        row["spread"].update(sourceMsA=1_500, sourceMsB=1_500, askA=100, bidB=100.5)
+        row["book_b"]["bids"][0][1] = 0.1
+        last = self._exit_sample(1_751, 100, 100.5)
+        result = replay.simulate_exit([row, last], self._exit_entry(), p)
+        self.assertEqual(result["unresolved_reason"], "observation_gap")
+        self.assertIsNone(result["net_usdt"])
+        self.assertIsNone(result["best_pct"])
 
     def test_full_book_validation_rejects_bad_deeper_level(self):
         book = {
@@ -684,6 +741,79 @@ class ReplayParityTests(unittest.TestCase):
             rows.append(sample)
         return rows
 
+    def _l1_exit_samples(self):
+        self.profile.update(notional_usdt=6, min_depth_percent=500, min_entry_spread=1,
+                            min_structural_deviation=0.35, hard_stop_percent=0.4,
+                            trailing_activation_percent=0.1, trailing_distance_percent=0.1)
+        for side in "ab":
+            self.sample["spec_" + side].update(quantity_step=1, price_tick=0.00001)
+            self.sample["funding_" + side] = dict(next_ts=999_999, rate=0)
+
+        def tick(ms, ask=0.10131, bid=0.09999, lag=0):
+            row = copy.deepcopy(self.sample)
+            row.update(recorded_ms=ms, capture_reason="discovery", nomination_ms=None)
+            sp = row["spread"]
+            sp.update(bidA=round(ask - 0.00001, 5), askA=ask, sourceMsA=ms,
+                      bidB=bid, askB=round(bid + 0.00001, 5), sourceMsB=ms-lag,
+                      structural_spread=0.3)
+            sp["spread"] = round((sp["bidA"] / sp["askB"] - 1) * 100, 4)
+            for side in "AB":
+                stamp = sp["sourceMs" + side]
+                row["book_" + side.lower()].update(
+                    bids=[[sp["bid" + side], 500]], asks=[[sp["ask" + side], 500]],
+                    received_ms=stamp, updated_ms=stamp)
+            return row
+
+        # Six observations confirm entry. A seventh confirms both legs. The
+        # L1 stop precedes two quotes that would otherwise yield a paper TP.
+        return [tick(100_000 + i * 110) for i in range(7)] + [
+            tick(101_160, ask=0.10158, lag=500),
+            tick(101_270, bid=0.10059), tick(101_380, bid=0.10059),
+        ]
+
+    def test_l1_stop_vetoes_later_tp_and_time_fallback_without_pricing_the_close(self):
+        rows = self._l1_exit_samples()
+        entry, _ = replay.evaluate(rows[5], self.profile)
+        self.assertEqual(entry["quantity"], 59)
+        self.assertEqual(replay.simulate_exit(rows[8:], entry, self.profile)["outcome"], "TP")
+        self.profile["time_stop_is_exit"] = True
+        result = replay.simulate_exit(rows, entry, self.profile)
+        self.assertEqual(result["outcome"], "UNRESOLVED")
+        self.assertEqual(result["unresolved_reason"], "l1_hard_stop")
+        self.assertEqual(result["l1_stop_ms"], 101_160)
+        self.assertAlmostEqual(result["l1_stop_net_pct"], -0.5048706811)
+        self.assertAlmostEqual(result["worst_pct"], -0.2382023692)
+        for field in ("exit_ms", "net_pct", "net_usdt"):
+            self.assertIsNone(result[field])
+        first = dict(result, pair="TESTUSDT", entry_ms=100_550)
+        retry = dict(pair="TESTUSDT", entry_ms=800_000, exit_ms=801_000, outcome="TP")
+        self.assertEqual(replay.select_sequential_cycles([first, retry], 600_000), [first])
+
+    def test_unverified_ticker_blocks_paper_profit_without_claiming_an_l1_stop(self):
+        rows = self._l1_exit_samples()
+        entry, _ = replay.evaluate(rows[5], self.profile)
+        for patch in (dict(sourceMsA=None), dict(sourceMsB=101_161),
+                      dict(askA=float("nan")), dict(bidB=0)):
+            with self.subTest(patch=patch):
+                gap = copy.deepcopy(rows[7])
+                gap["spread"].update(patch)
+                result = replay.simulate_exit([gap, *rows[8:]], entry, self.profile)
+                self.assertEqual(result["unresolved_reason"], "l1_unavailable")
+                self.assertNotIn("l1_stop_ms", result)
+                self.assertIsNone(result["net_usdt"])
+
+    def test_nomination_cannot_replace_the_live_stop_check_in_the_same_batch(self):
+        rows = self._l1_exit_samples()
+        entry, _ = replay.evaluate(rows[5], self.profile)
+        frozen = dict(rows[7], capture_reason="unstable_l1_nomination", nomination_ms=100_000)
+        live = dict(rows[7], spread=dict(rows[7]["spread"], askA=0.10131, bidA=0.10130))
+        path = [live, frozen, rows[8]]
+        self.assertEqual(replay.simulate_exit(path, entry, self.profile)["outcome"], "TP")
+        frozen["recorded_ms"] += 1
+        result = replay.simulate_exit(path, entry, self.profile)
+        self.assertEqual(result["unresolved_reason"], "l1_unavailable")
+        self.assertIsNone(result["net_usdt"])
+
     def test_paper_trade_first_confirmation_includes_fees_and_uses_future_books(self):
         rows = self._paper_samples()
         rows[-1]["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
@@ -982,6 +1112,28 @@ class ReplayParityTests(unittest.TestCase):
             s["ask" + leg.upper()] = self.sample["book_" + leg]["asks"][0][0]
         return sell, buy
 
+    def test_venue_order_cannot_force_a_worse_ioc_level(self):
+        _, buy = self._six_usdt_books(True)
+        buy["asks"] = [[0.008161, 730], [0.008190, 5000]]
+        row = self.sample
+        row["spread"].update(sourceMsA=99_000, sourceMsB=99_000)
+        row.update(funding_a={"rate": 0, "next_ts": 800_000},
+                   funding_b={"rate": 0, "next_ts": 700_001})
+        reverse = copy.deepcopy(row)
+        for prefix in ("exchange", "bid", "ask", "vol", "sourceMs"):
+            a, b = prefix + "A", prefix + "B"
+            reverse["spread"][a], reverse["spread"][b] = row["spread"][b], row["spread"][a]
+        for prefix in ("spec", "book", "fee", "funding"):
+            a, b = prefix + "_a", prefix + "_b"
+            reverse[a], reverse[b] = row[b], row[a]
+        for sample in (row, reverse):
+            result, reason = replay.evaluate(sample, self.profile)
+            self.assertEqual(reason, "eligible")
+            self.assertEqual(result["quantity"], 730)
+            self.assertEqual(result["route"][3], "binance>kucoin")
+            self.assertAlmostEqual(result["gross_pct"], 1.29886, places=5)
+            self.assertAlmostEqual(result["ioc_limit_spread_pct"], 1.200245, places=6)
+
     def test_each_opening_side_uses_its_own_price_for_the_reserve(self):
         for short_a in (True, False):
             with self.subTest(short_a=short_a):
@@ -991,7 +1143,7 @@ class ReplayParityTests(unittest.TestCase):
                 # 3676.02-coin requirement would incorrectly veto its 3660.
                 result, reason = replay.evaluate(self.sample, self.profile)
                 self.assertEqual(reason, "eligible")
-                self.assertEqual(result["quantity"], 730 if short_a else 740)
+                self.assertEqual(result["quantity"], 730)
                 sell["bids"] = [[0.008267, 730], [0.008266, 2899]]
                 self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "reserve_depth")
                 sell["bids"] = [[0.008267, 3660]]
@@ -1010,7 +1162,8 @@ class ReplayParityTests(unittest.TestCase):
         return sides
 
     def test_minimum_lot_uses_both_discovery_prices_and_keeps_default(self):
-        for short_a, expected in ((True, 726), (False, 738)):
+        for short_a in (True, False):
+            expected = 726
             with self.subTest(short_a=short_a):
                 _, buy = self._minimum_lot_books(short_a)
                 normal, _ = replay.evaluate(self.sample, self.profile)

@@ -507,6 +507,39 @@ fn preparation_for_profile(
     }
 }
 
+/// Rank only the private queue. Otherwise six recurring five-second refreshes
+/// can keep an EMA route with a complete entry budget waiting indefinitely.
+fn prioritize_private_preflight(
+    candidates: &mut [(&shared::SpreadRow, &settings::TradingSettings, u8)],
+    ctx: &state::EngineContext,
+    ts: &settings::TechnicalSettings,
+) {
+    use engine::scanner_common as risk;
+    // Keep the funding tiers and original order within each group. Freeze
+    // each key once because a background refresh can update the fee cache.
+    candidates.sort_by_cached_key(|&(row, profile, priority)| {
+        let ready = priority == 1
+            && row.spread > profile.min_entry_spread
+            && risk::directional_structural_regime_is_stable(
+                row.structural_verified, row.has_structural_spread,
+                row.structural_min, row.structural_max,
+            )
+            && risk::configured_structural_reserve(
+                profile.min_structural_deviation, row.structural_verified, row.structural_spread,
+            ).is_some_and(|reserve| {
+                let fee = |ex| engine::utils::get_exchange_fee(ex, &row.pair, ts.default_fee_rate, ctx);
+                let costs = l1_break_even_pct(row, fee(&row.exchange_a), fee(&row.exchange_b));
+                risk::entry_execution_budget(
+                    row.spread, profile.min_entry_spread, profile.max_entry_spread,
+                    reserve, profile.min_structural_deviation, costs,
+                ).is_some()
+                    && (ts.k_sigma <= 0.0 || row.spread_sigma_pct <= 0.0
+                        || row.spread - reserve - costs >= ts.k_sigma * row.spread_sigma_pct)
+            });
+        (std::cmp::Reverse(priority), !ready)
+    });
+}
+
 /// Keep the dynamic socket below its subscription cap even when all 24
 /// preflight routes are active. Open positions get their slots first.
 fn public_warm_slots(wanted: &std::collections::HashSet<String>) -> usize {
@@ -1125,12 +1158,11 @@ async fn main() -> Result<()> {
                         // to an active profile's entry window; open trades above remain
                         // mandatory regardless of rank. The collector retains candidates
                         // briefly, so a single L1 wobble cannot churn subscriptions.
-                        let mut candidate_rows = 0usize;
-                        let mut candidate_preflight_scheduled = false;
+                        let mut preflights = Vec::new();
                         let mut fee_probes = Vec::new();
                         let mut binance_depth_prewarm_scheduled = false;
                         let mut kucoin_depth_prewarm_scheduled = false;
-                        for &(row, watch, _) in &ranked {
+                        for &(row, watch, priority) in &ranked {
                             let key_a = format!("{}:{}", row.exchange_a, row.pair);
                             let key_b = format!("{}:{}", row.exchange_b, row.pair);
                             // Discovery feeds can contain same-named indices or
@@ -1217,24 +1249,19 @@ async fn main() -> Result<()> {
                                         );
                                 }
                             }
-                            if !candidate_preflight_scheduled {
-                                candidate_preflight_scheduled = engine::managed::prewarm_candidate(
-                                    &row.exchange_a,
-                                    &row.exchange_b,
-                                    &row.pair,
-                                    wanted_profile.leverage as f64,
-                                    wanted_profile.max_holding_time_ms,
-                                    false,
-                                    t_http.clone(),
-                                    t_keys.clone(),
-                                    t_e_ctx.clone(),
-                                );
-                            }
-                            candidate_rows += 1;
-                            if candidate_rows >= 24 {
+                            preflights.push((row, wanted_profile, priority));
+                            if preflights.len() >= 24 {
                                 break;
                             }
                         }
+                        prioritize_private_preflight(&mut preflights, &t_e_ctx, &ts);
+                        let candidate_preflight_scheduled = preflights.into_iter().any(|(row, profile, _)| {
+                            engine::managed::prewarm_candidate(
+                                &row.exchange_a, &row.exchange_b, &row.pair,
+                                profile.leverage as f64, profile.max_holding_time_ms,
+                                false, t_http.clone(), t_keys.clone(), t_e_ctx.clone(),
+                            )
+                        });
 
                         // An account can pay less than the default fee. Verify that
                         // possibility without changing leverage or checking open
@@ -2085,6 +2112,53 @@ mod diagnostic_l2_tests {
         assert_eq!(prepare(&row), Preparation::Skip);
         row.direction = "binance>kucoin".into();
         assert_eq!(prepare(&row), Preparation::Full);
+    }
+
+    #[test]
+    fn seventh_ema_with_full_budget_precedes_six_recurring_prewarm_checks() {
+        let ctx = state::EngineContext::default();
+        let ts = settings::TechnicalSettings::default();
+        let p = settings::TradingSettings {
+            trade_volume: 6.0, min_entry_spread: 1.0, min_structural_deviation: 0.35,
+            ..profile()
+        };
+        // All seven qualify for prewarm. The first six clear 1.4415% but
+        // miss 1.6515%. Only the seventh clears its full 1.1913% floor.
+        let rows: Vec<_> = (0..7).map(|i| shared::SpreadRow {
+            pair: format!("P{i}USDT"),
+            direction: "binance>kucoin".into(),
+            bid_a: 0.008160, ask_a: 0.008161,
+            bid_b: if i == 6 { 0.008267 } else { 0.008283 },
+            ask_b: if i == 6 { 0.008268 } else { 0.008284 },
+            has_structural_spread: true, structural_min: 0.01, structural_max: 1.6,
+            structural_spread: if i == 6 { 0.54 } else { 1.0 },
+            spread: if i == 6 { 1.2989 } else { 1.4949 },
+            spread_sigma_pct: 0.5,
+            ..unstable_row()
+        }).collect();
+        let mut queue: Vec<_> = rows.iter().map(|row| {
+            assert_eq!(preparation_for_profile(
+                row, &p, FundingWatch::default(), &ctx, ts.default_fee_rate, 1_000,
+            ), Preparation::Full);
+            (row, &p, 1)
+        }).collect();
+        let original = queue.clone();
+        prioritize_private_preflight(&mut queue, &ctx, &ts);
+        assert_eq!(queue[0].0.pair, "P6USDT");
+        for (next, prior) in queue[1..].iter().zip(&original) {
+            assert_eq!(next.0.pair, prior.0.pair);
+        }
+
+        let mut queue = original.clone();
+        let strict = settings::TechnicalSettings { k_sigma: 1.0, ..ts.clone() };
+        prioritize_private_preflight(&mut queue, &ctx, &strict);
+        assert_eq!(queue[0].0.pair, "P0USDT");
+        let mut queue = original;
+        let funding = unstable_row();
+        queue.insert(0, (&funding, &p, 2));
+        prioritize_private_preflight(&mut queue, &ctx, &ts);
+        assert_eq!(queue[0].0.pair, funding.pair);
+        assert_eq!(queue[1].0.pair, "P6USDT");
     }
 
     #[test]

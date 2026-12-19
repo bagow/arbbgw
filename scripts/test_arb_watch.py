@@ -279,6 +279,47 @@ class MonitorTests(unittest.TestCase):
         self.assertIsNone(a.forward.closed[0]["net_usdt"])
         self.assertEqual(a.forward.totals["no_persistence"]["wins"], 0)
 
+    def test_l1_stop_or_missing_ticker_prevents_a_confirmed_paper_win(self):
+        fixture = fixtures.ReplayParityTests()
+        fixture.setUp()
+        rows = fixture._l1_exit_samples()
+        profile = fixture.profile
+        key = ("profile", "TESTUSDT")
+        for kind, expected in (("discovery", "L1_HARD_STOP"),
+                               ("unstable_l1_nomination", "L1_UNAVAILABLE"),
+                               ("outcome_followup", "L1_UNAVAILABLE"),
+                               (None, "TP")):
+            with self.subTest(kind=kind):
+                f = watch.Forward()
+                for row in rows[:6]:
+                    event, _ = watch.replay.evaluate(row, profile)
+                    f.consider("profile", row, event, profile)
+                f.mark(rows[6])
+                pos = f.open[key]
+                self.assertFalse(pos["pending_fill"])
+                if kind:
+                    gap = dict(rows[7], capture_reason=kind)
+                    if kind != "discovery":
+                        gap["nomination_ms"] = 100_000
+                    if kind == "outcome_followup":
+                        gap["spread"] = {k: gap["spread"][k] for k in ("pair", "exchangeA", "exchangeB")}
+                    if kind == "discovery":
+                        mark = watch.replay.l1_exit_guard(pos["entry"], gap, 0.4, {})
+                        self.assertAlmostEqual(mark[1], -0.6038903704)
+                    f.mark(gap)
+                for row in rows[8:]:
+                    f.mark(row)
+                trade, = f.closed
+                self.assertEqual(trade["outcome"], expected)
+                if kind is None:
+                    self.assertAlmostEqual(trade["net_usdt"], 0.015241824)
+                else:
+                    self.assertIsNone(trade["net_usdt"])
+                    self.assertEqual(trade["end_ms"], 101_160)
+                    self.assertEqual(f.totals["profile"], dict(
+                        wins=0, losses=0, net_usdt=0, incomplete=1, **{expected: 1}))
+                    self.assertEqual(f.cooldown[key], 101_160 + 1_800_000)
+
     def test_outcome_followup_is_usable_for_exits_only(self):
         a = watch.Analysis()
         for row in self.samples[:6]:

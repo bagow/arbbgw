@@ -178,6 +178,55 @@ fn entry_ioc_limit(quote: super::book::DepthQuote, buy: bool, movement_budget_pc
             })
 }
 
+#[derive(Clone, Copy)]
+struct EntrySizeRules {
+    tolerance_pct: f64,
+    min_notional: f64,
+}
+
+impl EntrySizeRules {
+    // Keep the configured bounds across preparation and commit, but read
+    // each venue's current filters once for all prices under consideration.
+    fn permits(
+        self,
+        ctx: &EngineContext,
+        s: &TradeSignal,
+        profile: &TradingSettings,
+        now: i64,
+        prices: &[[f64; 2]],
+    ) -> bool {
+        let qty = s.target_qty_a;
+        if qty != s.target_qty_b
+            || prices.is_empty()
+            || !prices.iter().all(|&[a, b]| {
+                super::scanner_common::volumes_within_tolerance(
+                    profile.trade_volume,
+                    self.tolerance_pct,
+                    qty * a,
+                    qty * b,
+                )
+            })
+        {
+            return false;
+        }
+        [
+            (&s.exchange_a, s.mult_a, s.tick_a),
+            (&s.exchange_b, s.mult_b, s.tick_b),
+        ]
+        .into_iter()
+        .enumerate()
+        .all(|(leg, (exchange, step, tick))| {
+            let key = super::utils::exchange_pair_key(exchange, &s.pair);
+            ctx.specifications.get(&key).is_some_and(|spec| {
+                prices.iter().all(|pair| {
+                    qty * pair[leg] >= self.min_notional
+                        && spec.permits(now, qty, pair[leg], step, tick)
+                })
+            })
+        })
+    }
+}
+
 /// Evaluate both the expected fill and the actual IOC price boundaries.
 /// Funding pays for a VWAP unwind. The stop must also survive the last level.
 fn entry_budget(
@@ -1214,18 +1263,11 @@ async fn enter(
         };
         let (quote_a, quote_b) = (books.entry_a, books.entry_b);
         let (pa, pb) = (quote_a.vwap, quote_b.vwap);
-        let specs_ok = |a: f64, b: f64| {
-            super::scanner_common::volumes_within_tolerance(
-                p.trade_volume, ts.vol_tolerance_pct, a * s.target_qty_a, b * s.target_qty_b,
-            ) && [
-                (&s.exchange_a, s.target_qty_a, a, s.mult_a, s.tick_a),
-                (&s.exchange_b, s.target_qty_b, b, s.mult_b, s.tick_b),
-            ].iter().all(|(ex, qty, price, step, tick)| {
-                *qty * *price >= ts.binance_min_notional
-                    && ctx.specifications.get(&format!("{ex}:{}", s.pair))
-                        .is_some_and(|spec| spec.permits(now, *qty, *price, *step, *tick))
-            })
+        let size_rules = EntrySizeRules {
+            tolerance_pct: ts.vol_tolerance_pct,
+            min_notional: ts.binance_min_notional,
         };
+        let specs_ok = |a, b| size_rules.permits(ctx, &s, &p, now, &[[a, b]]);
         if !specs_ok(pa, pb) {
             let spec_a = ctx
                 .specifications
@@ -1367,6 +1409,7 @@ async fn enter(
         let check_ctx = Arc::clone(ctx);
         let check_prices = Arc::clone(prices);
         let prepared = commit_check::Prepared {
+            size_rules,
             fees: (fee_a, fee_b),
             spread: gross,
             deadline: funding_deadline_ms,

@@ -303,6 +303,10 @@ class Forward:
                 pos["pending_fill"] = False
             valuation = replay.exit_valuation(entry, sample, config["max_book_skew_ms"])
             if valuation is None:
+                veto = replay.l1_exit_guard(entry, sample, config["hard_stop_percent"], pos)
+                if veto:
+                    # The stop mark cannot price an emergency market order.
+                    self.close(key, now, veto[0].upper())
                 continue
             avg = valuation["average"]["net_pct"]
             worst = valuation["worst"]["net_pct"]
@@ -348,9 +352,8 @@ class Forward:
         seq = self.pending.setdefault(route, [])
         if seq and not 0 < now - seq[-1]["recorded_ms"] <= 250:
             seq.clear()
-        # The smallest common lot can shift at a rounding boundary. Confirm
-        # only a single executable quantity across the full observation.
-        if lane == "min_lot" and seq and seq[-1]["quantity"] != event["quantity"]:
+        # A step boundary on either venue starts a fresh observation.
+        if seq and seq[-1]["quantity"] != event["quantity"]:
             seq.clear()
         seq.append(event)
         if len(seq) > 24:
