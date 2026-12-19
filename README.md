@@ -77,6 +77,8 @@ In `/health`, `scanner_status` separates public funding probes, funding basis fa
 
 The entry transaction stages the trade and both orders, then rechecks local readiness, fees, funding clocks, fresh depth, both fixed IOC limits and the cost of closing. A failed check rolls back both intents before dispatch. The final check rejects confirmation older than 250 ms measured from the start of the scan. All candidates in that batch share a monotonic clock across queueing and SQLite work. The separate socket write deadline still starts at the journal claim. Look for `rejected_commit_*` in `entry_decisions`. Prices can still move between commit and execution. For successful reservations the engine log separates SQLite reservation time, each local dispatch start measured from the beginning of entry processing, and the time when both tasks finish. `submit_us` on a successful `SUBMIT_RETURNED` event measures the connector call before journal writes. It does not measure the exchange's fill time.
 
+Each acknowledged leg normally persists its receipt and dispatch events in one synchronous SQLite transaction. These events use the receipt timestamp. Read them in event ID order. If the audit write fails, the engine attempts to persist the receipt separately with the same timestamp, reports the error and never resends the order. Both send intents are still committed before dispatch.
+
 ## Safety and accounting
 
 Trade states are `ENTRY → OPEN → CLOSING → CLOSED`; `RECONCILING` means an exchange outcome is still unknown, and `CANCELLED` means no entry fill. Each leg tracks opened and closed base quantity separately.

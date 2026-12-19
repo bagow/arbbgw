@@ -10,6 +10,8 @@ use tokio_rusqlite::{params, Connection};
 /// trade_id -> (last persisted ms, peak net percent since that write).
 static MARK_TO_MARKET_THROTTLE: OnceLock<DashMap<i64, (i64, f64)>> = OnceLock::new();
 
+pub(super) const DEFERRED_DETAIL: &str = "hot path performs no REST lookup or order replay";
+
 pub const PAIR_LOSS_QUARANTINE_MS: i64 = 7 * 86_400_000;
 pub const PAIR_LOSS_QUARANTINE_THRESHOLD: i64 = 2;
 const ACCOUNTING_BLOCK_MS: i64 = 7 * 86_400_000;
@@ -436,34 +438,94 @@ impl Journal {
         Ok(())
     }
     pub async fn observe(&self, o: &JournalOrder, obs: OrderObservation) -> anyhow::Result<()> {
+        self.record_observation(o, obs, None).await
+    }
+
+    pub async fn observe_submission(
+        &self,
+        o: &JournalOrder,
+        obs: OrderObservation,
+        submit_us: u128,
+    ) -> anyhow::Result<()> {
+        let detail = format!("state={:?};filled={};submit_us={submit_us}", obs.state, obs.filled_quantity);
+        self.record_observation(o, obs, Some(detail)).await
+    }
+
+    async fn record_observation(
+        &self,
+        o: &JournalOrder,
+        obs: OrderObservation,
+        submission: Option<String>,
+    ) -> anyhow::Result<()> {
         obs.validate(&o.request).map_err(anyhow::Error::msg)?;
         let id = o.request.client_id.clone();
+        let trade_id = o.trade_id;
         let encoded = serde_json::to_string(&obs)?;
         let now = super::utils::now_ms();
         self.db.call(move |c| {
-            let old:String=c.query_row("SELECT observation FROM execution_orders WHERE client_id=?",[&id],|r|r.get(0))?;
-            // Parse errors are surfaced rather than silently replacing the authority.
-            let prev:OrderObservation=serde_json::from_str(&old).map_err(|e|tokio_rusqlite::Error::Other(Box::new(e)))?;
-            // The supervisor polls non-terminal orders every 250 ms and append-
-            // only observations have no pruning. An unchanged receipt carries
-            // no new evidence, so do not grow the ledger with it.
-            if obs == prev {
+            let receipt = |tx: &rusqlite::Transaction<'_>| -> Result<(), tokio_rusqlite::Error> {
+                let old: String = tx.query_row(
+                    "SELECT observation FROM execution_orders WHERE client_id=? AND trade_id=?",
+                    params![id, trade_id], |r| r.get(0),
+                )?;
+                let prev: OrderObservation = serde_json::from_str(&old)
+                    .map_err(|e| tokio_rusqlite::Error::Other(Box::new(e)))?;
+                // Reconciliation and recovery may see the same receipt twice.
+                if obs == prev {
+                    return Ok(());
+                }
+                // Late fills after cancellation still count toward exposure.
+                if obs.filled_quantity + 1e-10 < prev.filled_quantity
+                    || (prev.order_id.is_some() && obs.order_id != prev.order_id)
+                    || (prev.state.terminal() && !obs.state.terminal())
+                {
+                    return Err(tokio_rusqlite::Error::Other("Regressive execution update".into()));
+                }
+                tx.execute(
+                    "UPDATE execution_orders SET observation=?,updated_ms=? WHERE client_id=?",
+                    params![encoded, now, id],
+                )?;
+                tx.execute(
+                    "INSERT INTO execution_observations(client_id,observed_ms,observation) VALUES(?,?,?)",
+                    params![id, now, encoded],
+                )?;
+                Ok(())
+            };
+
+            let tx = c.transaction()?;
+            receipt(&tx)?;
+            let Some(detail) = submission else {
+                tx.commit()?;
                 return Ok(());
+            };
+            // Keep one FULL commit per acknowledged leg. The transaction is
+            // consumed here, including on rollback, before any recovery write.
+            let finish = |tx: rusqlite::Transaction<'_>| -> Result<(), tokio_rusqlite::Error> {
+                tx.execute(
+                    "INSERT INTO execution_events(client_id,trade_id,event,at_ms,detail)
+                     VALUES(?,?,'SUBMIT_RETURNED',?,?)",
+                    params![id, trade_id, now, detail],
+                )?;
+                if !obs.state.terminal() {
+                    tx.execute(
+                        "INSERT INTO execution_events(client_id,trade_id,event,at_ms,detail)
+                         VALUES(?,?,'RECONCILIATION_DEFERRED',?,?)",
+                        params![id, trade_id, now, DEFERRED_DETAIL],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            };
+            if let Err(error) = finish(tx) {
+                // An audit failure must not erase a known fill or a definite
+                // rejection. Re-read under the original identity and clock,
+                // save only the receipt, and still fail the dispatch.
+                let recovery = c.transaction()?;
+                receipt(&recovery)?;
+                recovery.commit()?;
+                return Err(error);
             }
-            if obs.filled_quantity+1e-10<prev.filled_quantity
-                || (prev.order_id.is_some() && obs.order_id != prev.order_id)
-                || (prev.state.terminal() && !obs.state.terminal())
-            {
-                // Late fills after a terminal cancel acknowledgement are
-                // normal and must be persisted: rejecting them would understate
-                // owned exposure and PnL. Only regressions (shrinking fill,
-                // identity change, terminal -> live) are refused.
-                return Err(tokio_rusqlite::Error::Other("Regressive execution update".into()));
-            }
-            let tx=c.transaction()?;
-            tx.execute("UPDATE execution_orders SET observation=?,updated_ms=? WHERE client_id=?",params![encoded,now,id])?;
-            tx.execute("INSERT INTO execution_observations(client_id,observed_ms,observation) VALUES(?,?,?)",params![id,now,encoded])?;
-            tx.commit()?;Ok(())
+            Ok(())
         }).await?;
         Ok(())
     }
@@ -865,6 +927,125 @@ mod tests {
             },
         }
     }
+    fn submission_fill() -> OrderObservation {
+        OrderObservation {
+            order_id: Some("901".into()),
+            state: OrderState::Filled,
+            filled_quantity: 10.0,
+            average_price: Some(1.0),
+            fee: None,
+        }
+    }
+
+    async fn submission_events(j: &Journal, o: &JournalOrder) -> Vec<(String, String)> {
+        let client = o.request.client_id.clone();
+        let trade = o.trade_id;
+        j.db.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT event, detail FROM execution_events
+                 WHERE trade_id=? AND client_id=? ORDER BY id",
+            )?;
+            let rows = stmt.query_map(params![trade, client], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }).await.unwrap()
+    }
+
+    async fn assert_single_receipt(j: &Journal, o: &JournalOrder, expected: &OrderObservation) -> i64 {
+        let client = o.request.client_id.clone();
+        let (count, updated, observed, current, history): (i64, i64, i64, String, String) =
+            j.db.call(move |c| {
+                c.query_row(
+                    "SELECT (SELECT COUNT(*) FROM execution_observations),
+                            o.updated_ms, h.observed_ms, o.observation, h.observation
+                     FROM execution_orders o JOIN execution_observations h USING(client_id)
+                     WHERE o.client_id=?",
+                    [client], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                ).map_err(Into::into)
+            }).await.unwrap();
+        assert_eq!(count, 1);
+        assert!(observed > 0);
+        assert_eq!(observed, updated);
+        for encoded in [current, history] {
+            assert_eq!(&serde_json::from_str::<OrderObservation>(&encoded).unwrap(), expected);
+        }
+        observed
+    }
+
+    #[tokio::test]
+    async fn submitted_receipt_has_ordered_events_and_no_duplicate_fill_history() {
+        let j = setup().await;
+        let o = order(j.reserve(plan()).await.unwrap().unwrap());
+        j.prepare(&o).await.unwrap();
+        let ack = OrderObservation::pending(Some("901".into()));
+        j.observe_submission(&o, ack.clone(), 123).await.unwrap();
+        let events = submission_events(&j, &o).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, "SUBMIT_RETURNED");
+        assert_eq!(events[0].1, "state=Submitted;filled=0;submit_us=123");
+        assert_eq!(events[1].0, "RECONCILIATION_DEFERRED");
+        assert_eq!(events[1].1, DEFERRED_DETAIL);
+        let stamp = assert_single_receipt(&j, &o, &ack).await;
+        let clocks = j.db.call(|c| {
+            let mut stmt = c.prepare("SELECT at_ms FROM execution_events ORDER BY id")?;
+            let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }).await.unwrap();
+        assert_eq!(clocks, vec![stamp, stamp]);
+        j.observe_submission(&o, ack.clone(), 124).await.unwrap();
+        assert_eq!(assert_single_receipt(&j, &o, &ack).await, stamp);
+    }
+
+    #[tokio::test]
+    async fn terminal_submission_has_one_event_and_regression_writes_nothing() {
+        let j = setup().await;
+        let o = order(j.reserve(plan()).await.unwrap().unwrap());
+        j.prepare(&o).await.unwrap();
+        let fill = submission_fill();
+        j.observe_submission(&o, fill.clone(), 456).await.unwrap();
+        let events = submission_events(&j, &o).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "SUBMIT_RETURNED");
+        assert_eq!(events[0].1, "state=Filled;filled=10;submit_us=456");
+        let stamp = assert_single_receipt(&j, &o, &fill).await;
+        let regression = OrderObservation::pending(fill.order_id.clone());
+        assert!(j.observe_submission(&o, regression, 457).await.is_err());
+        assert_eq!(submission_events(&j, &o).await, events);
+        assert_eq!(assert_single_receipt(&j, &o, &fill).await, stamp);
+    }
+
+    #[tokio::test]
+    async fn submission_audit_failure_surfaces_without_losing_or_repeating_the_receipt() {
+        for action in ["ABORT", "ROLLBACK"] {
+            let partial = OrderObservation {
+                state: OrderState::PartiallyFilled,
+                filled_quantity: 3.0,
+                ..submission_fill()
+            };
+            for (event, receipt) in [
+                ("SUBMIT_RETURNED", submission_fill()),
+                ("SUBMIT_RETURNED", OrderObservation::rejected()),
+                ("RECONCILIATION_DEFERRED", partial),
+                ("RECONCILIATION_DEFERRED", OrderObservation::pending(Some("901".into()))),
+            ] {
+                let j = setup().await;
+                let o = order(j.reserve(plan()).await.unwrap().unwrap());
+                j.prepare(&o).await.unwrap();
+                j.db.call(move |c| {
+                    c.execute_batch(&format!(
+                        "CREATE TEMP TRIGGER fail_submission BEFORE INSERT ON execution_events
+                         WHEN NEW.event='{event}'
+                         BEGIN SELECT RAISE({action}, 'submission audit failed'); END;"
+                    ))?;
+                    Ok(())
+                }).await.unwrap();
+                let result = j.observe_submission(&o, receipt.clone(), 789).await;
+                assert!(result.is_err(), "{action} on {event} was swallowed");
+                assert!(j.db.call(|c| Ok(c.is_autocommit())).await.unwrap());
+                assert_single_receipt(&j, &o, &receipt).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn restart_preserves_unknown_identity_plan_and_partial_exposure() {
         let path = std::env::temp_dir().join(format!("arb-restart-{}.db", uuid::Uuid::new_v4()));

@@ -1317,15 +1317,13 @@ async fn dispatch_using(
     o: &JournalOrder,
     transport: &dyn OrderTransport,
 ) -> anyhow::Result<OrderObservation> {
-    let mut known = o.observation.clone();
     let submit_start = std::time::Instant::now();
     let result = transport.submit(&o.request).await;
     let submit_us = submit_start.elapsed().as_micros();
     match result {
         Ok(v) => {
-            j.observe(o, v.clone()).await?;
-            j.execution_event(o.trade_id, &o.request.client_id, "SUBMIT_RETURNED", Some(format!("state={:?};filled={};submit_us={submit_us}", v.state, v.filled_quantity))).await?;
-            known = v;
+            j.observe_submission(o, v.clone(), submit_us).await?;
+            return Ok(v);
         }
         Err(e) => {
             j.execution_event(o.trade_id, &o.request.client_id, "SUBMIT_UNKNOWN", Some(e.clone())).await?;
@@ -1337,16 +1335,16 @@ async fn dispatch_using(
             );
         }
     }
-    if !known.state.terminal() {
+    if !o.observation.state.terminal() {
         j.execution_event(
             o.trade_id,
             &o.request.client_id,
             "RECONCILIATION_DEFERRED",
-            Some("hot path performs no REST lookup or order replay".into()),
+            Some(super::journal::DEFERRED_DETAIL.into()),
         )
         .await?;
     }
-    Ok(known)
+    Ok(o.observation.clone())
 }
 
 fn can_query_binance_entry_now(
@@ -3430,6 +3428,46 @@ mod transport_tests {
         assert!(persisted[0].request.reduce_only);
     }
 
+    async fn dispatch_events(j: &Journal) -> Vec<String> {
+        j.db.call(|c| {
+            let mut stmt = c.prepare("SELECT event FROM execution_events ORDER BY id")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        }).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn submission_audit_error_preserves_the_ack_without_a_transport_retry() {
+        struct Ack(std::sync::atomic::AtomicU32);
+        #[async_trait::async_trait]
+        impl OrderTransport for Ack {
+            async fn submit(&self, _: &OrderRequest) -> Result<OrderObservation, String> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(OrderObservation::pending(Some("901".into())))
+            }
+        }
+
+        let j = journal().await;
+        let o = order();
+        let fake = Ack(std::sync::atomic::AtomicU32::new(0));
+        j.db.call(|c| {
+            c.execute_batch(
+                "CREATE TEMP TRIGGER fail_event BEFORE INSERT ON execution_events
+                 WHEN NEW.event='RECONCILIATION_DEFERRED'
+                 BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+            )?;
+            Ok(())
+        }).await.unwrap();
+        assert!(submit_using(&j, &o, &fake).await.is_err());
+        assert_eq!(dispatch_events(&j).await, ["SEND_STARTED"]);
+        assert_eq!(
+            j.orders(42).await.unwrap()[0].observation,
+            OrderObservation::pending(Some("901".into()))
+        );
+        assert!(submit_using(&j, &o, &fake).await.is_err());
+        assert_eq!(fake.0.load(Ordering::Relaxed), 1);
+    }
+
     #[tokio::test]
     async fn lost_ack_is_deferred_without_replay_or_hot_path_query() {
         let j = journal().await;
@@ -3441,6 +3479,10 @@ mod transport_tests {
         assert_eq!(observed.filled_quantity, 0.0);
         assert_eq!(observed.state, OrderState::Unknown);
         assert_eq!(fake.submits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            dispatch_events(&j).await,
+            ["SEND_STARTED", "SUBMIT_UNKNOWN", "RECONCILIATION_DEFERRED"]
+        );
         // Duplicate invocation after a restart fails at the durable identity BEFORE transport.
         assert!(submit_using(&j, &o, &fake).await.is_err());
         assert_eq!(fake.submits.load(Ordering::Relaxed), 1);
