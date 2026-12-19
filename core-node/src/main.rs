@@ -828,16 +828,21 @@ fn ema_warm_priority(
     {
         return WarmPriority::Ordinary;
     }
-    // Even one tick on each venue costs C per coin including fees on the
-    // exit price change. Loss / A >= 2fa + 2fb * B/A + C/A. Use the smallest
-    // B/A and largest possible A for this lot, not the fluctuating L1 prices.
-    let (ratio, cost) = if short_a {
-        (1.0 / (1.0 + profile.max_entry_spread / 100.0), ta * (1.0 + fa) + tb * (1.0 - fb))
+    // Positive spread means the long has the smaller entry notional.
+    // That denominator gives the stricter of the two stop checks. With
+    // R = short / long, even the best one-tick exit loses at least
+    // 2*f_long + 2*f_short*R + tick_cost / long_price. Minimize R and
+    // maximize the short notional over the entire allowed price range.
+    let (short_tick, long_tick, short_fee, long_fee) = if short_a {
+        (ta, tb, fa, fb)
     } else {
-        (1.0 + profile.min_entry_spread / 100.0, ta * (1.0 - fa) + tb * (1.0 + fb))
+        (tb, ta, fb, fa)
     };
+    let ratio = 1.0 + profile.min_entry_spread / 100.0;
+    let tick_cost = short_tick * (1.0 + short_fee) + long_tick * (1.0 - long_fee);
     let upper = engine::scanner_common::max_entry_notional(profile.trade_volume, tolerance_pct);
-    let loss = 100.0 * (2.0 * fa + 2.0 * fb * ratio + cost * quantity * ratio.max(1.0) / upper);
+    let loss = 100.0
+        * (2.0 * long_fee + 2.0 * short_fee * ratio + tick_cost * quantity * ratio / upper);
     let allowed = profile.hard_stop_percent - 2.0 * profile.slippage_percent;
     if loss.is_finite() && loss > allowed + 1e-9 {
         WarmPriority::TickCost
@@ -3209,6 +3214,37 @@ mod diagnostic_l2_tests {
                 assert_eq!(rank(&p, 250.0, rates), Ordinary);
                 assert_eq!(rank(&p, 390.0, [f64::NAN, 0.0]), Ordinary);
             }
+        }
+    }
+
+    #[test]
+    fn public_tick_priority_tracks_the_stricter_stop_in_either_venue_order() {
+        use WarmPriority::*;
+        let profile = settings::TradingSettings {
+            trade_volume: 6.0, min_entry_spread: 1.0, max_entry_spread: 5.0,
+            hard_stop_percent: 0.4, slippage_percent: 0.05, ..profile()
+        };
+        let priority = |short_a, qty, ticks, fees| {
+            ema_warm_priority(&profile, short_a, qty, 15.0, ticks, fees)
+        };
+        // The old bound used a spread of 5% on the short basis and
+        // 1% on the long basis. The same lot could change tiers.
+        for (qty, tick, fs, fl) in [
+            (29.0, 0.0001, 0.0005, 0.0006),
+            (270.0, 0.00001, 0.0006, 0.0005),
+        ] {
+            let short = 6.9 / qty;
+            let losses = |ratio: f64| {
+                let long = short / ratio;
+                engine::scanner_common::entry_liquidation_by_leg(
+                    true, short, long, short + tick, long - tick, qty, fs, fl,
+                ).unwrap()
+            };
+            assert!(losses(1.05)[0] > -0.30 && losses(1.01)[1] < -0.30);
+            assert_eq!(priority(true, qty, [tick; 2], [fs, fl]), TickCost);
+            assert_eq!(priority(false, qty, [tick; 2], [fl, fs]), TickCost);
+            assert_eq!(priority(true, qty, [tick, tick / 2.0], [fs, fl]), Ordinary);
+            assert_eq!(priority(false, qty, [tick / 2.0, tick], [fl, fs]), Ordinary);
         }
     }
 
