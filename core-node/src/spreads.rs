@@ -230,6 +230,17 @@ impl ObservationQuality {
         }
         self.count >= 300 && self.last - self.first >= 600.0
     }
+
+    /// Only retain an already complete, uninterrupted live window. A short
+    /// live prefix must not make a partial candle history look a day old.
+    fn continuous_window_start(self, live: EmaEntry, now: f64) -> Option<f64> {
+        let start = self.first.max(live.observed_since);
+        (self.first > 0.0
+            && self.count >= 300
+            && (0.0..=5.0).contains(&(now - self.last))
+            && self.last.min(live.last_ts) - start > STRUCTURAL_WINDOW_SECS)
+            .then_some(start)
+    }
 }
 static FIRST_SEEN: OnceLock<DashMap<String, ObservationQuality>> = OnceLock::new();
 
@@ -638,7 +649,7 @@ pub fn compute_spreads_with_rechecks(
                         now_f64 - indicator.sigma_last_ts,
                     );
 
-                    let spread = (spread * 10000.0).round() / 10000.0;
+                    // Keep full precision for entry budgets and funding limits.
                     if funding_watch {
                         ticker_basis = Some(spread.abs());
                     }
@@ -664,8 +675,8 @@ pub fn compute_spreads_with_rechecks(
                         vol_b: data_b.vol,
                         funding_a,
                         funding_b,
-                        structural_spread: (structural_spread * 10000.0).round() / 10000.0,
-                        spread_sigma_pct: (sigma_pct * 10000.0).round() / 10000.0,
+                        structural_spread,
+                        spread_sigma_pct: sigma_pct,
                         structural_max: premium.max,
                         structural_min: premium.min,
                         spread,
@@ -686,7 +697,7 @@ pub fn compute_spreads_with_rechecks(
                 }
 
                 // An opposing ticker may fail the raw spread_max filter or
-                // the rounded basis limit in funding_watch. The last matching
+                // the basis limit in funding_watch. The last matching
                 // schedule can nominate a spare public slot only in that case
                 // or when there is no material ticker differential.
                 if cached.is_some() || profiles.is_empty() {
@@ -775,18 +786,42 @@ pub fn compute_spreads_with_rechecks(
     (rows, rechecks)
 }
 
+/// First failed check per historical route, before testing the live regime.
+#[derive(Debug, Default)]
+pub(crate) struct HistoryRejections {
+    pub conflicting_closes: usize,
+    pub unmatched: usize,
+    pub too_few: usize,
+    pub short_window: usize,
+    pub stale: usize,
+    pub internal_gap: usize,
+    pub live_gap: usize,
+    pub already_loaded: usize,
+    pub invalid: usize,
+}
+
+#[cfg(test)]
+fn warmup_ema_from_premiums(
+    history: &[(f64, f64, f64, String, String, String)],
+    ts: &TechnicalSettings,
+) -> usize {
+    warmup_with_diagnostics(history, ts, &mut HistoryRejections::default())
+}
+
 /// Pre-seed the STRUCTURAL_EMA from historical canonical premiums.
 /// Tuple: (timestamp_secs, premium_12, premium_21, pair, ex1_canonical, ex2_canonical)
 /// A verified baseline can remain too young to pass the directional time gate.
 /// Returns the number of keys that passed validation and were newly seeded.
-pub fn warmup_ema_from_premiums(
+pub(crate) fn warmup_with_diagnostics(
     history: &[(f64, f64, f64, String, String, String)],
     ts: &TechnicalSettings,
+    rejected: &mut HistoryRejections,
 ) -> usize {
     let ema_map = STRUCTURAL_EMA.get_or_init(DashMap::new);
     let verified = VERIFIED_KEYS.get_or_init(DashSet::new);
     let historically_verified = HISTORICALLY_VERIFIED_KEYS.get_or_init(DashSet::new);
     if !ts.ema_tau_secs.is_finite() || ts.ema_tau_secs <= 0.0 {
+        rejected.invalid += 1;
         return 0;
     }
     let now = std::time::SystemTime::now()
@@ -803,22 +838,35 @@ pub fn warmup_ema_from_premiums(
         }
     }
     let mut verified_count = 0usize;
+    if grouped.is_empty() {
+        rejected.unmatched += 1;
+    }
     for (key, mut rows) in grouped {
         if historically_verified.contains(&key) {
+            rejected.already_loaded += 1;
             continue;
         }
         rows.sort_by(|a, b| a.0.total_cmp(&b.0));
         rows.dedup_by(|a, b| a.0 == b.0);
-        if rows.len() < 80
-            || rows.last().unwrap().0 - rows[0].0 < 20.0 * 3600.0
-            || now - rows.last().unwrap().0 > MAX_HISTORY_GAP_SECS
-            || rows
-                .windows(2)
-                .any(|r| r[1].0 - r[0].0 > MAX_HISTORY_GAP_SECS)
-        {
+        if rows.len() < 80 {
+            rejected.too_few += 1;
+            continue;
+        }
+        let last = rows.last().unwrap().0;
+        if last - rows[0].0 < 20.0 * 3600.0 {
+            rejected.short_window += 1;
+            continue;
+        }
+        if now - last > MAX_HISTORY_GAP_SECS {
+            rejected.stale += 1;
+            continue;
+        }
+        if rows.windows(2).any(|r| r[1].0 - r[0].0 > MAX_HISTORY_GAP_SECS) {
+            rejected.internal_gap += 1;
             continue;
         }
         let Some((warm_12, warm_21)) = normalized_finite_ema(&rows, ts.ema_tau_secs) else {
+            rejected.invalid += 1;
             continue;
         };
         let (first, a, b) = rows[0];
@@ -831,10 +879,26 @@ pub fn warmup_ema_from_premiums(
 
         let mut slot = ema_map.entry(key.clone()).or_insert_with(|| historical.restart(&key));
         // The live feed may have restarted while this history was processed.
-        if historically_verified.contains(&key)
-            || slot.observed_since - historical.last_ts > MAX_HISTORY_GAP_SECS
-        {
+        if historically_verified.contains(&key) {
+            rejected.already_loaded += 1;
             continue;
+        }
+        if slot.observed_since - historical.last_ts > MAX_HISTORY_GAP_SECS {
+            rejected.live_gap += 1;
+            continue;
+        }
+        // A late retry can supply just 20–23 hours after a full day of
+        // verified ticks. Keep the longer coverage only when the live
+        // observations independently span the entire required window.
+        // merge_live retains the latest veto from either source per side.
+        if slot.observed_since < historical.observed_since && verified.contains(&key) {
+            if let Some(start) = FIRST_SEEN
+                .get()
+                .and_then(|seen| seen.get(&key))
+                .and_then(|quality| quality.continuous_window_start(*slot, now))
+            {
+                historical.observed_since = historical.observed_since.min(start);
+            }
         }
         historical.merge_live(*slot, ts.ema_tau_secs);
         *slot = historical;
@@ -1013,11 +1077,53 @@ mod quality_tests {
         assert!(price.structural_verified && price.has_structural_spread);
         assert!(price.structural_min > 0.0);
         assert_eq!(funding.direction, "kucoin>binance");
-        assert_eq!(funding.spread, -1.0098);
+        assert_eq!(funding.spread, (99.99_f64 - 101.01) / 101.01 * 100.0);
         assert!(funding.structural_verified && !funding.has_structural_spread);
         assert!(funding.structural_max < 0.0);
         assert!(price.structural_spread > funding.structural_spread);
         assert!(price.spread_sigma_pct > funding.spread_sigma_pct);
+    }
+
+    #[test]
+    fn precise_quotes_and_ema_preserve_a_positive_entry_budget() {
+        use crate::engine::scanner_common::{directional_ioc_break_even_pct, entry_execution_budget};
+
+        let pair = "TESTPRECISEENTRYUSDT";
+        let ts = TechnicalSettings {
+            // Give the fixture equal candle weights and eliminate wall-clock decay.
+            ema_tau_secs: 1.0e30,
+            spread_threshold: 0.5,
+            ..Default::default()
+        };
+        let mut history = positive_history(pair, 96);
+        for (i, candle) in history.iter_mut().enumerate() {
+            candle.1 = 0.65868 + (i % 2) as f64 * 0.00001;
+            candle.2 = -candle.1 / (1.0 + candle.1 / 100.0);
+        }
+        assert_eq!(warmup_ema_from_premiums(&history, &ts), 1);
+        let prices = test_prices(pair, 0.0, 0.0);
+        for (venue, bid, ask) in [("binance", 1.0055, 1.0056), ("kucoin", 0.9923, 0.9924)] {
+            let mut map = prices.get_mut(venue).unwrap();
+            let quote = map.get_mut(pair).unwrap();
+            quote.bid = bid;
+            quote.ask = ask;
+            quote.price = (bid + ask) / 2.0;
+        }
+        let rows = compute_spreads(&prices, 0.0, &ts, &EngineContext::default());
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.direction, "binance>kucoin");
+        assert!(row.structural_verified && row.has_structural_spread);
+        assert_eq!(row.spread, (1.0055_f64 - 0.9924) / 0.9924 * 100.0);
+        assert!((row.structural_spread - 0.6686958964842976).abs() < 1e-12);
+        assert!((row.spread_sigma_pct - 0.00001 * 2.0_f64.sqrt()).abs() < 1e-12);
+
+        let cost = |gross| directional_ioc_break_even_pct(0.0005, 0.0006, true, gross);
+        let budget = |gross, base| entry_execution_budget(gross, 1.0, 5.0, base, 0.35, cost(gross));
+        let required = row.structural_spread + cost(row.spread) + 0.35;
+        assert!((required - 1.32001592872936).abs() < 1e-12);
+        assert!(budget(row.spread, row.structural_spread).is_some());
+        assert!(budget(1.3200, 0.6687).is_none());
     }
 
     #[test]
@@ -1057,6 +1163,27 @@ mod quality_tests {
         assert!((history.premium_12.ema - expected).abs() < 1e-12);
         assert_eq!(history.premium_12.last_nonpositive, Some(950.0));
         assert_eq!(history.premium_21.last_nonpositive, Some(1_100.0));
+    }
+
+    #[test]
+    fn history_diagnostics_count_only_the_first_failure_per_route() {
+        let history = positive_history("TESTGAPREASONUSDT", 96);
+        let ts = TechnicalSettings::default();
+        let mut failures = HistoryRejections::default();
+        let mut stale = history.clone();
+        for point in &mut stale {
+            point.0 -= 3600.0;
+        }
+        let mut gap = history.clone();
+        gap.drain(30..32);
+        for rows in [&history[..0], &history[..79], &history[17..], &stale[..], &gap[..]] {
+            assert_eq!(warmup_with_diagnostics(rows, &ts, &mut failures), 0);
+        }
+        assert_eq!(failures.unmatched, 1);
+        assert_eq!(failures.too_few, 1);
+        assert_eq!(failures.short_window, 1);
+        assert_eq!(failures.stale, 1);
+        assert_eq!(failures.internal_gap, 1);
     }
 
     #[test]
@@ -1127,6 +1254,60 @@ mod quality_tests {
         assert_eq!(warmup_ema_from_premiums(&history, &ts), 1);
         let rows = compute_spreads(&prices, 0.0, &ts, &EngineContext::default());
         assert!(rows[0].structural_verified && rows[0].has_structural_spread);
+    }
+
+    #[test]
+    fn retry_does_not_shorten_a_verified_live_day_or_erase_a_crossing() {
+        let ts = TechnicalSettings::default();
+        for (pair, live_cross, candle_cross) in [
+            ("TESTLIVEFULLUSDT", false, false),
+            ("TESTLIVECROSSUSDT", true, false),
+            ("TESTCANDLECROSSUSDT", false, true),
+        ] {
+            let key = format!("{pair}|binance|kucoin");
+            let mut history = positive_history(pair, 84);
+            if candle_cross {
+                history[25].1 = -0.1;
+                history[25].2 = 0.1;
+            }
+            let end = history.last().unwrap().0;
+            let start = end - 90_000.0;
+            let mut live = EmaEntry::new(start, 0.2, -0.2);
+            let mut quality = ObservationQuality::default();
+            for i in 0..=22_500 {
+                let at = start + f64::from(i) * 4.0;
+                let x = if live_cross && i == 22_000 { -0.1 } else { 0.2 };
+                live.observe(at, x, -x, ts.ema_tau_secs);
+                quality.observe(at);
+            }
+            let map = STRUCTURAL_EMA.get_or_init(DashMap::new);
+            map.insert(key.clone(), live);
+            FIRST_SEEN.get_or_init(DashMap::new).insert(key.clone(), quality);
+            VERIFIED_KEYS.get_or_init(DashSet::new).insert(key.clone());
+            assert_eq!(warmup_ema_from_premiums(&history, &ts), 1);
+            let row = *map.get(&key).unwrap();
+            assert_eq!(row.observed_since, start);
+            assert_eq!(
+                row.premium_12.persistent(row.observed_since, end),
+                !live_cross && !candle_cross
+            );
+            assert!(!row.premium_21.persistent(row.observed_since, end));
+        }
+    }
+
+    #[test]
+    fn live_prefix_requires_a_full_recent_continuous_window() {
+        let end = 100_000.0;
+        let mut live = EmaEntry::new(1_000.0, 0.2, -0.2);
+        live.last_ts = end;
+        let mut q = ObservationQuality { count: 24_000, first: 900.0, last: end };
+        assert_eq!(q.continuous_window_start(live, end), Some(1_000.0));
+        assert_eq!(q.continuous_window_start(live, end + 6.0), None);
+        q.first = end - STRUCTURAL_WINDOW_SECS;
+        assert_eq!(q.continuous_window_start(live, end), None);
+        q.first = 900.0;
+        q.observe(end + 6.0);
+        assert_eq!(q.continuous_window_start(live, end + 6.0), None);
     }
 
     #[test]
@@ -1266,32 +1447,37 @@ mod quality_tests {
         let profiles = std::slice::from_ref(&profile);
         // The cached direction is inside the basis limit for either sign.
         // Neither its rates nor its direction may enter the discovery rows.
-        for (binance, kucoin, spread) in [
-            ((100.49, 100.51), (99.99, 100.0), -0.5174),
-            ((100.100, 100.101), (100.602, 100.603), 0.5005),
+        for (binance, kucoin) in [
+            ((100.49, 100.51), (99.99, 100.0)),
+            ((100.100, 100.101), (100.602, 100.603)),
         ] {
             let (rows, probes) = discover(binance, kucoin, 1.0, profiles);
             assert_eq!(rows.len(), 1);
             let row = &rows[0];
             assert_eq!(row.direction, "kucoin>binance");
-            assert_eq!(row.spread, spread);
+            assert_eq!(row.spread, (kucoin.0 - binance.1) / binance.1 * 100.0);
             assert_eq!(row.funding_a + row.funding_b, 0.0015);
             assert!(!crate::funding_watch(row, profiles, &ctx, 0.0005, now).probe);
             assert_eq!(probes, vec![(pair.to_string(), row.exchange_a.clone(), row.exchange_b.clone())]);
         }
 
-        // The ticker basis is -0.50004% before the row rounds to -0.5000%.
+        // Both tickers display as -0.5000%, but only the second is within the limit.
         let binance = (100.47, 99.99 / (1.0 - 0.0050004));
         let kucoin = (99.99, 100.0);
         let (rows, probes) = discover(binance, kucoin, 1.0, profiles);
-        assert_eq!(rows[0].spread, -0.5);
-        assert!(crate::funding_watch(&rows[0], profiles, &ctx, 0.0005, now).probe);
-        assert!(probes.is_empty(), "the emitted ticker already triggers a probe");
+        assert!((rows[0].spread + 0.50004).abs() < 1e-12);
+        assert!(!crate::funding_watch(&rows[0], profiles, &ctx, 0.0005, now).probe);
+        assert_eq!(probes.len(), 1);
         let (rows, probes) = discover(binance, kucoin, 0.5, profiles);
-        assert!(rows.is_empty(), "the raw price cap applies before rounding");
+        assert!(rows.is_empty(), "the raw price cap applies");
         assert_eq!(probes.len(), 1);
         assert!(discover(binance, kucoin, 0.45, profiles).1.is_empty());
 
+        let binance = (100.47, 99.99 / (1.0 - 0.0049996));
+        let (rows, probes) = discover(binance, kucoin, 1.0, profiles);
+        assert!((rows[0].spread + 0.49996).abs() < 1e-12);
+        assert!(crate::funding_watch(&rows[0], profiles, &ctx, 0.0005, now).probe);
+        assert!(probes.is_empty(), "the emitted ticker already triggers a probe");
         let narrow = TradingSettings { max_entry_spread: 0.49, ..profile.clone() };
         assert_eq!(discover(binance, kucoin, 1.0, std::slice::from_ref(&narrow)).1.len(), 1);
         // A second profile is still warming the schedule and can probe the ticker.

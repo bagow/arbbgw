@@ -31,6 +31,10 @@ The default strategy uses an executable L2 spread, a verified EMA structural bas
 
 Startup fetches closed candle history for at most two venue instruments at a time. Both sides of a symbol are scheduled together, with the largest valid quoted spreads first. Each complete pair goes through history validation immediately. The first verified history is logged separately from completion of the full pass. Gaps and short windows still block the affected routes.
 
+The startup log separates matched venue histories from verified routes. `Coverage rejections` counts the first failed check for each unverified combination. Duplicate closes must agree on price. Each history uses the current EMA time constant when both venues have responded. A shorter retry cannot truncate an independently verified, uninterrupted live window. Direction changes observed in either source still block the affected side. Each background pass shares one bounded wait for fresh books and keeps the same two-request limit.
+
+Discovery retains the full precision of the quoted spread, EMA reserve and volatility through the scanner's budget checks. Execution prices still use the venue tick grids.
+
 Discovery uses the two per-contract funding rates together if both were refreshed within 30 seconds and their settlement times are still valid. Otherwise it keeps the two ticker rates for public discovery. If those rates show no material differential, a recently expired differential on a synchronized upcoming payment can use an idle public slot for a refresh. It provides no trading credit. The scanner rechecks the rates, settlement times and fee budget before scheduling private work.
 
 The scanner skips new requests and signals for symbols under the existing seven-day loss quarantine. It loads the deadlines at startup and replaces them after settlement reviews. The reservation transaction checks the original journal again. Market snapshots, owned books and diagnostic followups remain available. The `pair_quarantine_rows_total` counter in `/health` counts excluded rows across ticks, including repeats.

@@ -1085,7 +1085,7 @@ async fn main() -> Result<()> {
         let http_w = http.clone();
         let prices_w = prices.clone();
         let books_w = engine_ctx.l2_books.clone();
-        let ts_warmup = tech_settings_cache.read().await.clone();
+        let ts_warmup = Arc::clone(&tech_settings_cache);
         tokio::spawn(async move { ema_warmup::run(http_w, prices_w, books_w, ts_warmup).await });
     }
 
