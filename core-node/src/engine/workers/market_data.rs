@@ -28,6 +28,83 @@ fn update_kucoin_contract(ctx: &crate::state::EngineContext, contract: &Value, n
     ctx.specifications.insert(key, spec);
 }
 
+fn apply_binance_contracts(
+    ctx: &crate::state::EngineContext,
+    data: &Value,
+    now: i64,
+) -> Result<usize, &'static str> {
+    let symbols = data["symbols"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or("missing or empty symbols")?;
+    // Interpret the same validated step and tick in discovery and at commit.
+    // A non-crypto perpetual or an ambiguous symbol cannot authorize orders.
+    let mut entries = std::collections::HashMap::new();
+    for row in symbols {
+        let Some(symbol) = row["symbol"].as_str().filter(|name| name.ends_with("USDT")) else {
+            continue;
+        };
+        let spec = crate::engine::specification::Specification::parse("binance", row, now).ok();
+        entries.entry(symbol)
+            .and_modify(|previous| *previous = None)
+            .or_insert_with(|| spec.map(|s| (s, row["onboardDate"].as_i64())));
+    }
+    if entries.is_empty() {
+        return Err("no USDT symbols");
+    }
+    // A successful exchange-wide snapshot supersedes the entry authorization
+    // for omitted markets. Never refresh an omitted contract's local clock.
+    let keep = |key: &str| {
+        key.strip_prefix("binance:")
+            .is_none_or(|symbol| entries.get(symbol).is_some_and(Option::is_some))
+    };
+    ctx.specifications.retain(|key, _| keep(key));
+    ctx.multipliers.retain(|key, _| keep(key));
+    ctx.tick_sizes.retain(|key, _| keep(key));
+    ctx.launch_times.retain(|key, _| keep(key));
+
+    let mut count = 0;
+    for (symbol, record) in entries {
+        let Some((spec, onboard_ms)) = record else { continue };
+        let key = crate::engine::utils::exchange_pair_key("binance", symbol);
+        ctx.multipliers.insert(key.clone(), spec.quantity_step);
+        ctx.tick_sizes.insert(key.clone(), spec.price_tick);
+        if let Some(ts) = onboard_ms {
+            ctx.launch_times.insert(key.clone(), ts / 1000);
+        }
+        ctx.specifications.insert(key, spec);
+        count += 1;
+    }
+    Ok(count)
+}
+
+async fn refresh_binance_contracts(
+    http: &Client,
+    ctx: &crate::state::EngineContext,
+) -> Result<usize, (String, u64)> {
+    use crate::engine::exchanges::binance;
+    binance::check_before_binance_rest().map_err(|reason| (reason, 30))?;
+    let response = http
+        .get("https://fapi.binance.com/fapi/v1/exchangeInfo")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|err| (err.to_string(), 30))?;
+    let status = response.status();
+    binance::record_binance_response(status.as_u16(), response.headers());
+    if status != reqwest::StatusCode::OK {
+        let retry = match status.as_u16() {
+            403 | 429 => 300,
+            418 => 600,
+            _ => 30,
+        };
+        return Err((format!("HTTP {status}"), retry));
+    }
+    let body = response.json::<Value>().await.map_err(|err| (err.to_string(), 30))?;
+    apply_binance_contracts(ctx, &body, crate::engine::utils::now_ms())
+        .map_err(|reason| (reason.to_string(), 30))
+}
+
 pub fn start_multiplier_fetcher(
     http: Client,
     e_ctx: Arc<crate::state::EngineContext>,
@@ -155,145 +232,48 @@ pub fn start_multiplier_fetcher(
         }
     });
 
-    // Binance USDT-M Futures
+    // Binance USDT-M Futures. Never route trading specifications through
+    // a third-party data service or follow a redirect to a different origin.
     tokio::spawn({
-        let http = http.clone();
+        let http = Client::builder()
+            .user_agent("cryptoarb-binance-specifications/1")
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("Binance metadata client");
         let e_ctx = e_ctx.clone();
         let settings = settings.clone();
         async move {
-            let mut last_http_status: u16 = 0;
             loop {
-                // Check if binance is enabled
-                let is_disabled = {
-                    let p = settings.read().await;
-                    !p.is_empty()
-                        && p.iter()
-                            .all(|x| x.disabled_exchanges.contains(&"binance".to_string()))
+                let disabled = {
+                    let profiles = settings.read().await;
+                    !profiles.is_empty()
+                        && profiles.iter().all(|profile| {
+                            profile.disabled_exchanges.iter().any(|name| name == "binance")
+                        })
                 };
-                if is_disabled {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                if disabled {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
                     continue;
                 }
-
-                let mut target_url = "https://fapi.binance.com/fapi/v1/exchangeInfo".to_string();
-                if last_http_status == 403 || last_http_status == 418 || last_http_status == 429 {
-                    target_url = "https://api.codetabs.com/v1/proxy/?quest=https://fapi.binance.com/fapi/v1/exchangeInfo".to_string();
-                    tracing::warn!("[multipliers] Binance: Using proxy fallback due to HTTP {}", last_http_status);
-                }
-
-                match http
-                    .get(&target_url)
-                    .timeout(Duration::from_secs(15))
-                    .send()
-                    .await
-                {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        last_http_status = status.as_u16();
-                        match resp.json::<Value>().await {
-                            Ok(json) => {
-                                if let Some(symbols) = json["symbols"].as_array() {
-                                    let map = &e_ctx.multipliers;
-                                    let lmap = &e_ctx.launch_times;
-                                    let tmap = &e_ctx.tick_sizes;
-                                    let mut count = 0u32;
-                                    for s in symbols {
-                                        let sym = s["symbol"].as_str().unwrap_or("");
-                                        if !sym.ends_with("USDT") {
-                                            continue;
-                                        }
-                                        let key = format!("binance:{}", sym);
-                                        let specification = match crate::engine::specification::Specification::parse(
-                                            "binance",
-                                            s,
-                                            crate::engine::utils::now_ms(),
-                                        ) {
-                                            Ok(specification) => specification,
-                                            Err(_) => {
-                                                // A same-named TradFi perpetual is not the
-                                                // same asset as a crypto token on KuCoin.
-                                                // Remove any previously cached routing data
-                                                // so unsupported contracts cannot reach L2.
-                                                e_ctx.specifications.remove(&key);
-                                                map.remove(&key);
-                                                tmap.remove(&key);
-                                                lmap.remove(&key);
-                                                continue;
-                                            }
-                                        };
-                                        e_ctx.specifications.insert(key.clone(), specification);
-                                        if let Some(filters) = s["filters"].as_array() {
-                                            for f in filters {
-                                                if f["filterType"].as_str() == Some("LOT_SIZE") {
-                                                    if let Some(ss) = f["stepSize"].as_str() {
-                                                        if let Ok(step) = ss.parse::<f64>() {
-                                                            if step > 0.0 {
-                                                                map.insert(
-                                                                    format!("binance:{}", sym),
-                                                                    step,
-                                                                );
-                                                                count += 1;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                if f["filterType"].as_str() == Some("PRICE_FILTER")
-                                                {
-                                                    if let Some(ts) = f["tickSize"].as_str() {
-                                                        if let Ok(tick) = ts.parse::<f64>() {
-                                                            if tick > 0.0 {
-                                                                tmap.insert(
-                                                                    format!("binance:{}", sym),
-                                                                    tick,
-                                                                );
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if let Some(ot) = s["onboardDate"].as_i64() {
-                                            lmap.insert(format!("binance:{}", sym), ot / 1000);
-                                        }
-                                    }
-                                    info!("[multipliers] Binance: loaded {} symbols", count);
-                                } else {
-                                    tracing::error!("[multipliers] Binance: 'symbols' field missing or not array. http={} keys={}", status, json.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_default());
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    "[multipliers] Binance: JSON parse failed http={}: {}",
-                                    status,
-                                    e
-                                );
-                            }
+                let retry = match refresh_binance_contracts(&http, &e_ctx).await {
+                    Ok(count) => {
+                        info!("[multipliers] Binance: loaded {} symbols", count);
+                        if count > 0 { 300 } else { 30 }
+                    }
+                    Err((error, minimum)) => {
+                        tracing::warn!("[multipliers] Binance: exchangeInfo unavailable: {}", error);
+                        if e_ctx.specifications.iter().any(|e| e.key().starts_with("binance:")) {
+                            minimum.max(300)
+                        } else {
+                            minimum
                         }
                     }
-                    Err(e) => {
-                        tracing::error!("[multipliers] Binance: HTTP request failed: {}", e);
-                    }
-                }
-                let loaded = e_ctx
-                    .multipliers
-                    .iter()
-                    .filter(|e| e.key().starts_with("binance:"))
-                    .count();
-                if loaded > 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                } else if last_http_status == 418 {
-                    tracing::error!("[multipliers] Binance: IP BANNED (418). Proxy failed. Backing off 10 min.");
-                    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
-                } else if last_http_status == 429 {
-                    tracing::warn!("[multipliers] Binance: rate limited (429), proxy failed, backing off 5min");
-                    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                } else {
-                    tracing::warn!(
-                        "[multipliers] Binance: FAILED to load (http={}), retrying in 30s via proxy",
-                        last_http_status
-                    );
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                }
+                };
+                // Honor the full shared cooldown, including any Retry-After.
+                let pause = crate::engine::exchanges::binance::binance_ban_remaining_secs();
+                let delay = retry.max(pause.max(0) as u64 + 1);
+                tokio::time::sleep(Duration::from_secs(delay)).await;
             }
         }
     });
@@ -870,6 +850,80 @@ pub fn start_multiplier_fetcher(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn binance_symbol(symbol: &str) -> Value {
+        json!({
+            "symbol":symbol, "contractType":"PERPETUAL", "status":"TRADING",
+            "marginAsset":"USDT", "onboardDate":123000,
+            "filters":[
+                {"filterType":"LOT_SIZE","stepSize":"0.1","minQty":"0.1","maxQty":"5000"},
+                {"filterType":"PRICE_FILTER","tickSize":0.001},
+                {"filterType":"MIN_NOTIONAL","notional":"5"}
+            ]
+        })
+    }
+
+    #[test]
+    fn binance_metadata_uses_the_same_validated_numbers_for_sizing_and_specifications() {
+        let ctx = crate::state::EngineContext::default();
+        let row = binance_symbol("COINUSDT");
+        let key = "binance:COINUSDT";
+        assert_eq!(apply_binance_contracts(&ctx, &json!({"symbols":[row]}), 1000), Ok(1));
+        assert_eq!(*ctx.tick_sizes.get(key).unwrap(), 0.001);
+        assert_eq!(*ctx.multipliers.get(key).unwrap(), 0.1);
+        assert_eq!(*ctx.launch_times.get(key).unwrap(), 123);
+        let mut updated = binance_symbol("COINUSDT");
+        updated["filters"][0]["stepSize"] = json!(0.2);
+        updated["filters"][1]["tickSize"] = json!("0.01");
+        assert_eq!(apply_binance_contracts(&ctx, &json!({"symbols":[updated]}), 2000), Ok(1));
+        let spec = ctx.specifications.get(key).unwrap();
+        assert_eq!(spec.fetched_ms, 2000);
+        assert_eq!(spec.quantity_step, 0.2);
+        assert_eq!(spec.price_tick, 0.01);
+        assert_eq!(*ctx.multipliers.get(key).unwrap(), spec.quantity_step);
+        assert_eq!(*ctx.tick_sizes.get(key).unwrap(), spec.price_tick);
+    }
+
+    #[test]
+    fn ambiguous_or_unsupported_binance_contract_revokes_cached_routing_data() {
+        let ctx = crate::state::EngineContext::default();
+        let row = binance_symbol("COINUSDT");
+        let key = "binance:COINUSDT";
+        let mut other = row.clone();
+        other["contractType"] = json!("TRADIFI_PERPETUAL");
+        for symbols in [json!([other, row]), json!([row, other]), json!([other])] {
+            assert_eq!(apply_binance_contracts(&ctx, &json!({"symbols":[row]}), 1000), Ok(1));
+            assert_eq!(apply_binance_contracts(&ctx, &json!({"symbols":symbols}), 2000), Ok(0));
+            assert!(!ctx.specifications.contains_key(key));
+            assert!(!ctx.multipliers.contains_key(key));
+            assert!(!ctx.tick_sizes.contains_key(key));
+            assert!(!ctx.launch_times.contains_key(key));
+        }
+    }
+
+    #[test]
+    fn binance_omissions_revoke_entry_while_failed_snapshots_cannot_extend_ttl() {
+        let ctx = crate::state::EngineContext::default();
+        let row = binance_symbol("COINUSDT");
+        let key = "binance:COINUSDT";
+        update_kucoin_contract(&ctx, &linear("COINUSDTM"), 1000);
+        assert_eq!(apply_binance_contracts(&ctx, &json!({"symbols":[row]}), 1000), Ok(1));
+        for invalid in [json!({}), json!({"symbols":[]}), json!({"symbols":[{}]})] {
+            assert!(apply_binance_contracts(&ctx, &invalid, 300_000).is_err());
+            let spec = ctx.specifications.get(key).unwrap();
+            assert_eq!(spec.fetched_ms, 1000);
+            assert!(!spec.permits(601_001, 1.0, 6.0, 0.1, 0.001));
+        }
+        let next = json!({"symbols":[binance_symbol("NEWUSDT")]});
+        assert_eq!(apply_binance_contracts(&ctx, &next, 400_000), Ok(1));
+        assert!(!ctx.specifications.contains_key(key));
+        assert!(!ctx.multipliers.contains_key(key));
+        assert!(!ctx.tick_sizes.contains_key(key));
+        assert!(!ctx.launch_times.contains_key(key));
+        assert_eq!(ctx.specifications.get("binance:NEWUSDT").unwrap().fetched_ms, 400_000);
+        assert_eq!(*ctx.multipliers.get("kucoin:COINUSDT").unwrap(), 0.001);
+        assert_eq!(ctx.specifications.get("kucoin:COINUSDT").unwrap().fetched_ms, 1000);
+    }
 
     fn linear(symbol: &str) -> Value {
         json!({

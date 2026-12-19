@@ -67,6 +67,8 @@ const DISCOVERY_REST_REFRESH_SECS: u64 = 1;
 // It never authorizes an order by itself; the managed entry path still fetches
 // each candidate's funding deadline just in time.
 const FUNDING_RATE_REFRESH_SECS: u64 = 60;
+// HTTP 403 is not a ban tracked by the shared 418/429 guard.
+const FORBIDDEN_RETRY_DELAY: Duration = Duration::from_secs(300);
 // 24 ranked candidates plus the profile-wide maximum of 10 owned trades.
 pub(crate) const MAX_DYNAMIC_DEPTH_SYMBOLS: usize = 40;
 // Binance's documented USD-M market-stream endpoints. The `/public/*` relay
@@ -328,6 +330,13 @@ pub async fn run(
     // Track whether L2 depth stream is already spawned to avoid duplicates
     let mut children = tokio::task::JoinSet::new();
     let discovery_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let discovery_http = Client::builder()
+        .user_agent("cryptoarb-binance-discovery/1")
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("Binance discovery client");
+    let mut volume_retry_at = Instant::now();
 
     let mut backoff = Duration::from_secs(1);
     loop {
@@ -362,12 +371,12 @@ pub async fn run(
             continue;
         }
 
-        // Ban is cleared — do a lightweight ping to confirm connectivity
-        let http_check = Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-            .build()
-            .unwrap();
-        match http_check
+        if let Err(reason) = crate::engine::exchanges::binance::check_before_binance_rest() {
+            warn!("[binance] Skipping ping: {}", reason);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            continue;
+        }
+        match discovery_http
             .get("https://fapi.binance.com/fapi/v1/ping")
             .timeout(Duration::from_secs(10))
             .send()
@@ -375,16 +384,15 @@ pub async fn run(
         {
             Ok(resp) => {
                 let status = resp.status().as_u16();
-                let headers = resp.headers().clone();
-                // Record response for weight tracking + ban detection
-                crate::engine::exchanges::binance::record_binance_response(status, &headers);
-                if status == 418 || status == 429 || status == 403 {
-                    error!(
-                        "[binance] Ping returned HTTP {}. Ban recorded by guard.",
-                        status
-                    );
-                    // Guard already set the ban duration — just loop back
-                    tokio::time::sleep(Duration::from_secs(10)).await;
+                crate::engine::exchanges::binance::record_binance_response(status, resp.headers());
+                if status != 200 {
+                    let delay = match status {
+                        403 => FORBIDDEN_RETRY_DELAY,
+                        418 | 429 => Duration::from_secs(10), // recheck the shared ban above
+                        _ => Duration::from_secs(60),
+                    };
+                    error!("[binance] Ping returned HTTP {}. Rechecking in {:?}", status, delay);
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
             }
@@ -476,7 +484,7 @@ pub async fn run(
         };
 
         tokio::select! {
-            res = handler(&prices, &signal, &discovery_ready, &l2_books) => {
+            res = handler(&prices, &signal, &discovery_ready, &l2_books, &discovery_http, &mut volume_retry_at) => {
                 match res {
                     Ok(_)  => { backoff = Duration::from_secs(1); }
                     Err(e) => warn!("[binance] WS disconnected: {}. Reconnecting in {:?}", e, backoff),
@@ -719,76 +727,79 @@ async fn run_l2_health_fallback(
     }
 }
 
+fn apply_volume_snapshot(snapshot: &Value, price_map: &PriceMap) -> Result<usize> {
+    // A broken response is not a replacement snapshot. A missing or invalid
+    // volume on an identified contract, however, must revoke its old turnover.
+    let rows = snapshot
+        .as_array()
+        .filter(|rows| !rows.is_empty())
+        .context("Missing Binance 24h ticker array")?;
+    let mut volumes = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let symbol = row["symbol"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("Missing Binance 24h ticker symbol")?;
+        if !symbol.ends_with("USDT") {
+            continue;
+        }
+        let volume = crate::engine::orders::number(row, "quoteVolume")
+            .ok()
+            .filter(|v| *v > 0.0)
+            .unwrap_or_default();
+        // Conflicting duplicate rows cannot establish a reliable turnover.
+        volumes.entry(symbol).and_modify(|v| *v = 0.0).or_insert(volume);
+    }
+    volumes.retain(|_, v| *v > 0.0);
+    let count = volumes.len();
+    // Parse outside the lock. Visit each existing ticker once, then seed
+    // only new symbols. Price, depth, source time and funding stay untouched.
+    let mut venue = price_map.entry("binance".into()).or_default();
+    for (symbol, ticker) in venue.iter_mut() {
+        ticker.vol = volumes.remove(symbol.as_str()).unwrap_or_default();
+    }
+    for (symbol, volume) in volumes {
+        venue.entry(symbol.to_owned()).or_default().vol = volume;
+    }
+    Ok(count)
+}
+
+async fn seed_volumes(http: &Client, prices: &PriceMap, retry_at: &mut Instant) -> Result<usize> {
+    use crate::engine::exchanges::binance;
+    binance::check_before_binance_rest().map_err(anyhow::Error::msg)?;
+    let response = http
+        .get("https://fapi.binance.com/fapi/v1/ticker/24hr")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?;
+    let status = response.status();
+    binance::record_binance_response(status.as_u16(), response.headers());
+    if status == reqwest::StatusCode::FORBIDDEN {
+        // Keep the cooldown through reconnects without stalling WebSocket discovery.
+        *retry_at = Instant::now() + FORBIDDEN_RETRY_DELAY;
+    }
+    if status != reqwest::StatusCode::OK {
+        return Err(anyhow!("Binance 24h ticker returned HTTP {status}"));
+    }
+    apply_volume_snapshot(&response.json::<Value>().await?, prices)
+}
+
 async fn handler(
     price_map: &PriceMap,
     signal: &UpdateSignal,
     discovery_ready: &std::sync::atomic::AtomicBool,
     l2_books: &L2OrderbookMap,
+    http: &Client,
+    volume_retry_at: &mut Instant,
 ) -> Result<()> {
-    // Seed 24h volume from REST miniTicker snapshot
-    // Check ban before REST call (weight=40 for ticker/24hr!)
-    if crate::engine::exchanges::binance::check_before_binance_rest().is_ok() {
-        let http = Client::builder().user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36").build().unwrap();
-        let mut target_url = "https://fapi.binance.com/fapi/v1/ticker/24hr".to_string();
-        let mut resp = http
-            .get(&target_url)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await;
-
-        if let Ok(ref r) = resp {
-            let status = r.status().as_u16();
-            crate::engine::exchanges::binance::record_binance_response(status, r.headers());
-            if status == 403 || status == 418 || status == 429 {
-                target_url = "https://api.codetabs.com/v1/proxy/?quest=https://fapi.binance.com/fapi/v1/ticker/24hr".to_string();
-                tracing::warn!(
-                    "[binance] Using proxy fallback for volume due to HTTP {}",
-                    status
-                );
-                resp = http
-                    .get(&target_url)
-                    .timeout(Duration::from_secs(15))
-                    .send()
-                    .await;
+    if Instant::now() >= *volume_retry_at {
+        match seed_volumes(http, price_map, volume_retry_at).await {
+            Ok(count) => {
+                discovery_ready.store(count > 0, Ordering::Release);
+                info!("[binance] Seeded volume for {} symbols", count);
             }
+            Err(error) => warn!("[binance] Volume refresh failed: {}", error),
         }
-
-        if let Ok(r) = resp {
-            if let Ok(arr) = r.json::<Vec<Value>>().await {
-                for t in &arr {
-                    let sym = t["symbol"].as_str().unwrap_or("");
-                    if !sym.ends_with("USDT") {
-                        continue;
-                    }
-                    let vol: f64 = t["quoteVolume"]
-                        .as_str()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0.0);
-                    if vol > 0.0 {
-                        let mut entry = price_map.entry("binance".to_string()).or_default();
-                        entry
-                            .entry(sym.to_string())
-                            .or_insert_with(|| TickerData {
-                                vol,
-                                ..Default::default()
-                            })
-                            .vol = vol;
-                    }
-                }
-                discovery_ready.store(
-                    price_map
-                        .get("binance")
-                        .map(|m| !m.is_empty())
-                        .unwrap_or(false),
-                    std::sync::atomic::Ordering::Release,
-                );
-                info!("[binance] Seeded volume for {} symbols", arr.len());
-            }
-        } else {
-            warn!("[binance] Failed to fetch volume from REST/Proxy.");
-        }
-    } else {
-        warn!("[binance] Skipping volume seed — IP banned.");
     }
 
     // The all-market book ticker is intentionally discovery-only. Binance documents
@@ -1633,6 +1644,71 @@ mod tests {
             assert_eq!(event_lag_ms(&value.to_string(), now), Some(expected_lag));
         }
         assert_eq!(event_lag_ms(r#"{"result":null,"id":1}"#, now), None);
+    }
+
+    #[test]
+    fn volume_snapshot_replaces_only_turnover_and_seeds_new_usdt_pairs() {
+        let prices = PriceMap::default();
+        let old = TickerData {
+            bid: 10.0, ask: 11.0, price: 10.5, vol: 1_000_000.0, funding_rate: 0.0001,
+            bid_size: 52.0, ask_size: 53.0, last_updated: 1234,
+        };
+        prices.insert("binance".into(), HashMap::from([
+            ("KEEPUSDT".into(), old.clone()),
+            ("GONEUSDT".into(), old),
+        ]));
+        let snapshot = serde_json::json!([
+            {"symbol":"KEEPUSDT","quoteVolume":"1234.5"},
+            {"symbol":"NEWUSDT","quoteVolume":6789.5},
+            {"symbol":"OTHERUSDC","quoteVolume":9999}
+        ]);
+        assert_eq!(apply_volume_snapshot(&snapshot, &prices).unwrap(), 2);
+        let venue = prices.get("binance").unwrap();
+        assert_eq!(venue.len(), 3);
+        assert_eq!(venue["NEWUSDT"].vol, 6789.5);
+        assert_eq!(venue["KEEPUSDT"].vol, 1234.5);
+        assert_eq!(venue["GONEUSDT"].vol, 0.0);
+        for ticker in [&venue["KEEPUSDT"], &venue["GONEUSDT"]] {
+            assert_eq!((ticker.bid, ticker.ask, ticker.price), (10.0, 11.0, 10.5));
+            assert_eq!((ticker.bid_size, ticker.ask_size), (52.0, 53.0));
+            assert_eq!((ticker.funding_rate, ticker.last_updated), (0.0001, 1234));
+        }
+    }
+
+    #[test]
+    fn invalid_volume_revokes_old_turnover_even_when_every_row_is_unusable() {
+        use serde_json::json;
+        let prices = PriceMap::default();
+        let good = json!([{"symbol":"OLDUSDT","quoteVolume":1000000}]);
+        for snapshot in [
+            json!([{"symbol":"OLDUSDT"}]),
+            json!([{"symbol":"OLDUSDT","quoteVolume":""}]),
+            json!([{"symbol":"OLDUSDT","quoteVolume":"NaN"}]),
+            json!([{"symbol":"OLDUSDT","quoteVolume":"inf"}]),
+            json!([{"symbol":"OLDUSDT","quoteVolume":0}]),
+            json!([{"symbol":"OLDUSDT","quoteVolume":-1}]),
+            json!([{"symbol":"OLDUSDT","quoteVolume":10},{"symbol":"OLDUSDT","quoteVolume":20}]),
+        ] {
+            assert_eq!(apply_volume_snapshot(&good, &prices).unwrap(), 1);
+            assert_eq!(apply_volume_snapshot(&snapshot, &prices).unwrap(), 0);
+            assert_eq!(prices.get("binance").unwrap()["OLDUSDT"].vol, 0.0);
+        }
+    }
+
+    #[test]
+    fn invalid_24h_response_cannot_publish_a_partial_refresh() {
+        use serde_json::json;
+        let prices = PriceMap::default();
+        let good = json!([{"symbol":"KEEPUSDT","quoteVolume":123}]);
+        apply_volume_snapshot(&good, &prices).unwrap();
+        for snapshot in [
+            json!({"code":-1003}),
+            json!([]),
+            json!([{"symbol":"KEEPUSDT","quoteVolume":999}, {"code":-1003}]),
+        ] {
+            assert!(apply_volume_snapshot(&snapshot, &prices).is_err());
+            assert_eq!(prices.get("binance").unwrap()["KEEPUSDT"].vol, 123.0);
+        }
     }
 
     #[test]
