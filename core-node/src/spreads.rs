@@ -372,6 +372,7 @@ pub fn compute_spreads_with_rechecks(
     ctx: &EngineContext,
     profiles: &[TradingSettings],
 ) -> (Vec<SpreadRow>, Vec<(String, String, String)>) {
+    use crate::engine::{funding_guard, scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT};
     use std::sync::atomic::{AtomicI64, Ordering};
     static LAST_DIAG: AtomicI64 = AtomicI64::new(0);
 
@@ -543,29 +544,6 @@ pub fn compute_spreads_with_rechecks(
                 let (funding_a, funding_b) = cached.unwrap_or((data_a.funding_rate, data_b.funding_rate));
                 let funding_a_first = funding_direction(funding_a, funding_b);
 
-                // A material ticker differential already has a normal probe.
-                // Otherwise keep the last matching schedule eligible for an
-                // idle public slot even if neither price direction is emitted.
-                if cached.is_none() && funding_a_first.is_none() {
-                    if let Some((short_a, next_a, next_b)) = funding.expired_watch(sym, name_a, name_b) {
-                        let basis = (if short_a { a_over_b } else { b_over_a }).abs();
-                        if basis <= crate::engine::scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT
-                            && basis <= ts.spread_max && profiles.iter().any(|p| {
-                                p.is_active && p.strategy_type == "ema"
-                                    && !p.disabled_exchanges.contains(name_a)
-                                    && !p.disabled_exchanges.contains(name_b)
-                                    && basis <= p.max_entry_spread
-                                    && data_a.vol.min(data_b.vol) >= p.min_volume_millions * 1_000_000.0
-                                    && crate::engine::funding_guard::capture_window(
-                                        next_a, next_b, now_ms, p.max_holding_time_ms,
-                                    ).is_some()
-                            })
-                        {
-                            rechecks.push((sym.clone(), name_a.clone(), name_b.clone()));
-                        }
-                    }
-                }
-
                 // ── STRUCTURAL SPREAD (MID-PRICE PREMIUM EMA) ──
                 let is_a_first = name_a < name_b;
                 let (name1, name2) = if is_a_first {
@@ -633,6 +611,7 @@ pub fn compute_spreads_with_rechecks(
                 let is_verified = tau_valid && (already_verified || observed_qualifies);
 
                 let before = rows.len();
+                let mut ticker_basis = None;
                 for a_first in [price_a_first, !price_a_first] {
                     let funding_watch = funding_a_first == Some(a_first);
                     if !funding_watch && a_first != price_a_first {
@@ -659,6 +638,10 @@ pub fn compute_spreads_with_rechecks(
                         now_f64 - indicator.sigma_last_ts,
                     );
 
+                    let spread = (spread * 10000.0).round() / 10000.0;
+                    if funding_watch {
+                        ticker_basis = Some(spread.abs());
+                    }
                     rows.push(SpreadRow {
                         pair: sym.clone(),
                         exchange_a: name_a.clone(),
@@ -685,7 +668,7 @@ pub fn compute_spreads_with_rechecks(
                         spread_sigma_pct: (sigma_pct * 10000.0).round() / 10000.0,
                         structural_max: premium.max,
                         structural_min: premium.min,
-                        spread: (spread * 10000.0).round() / 10000.0,
+                        spread,
                         direction: if a_first {
                             format!("{name_a}>{name_b}")
                         } else {
@@ -700,6 +683,42 @@ pub fn compute_spreads_with_rechecks(
                     cnt_spread_range += 1;
                 } else {
                     cnt_passed += 1;
+                }
+
+                // An opposing ticker may fail the raw spread_max filter or
+                // the rounded basis limit in funding_watch. The last matching
+                // schedule can nominate a spare public slot only in that case
+                // or when there is no material ticker differential.
+                if cached.is_some() || profiles.is_empty() {
+                    continue;
+                }
+                let Some((short_a, next_a, next_b)) = funding.expired_watch(sym, name_a, name_b)
+                else { continue; };
+                if funding_a_first == Some(short_a) {
+                    continue;
+                }
+                let eligible = |p: &TradingSettings, basis: f64| {
+                    p.is_active && p.strategy_type == "ema"
+                        && !p.disabled_exchanges.contains(name_a)
+                        && !p.disabled_exchanges.contains(name_b)
+                        && basis <= p.max_entry_spread
+                        && data_a.vol.min(data_b.vol) >= p.min_volume_millions * 1_000_000.0
+                };
+                let basis = (if short_a { a_over_b } else { b_over_a }).abs();
+                let recheck = basis <= FUNDING_CAPTURE_MAX_BASIS_PCT
+                    && basis <= ts.spread_max && profiles.iter().any(|p| {
+                        eligible(p, basis) && funding_guard::capture_window(
+                            next_a, next_b, now_ms, p.max_holding_time_ms,
+                        ).is_some()
+                    });
+                if recheck && !ticker_basis.is_some_and(|basis| {
+                    basis <= FUNDING_CAPTURE_MAX_BASIS_PCT && profiles.iter().any(|p| {
+                        eligible(p, basis) && funding_guard::capture_watch(
+                            ctx, name_a, name_b, sym, p.max_holding_time_ms, now_ms,
+                        ) != funding_guard::CaptureWatch::Idle
+                    })
+                }) {
+                    rechecks.push((sym.clone(), name_a.clone(), name_b.clone()));
                 }
             }
         }
@@ -1216,6 +1235,68 @@ mod quality_tests {
         let rows = compute_spreads(&outdated, 0.0, &ts, &ctx);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].direction, "binance>kucoin");
+    }
+
+    #[test]
+    fn opposing_ticker_outside_funding_basis_keeps_only_a_public_recheck() {
+        let pair = "TESTOPPOSINGTICKERUSDT";
+        let ctx = EngineContext::default();
+        let now = crate::engine::utils::now_ms();
+        for (exchange, rate) in [("binance", 0.006), ("kucoin", 0.0)] {
+            ctx.funding_rates.insert(format!("{exchange}:{pair}"), crate::state::FundingInfo {
+                rate, next_ts: now + 180_000, fetched_at: now - 30_001,
+            });
+        }
+        let profile = TradingSettings {
+            is_active: true, min_volume_millions: 0.5, max_holding_time_ms: 600_000,
+            ..Default::default()
+        };
+        let discover = |binance: (f64, f64), kucoin: (f64, f64), spread_max, profiles: &[TradingSettings]| {
+            let prices = test_prices(pair, 0.0, 0.0015);
+            for (venue, (bid, ask)) in [("binance", binance), ("kucoin", kucoin)] {
+                let mut map = prices.get_mut(venue).unwrap();
+                let quote = map.get_mut(pair).unwrap();
+                quote.bid = bid;
+                quote.ask = ask;
+                quote.price = (bid + ask) / 2.0;
+            }
+            let ts = TechnicalSettings { spread_threshold: 2.0, spread_max, ..Default::default() };
+            compute_spreads_with_rechecks(&prices, 0.0, &ts, &ctx, profiles)
+        };
+        let profiles = std::slice::from_ref(&profile);
+        // The cached direction is inside the basis limit for either sign.
+        // Neither its rates nor its direction may enter the discovery rows.
+        for (binance, kucoin, spread) in [
+            ((100.49, 100.51), (99.99, 100.0), -0.5174),
+            ((100.100, 100.101), (100.602, 100.603), 0.5005),
+        ] {
+            let (rows, probes) = discover(binance, kucoin, 1.0, profiles);
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row.direction, "kucoin>binance");
+            assert_eq!(row.spread, spread);
+            assert_eq!(row.funding_a + row.funding_b, 0.0015);
+            assert!(!crate::funding_watch(row, profiles, &ctx, 0.0005, now).probe);
+            assert_eq!(probes, vec![(pair.to_string(), row.exchange_a.clone(), row.exchange_b.clone())]);
+        }
+
+        // The ticker basis is -0.50004% before the row rounds to -0.5000%.
+        let binance = (100.47, 99.99 / (1.0 - 0.0050004));
+        let kucoin = (99.99, 100.0);
+        let (rows, probes) = discover(binance, kucoin, 1.0, profiles);
+        assert_eq!(rows[0].spread, -0.5);
+        assert!(crate::funding_watch(&rows[0], profiles, &ctx, 0.0005, now).probe);
+        assert!(probes.is_empty(), "the emitted ticker already triggers a probe");
+        let (rows, probes) = discover(binance, kucoin, 0.5, profiles);
+        assert!(rows.is_empty(), "the raw price cap applies before rounding");
+        assert_eq!(probes.len(), 1);
+        assert!(discover(binance, kucoin, 0.45, profiles).1.is_empty());
+
+        let narrow = TradingSettings { max_entry_spread: 0.49, ..profile.clone() };
+        assert_eq!(discover(binance, kucoin, 1.0, std::slice::from_ref(&narrow)).1.len(), 1);
+        // A second profile is still warming the schedule and can probe the ticker.
+        let warming = TradingSettings { max_holding_time_ms: 200_000, ..profile };
+        assert!(discover(binance, kucoin, 1.0, &[narrow, warming]).1.is_empty());
     }
 
     #[test]
