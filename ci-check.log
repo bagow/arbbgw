@@ -1,0 +1,30 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m    Checking[0m shared v0.1.0 (/home/runner/work/arbbgw/arbbgw/shared)
+[1m[92m    Checking[0m core-node v0.1.0 (/home/runner/work/arbbgw/arbbgw/core-node)
+[1m[92m    Checking[0m vps-api v0.1.0 (/home/runner/work/arbbgw/arbbgw/vps-api)
+[1m[33mwarning[0m[1m: unused dependency `flate2`[0m
+  [1m[94m--> [0mcore-node/Cargo.toml:40:1
+   [1m[94m|[0m
+[1m[94m40[0m [1m[94m|[0m flate2 = "1"
+   [1m[94m|[0m [1m[33m^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
+[1m[96mhelp[0m: consider removing the dependency on `flate2`
+[1m[33mwarning[0m[1m: unused dependency `governor`[0m
+  [1m[94m--> [0mcore-node/Cargo.toml:36:1
+   [1m[94m|[0m
+[1m[94m36[0m [1m[94m|[0m governor = "0.6"
+   [1m[94m|[0m [1m[33m^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+[1m[96mhelp[0m: consider removing the dependency on `governor`
+[1m[33mwarning[0m: `core-node` (manifest) generated 2 warnings
+[1m[33mwarning[0m[1m: unused dependency `serde_json`[0m
+ [1m[94m--> [0mshared/Cargo.toml:8:1
+  [1m[94m|[0m
+[1m[94m8[0m [1m[94m|[0m serde_json = "1"
+  [1m[94m|[0m [1m[33m^^^^^^^^^^^^^^^^[0m
+  [1m[94m|[0m
+  [1m[94m= [0m[1mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
+[1m[96mhelp[0m: consider removing the dependency on `serde_json`
+[1m[33mwarning[0m: `shared` (manifest) generated 1 warning
+[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 6.63s
