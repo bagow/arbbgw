@@ -1478,6 +1478,7 @@ fn apply_depth_update(
         prices,
         &symbol,
         L2Snapshot {
+            kucoin_pro: false,
             bids,
             asks,
             updated_ms: exchange_ms,
@@ -1786,6 +1787,7 @@ mod tests {
         let books = L2OrderbookMap::default();
         let signal = UpdateSignal::default();
         assert!(publish_depth_book(&books, &prices, pair, L2Snapshot {
+            kucoin_pro: false,
             bids: vec![(100.0, 1.0)], asks: vec![(101.0, 1.0)],
             updated_ms: now - 100, received_ms: now,
         }));
@@ -2009,6 +2011,7 @@ mod tests {
         books.insert(
             "binance:HUSDT".into(),
             L2Snapshot {
+                kucoin_pro: false,
                 bids: vec![(0.0614, 1_000.0)],
                 asks: vec![(0.0615, 1_000.0)],
                 updated_ms: 1_000_000,
@@ -2049,6 +2052,7 @@ mod tests {
         books.insert(
             format!("binance:{symbol}"),
             L2Snapshot {
+                kucoin_pro: false,
                 bids: vec![(100.0, 1.0)],
                 asks: vec![(101.0, 1.0)],
                 updated_ms: 1_000_000,

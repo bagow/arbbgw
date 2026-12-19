@@ -394,6 +394,11 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
     rejection = book_rejection(book_a, book_b, now_ms, profile["max_book_skew_ms"])
     if rejection:
         return None, rejection
+    # New samples name the exact source that the scanner priced. Older
+    # captures lack provenance. Keep them replayable without inferring Pro.
+    kucoin = book_a if exchange_a == "kucoin" else book_b
+    if ("kucoin_pro" in book_a or "kucoin_pro" in book_b) and kucoin.get("kucoin_pro") is not True:
+        return None, "kucoin_pro"
     funding = funding_rates is not None
     if not funding and not diagnostic and not directional_structural_regime_is_stable(spread):
         return None, "structural_regime"

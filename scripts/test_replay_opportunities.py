@@ -1088,6 +1088,22 @@ class ReplayParityTests(unittest.TestCase):
         self.profile["hard_stop_percent"] = 0.39
         self.assertEqual(replay.evaluate(self.sample, self.profile)[1], "hard_stop_compatibility")
 
+    def test_kucoin_pro_flag_applies_to_entries_only_and_preserves_legacy_replay(self):
+        row = self.sample
+        entry, reason = replay.evaluate(row, self.profile)
+        self.assertEqual(reason, "eligible")
+        row["book_a"]["kucoin_pro"] = False
+        for flag in [None, False, 1, "true"]:
+            row["book_b"]["kucoin_pro"] = flag
+            self.assertEqual(replay.evaluate(row, self.profile), (None, "kucoin_pro"))
+            self.assertIsNotNone(replay.exit_valuation(entry, row))
+        row["book_b"]["kucoin_pro"] = True
+        self.assertEqual(replay.evaluate(row, self.profile)[1], "eligible")
+        self.funding_snapshot()
+        self.assertEqual(replay.evaluate_funding(row, self.profile), (None, "kucoin_pro"))
+        row["book_a"]["kucoin_pro"], row["book_b"]["kucoin_pro"] = True, False
+        self.assertEqual(replay.evaluate_funding(row, self.profile)[1], "eligible")
+
     def test_optional_sigma_and_depth_gates(self):
         self.sample["spread"]["spread_sigma_pct"] = 0.4
         self.profile.update(min_depth_percent=0, k_sigma=2)

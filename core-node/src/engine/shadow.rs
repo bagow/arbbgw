@@ -346,6 +346,7 @@ impl Recorder {
 // second JSON tree for every level of each book.
 #[derive(serde::Serialize)]
 struct RecordedBook<'a> {
+    kucoin_pro: bool,
     updated_ms: i64,
     received_ms: i64,
     age_ms: i64,
@@ -356,6 +357,7 @@ struct RecordedBook<'a> {
 
 fn book_view(book: &L2Snapshot, now: i64, requested: bool) -> RecordedBook<'_> {
     RecordedBook {
+        kucoin_pro: book.kucoin_pro,
         updated_ms: book.updated_ms,
         received_ms: book.received_ms,
         age_ms: now.saturating_sub(book.updated_ms),
@@ -575,6 +577,7 @@ mod tests {
             ctx.l2_books.insert(
                 format!("{venue}:{pair}"),
                 L2Snapshot {
+                    kucoin_pro: false,
                     bids: vec![(bid, 10.0)],
                     asks: vec![(bid + 0.001, 10.0)],
                     updated_ms: now - 7,
@@ -785,6 +788,7 @@ mod tests {
             ctx.l2_books.insert(
                 format!("{exchange}:ZROUSDT"),
                 L2Snapshot {
+                    kucoin_pro: exchange == "kucoin",
                     bids: vec![(1.0, 10.0)],
                     asks: vec![(1.001, 10.0)],
                     updated_ms: 1_005,
@@ -807,6 +811,8 @@ mod tests {
         let record: serde_json::Value = serde_json::from_str(&records[0]).unwrap();
         assert_eq!(record["capture_reason"], "unstable_l1_nomination");
         assert_eq!(record["nomination_ms"], 1_000);
+        assert_eq!(record["book_a"]["kucoin_pro"], true);
+        assert_eq!(record["book_b"]["kucoin_pro"], false);
         assert_eq!(record["book_a"]["age_ms"], 5);
         assert_eq!(record["book_b"]["age_ms"], 5);
         assert_eq!(record["book_a"]["received_ms"], 1_008);
@@ -827,6 +833,7 @@ mod tests {
                     ctx.l2_books.insert(
                         format!("{exchange}:{}", row.pair),
                         L2Snapshot {
+                            kucoin_pro: false,
                             bids: vec![(1.0, 10.0)],
                             asks: vec![(1.001, 10.0)],
                             updated_ms: 1_005,

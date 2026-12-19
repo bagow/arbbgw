@@ -52,7 +52,7 @@ pub(super) fn validate(
                 && crate::engine::exchanges::binance::check_before_binance_rest().is_err())
             || !ticker_is_fresh(prices, exchange, &s.pair, now)
             || ctx.fee_rates.get(&key).map(|value| *value) != Some(fee)
-            || (exchange == "kucoin" && !crate::collector::kucoin::pro_depth_is_fresh(&s.pair, now))
+            || (exchange == "kucoin" && !crate::collector::kucoin::pro_depth_is_fresh(&ctx.l2_books, &s.pair, now))
         {
             return Err("rejected_commit_preflight");
         }
@@ -166,6 +166,7 @@ mod tests {
     fn fixture(short_a: bool) -> (EngineContext, TradeSignal, TradingSettings) {
         let ctx = EngineContext::default();
         let book = |bid, ask| L2Snapshot {
+            kucoin_pro: false,
             bids: vec![(bid, 10.0)],
             asks: vec![(ask, 10.0)],
             updated_ms: 10_000,

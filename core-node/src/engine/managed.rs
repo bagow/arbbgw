@@ -476,6 +476,19 @@ fn execution_depth_needs_prewarm(updated_ms: Option<i64>, now: i64) -> bool {
     })
 }
 
+fn kucoin_depth_needs_prewarm(ctx: &EngineContext, key: &str, now: i64) -> bool {
+    let Some(book) = ctx.l2_books.get(key) else { return true; };
+    // REST is useful while waiting for the first Pro update, but it cannot
+    // authorize entry. Do not race a usable Pro snapshot with a depth20 GET.
+    if book.kucoin_pro
+        && super::utils::local_timestamp_is_fresh(now, book.updated_ms, 750)
+        && super::utils::local_timestamp_is_fresh(now, book.received_ms, 750)
+    {
+        return false;
+    }
+    execution_depth_needs_prewarm(Some(book.updated_ms), now)
+}
+
 fn kucoin_stale_depth_age_ms(error: &str) -> Option<u64> {
     error
         .strip_prefix("Stale KuCoin public depth snapshot: ")?
@@ -565,8 +578,7 @@ pub fn prewarm_kucoin_execution_book(
 ) -> bool {
     let key = format!("kucoin:{pair}");
     let now = now_ms();
-    let updated_ms = ctx.l2_books.get(&key).map(|book| book.updated_ms);
-    if !execution_depth_needs_prewarm(updated_ms, now)
+    if !kucoin_depth_needs_prewarm(&ctx, &key, now)
         || !multiplier.is_finite()
         || multiplier <= 0.0
     {
@@ -604,6 +616,13 @@ pub fn prewarm_kucoin_execution_book(
     let pair = pair.to_string();
     tokio::spawn(async move {
         let started_ms = now_ms();
+        if !kucoin_depth_needs_prewarm(&ctx, &key, started_ms) {
+            inflight.remove(&pair);
+            *ctx.scanner_status
+                .entry("kucoin_depth_prewarm_skipped_fresh".to_string())
+                .or_insert(0) += 1;
+            return;
+        }
         match super::exchanges::kucoin::fetch_public_depth_snapshot(&http, &pair, multiplier).await {
             Ok(book) => {
                 *ctx.scanner_status
@@ -617,9 +636,18 @@ pub fn prewarm_kucoin_execution_book(
                     "kucoin_depth_prewarm_last_book_age_ms".to_string(),
                     now_ms().saturating_sub(book.updated_ms).max(0) as u64,
                 );
-                if crate::collector::kucoin::publish_depth_book(&ctx.l2_books, &prices, &pair, book) {
+                let published = crate::collector::kucoin::publish_depth_book(
+                    &ctx.l2_books, &prices, &pair, book,
+                );
+                if published {
                     signal.notify_one();
                 }
+                let outcome = if published {
+                    "kucoin_depth_prewarm_published"
+                } else {
+                    "kucoin_depth_prewarm_superseded"
+                };
+                *ctx.scanner_status.entry(outcome.to_string()).or_insert(0) += 1;
             }
             Err(error) => {
                 let stale_age_ms = kucoin_stale_depth_age_ms(&error);
@@ -664,9 +692,7 @@ pub fn prewarm_kucoin_execution_book(
                 );
             }
         }
-        KUCOIN_DEPTH_PREWARM_INFLIGHT
-            .get_or_init(DashSet::new)
-            .remove(&pair);
+        inflight.remove(&pair);
     });
     true
 }
@@ -1138,7 +1164,7 @@ async fn enter(
             .iter()
             .any(|exchange| {
                 exchange.as_str() == "kucoin"
-                    && !crate::collector::kucoin::pro_depth_is_fresh(&s.pair, now_ms())
+                    && !crate::collector::kucoin::pro_depth_is_fresh(&ctx.l2_books, &s.pair, now_ms())
             })
         {
             record_entry_decision(ctx, "rejected_kucoin_pro_l2_not_ready");
@@ -2379,6 +2405,24 @@ mod transport_tests {
         assert!(entry_spread_is_widening(0.693082, 0.736672));
         assert!(!entry_spread_is_widening(0.736672, 0.693082));
         assert!(!entry_spread_is_widening(0.693082, 0.693082));
+    }
+
+    #[test]
+    fn prewarm_skips_a_usable_pro_book_and_keeps_the_fallback_threshold() {
+        let ctx = EngineContext::default();
+        let k = "kucoin:SKIPUSDT";
+        assert!(kucoin_depth_needs_prewarm(&ctx, k, 10_000));
+        ctx.l2_books.insert(k.into(), crate::state::L2Snapshot {
+            kucoin_pro: true,
+            bids: vec![(1.0, 100.0)],
+            asks: vec![(1.1, 100.0)],
+            updated_ms: 9_250, received_ms: 9_300,
+        });
+        assert!(!kucoin_depth_needs_prewarm(&ctx, k, 10_000));
+        assert!(kucoin_depth_needs_prewarm(&ctx, k, 10_001));
+        ctx.l2_books.get_mut(k).unwrap().kucoin_pro = false;
+        assert!(kucoin_depth_needs_prewarm(&ctx, k, 10_000));
+        assert!(!kucoin_depth_needs_prewarm(&ctx, k, 9_750));
     }
 
     #[test]

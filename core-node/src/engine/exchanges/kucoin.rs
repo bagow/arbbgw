@@ -91,6 +91,7 @@ fn parse_public_depth_snapshot(
         asks,
         updated_ms,
         received_ms,
+        kucoin_pro: false,
     })
 }
 
@@ -566,6 +567,7 @@ mod public_depth_tests {
         )
         .unwrap();
         assert_eq!(book.updated_ms, 9_800);
+        assert!(!book.kucoin_pro);
         assert_eq!(book.bids[0], (0.1273, 20.0));
         assert_eq!(book.asks[1], (0.1275, 50.0));
 
@@ -586,6 +588,35 @@ mod public_depth_tests {
             10_000,
         )
         .is_err());
+    }
+
+    #[test]
+    fn newer_rest_book_immediately_revokes_pro_eligibility() {
+        use crate::collector::kucoin::{pro_depth_is_fresh, publish_depth_book};
+        use crate::state::{L2OrderbookMap, PriceMap};
+        let pair = "NILUSDT";
+        let prices = PriceMap::default();
+        let snapshot = |updated: i64, received| {
+            parse_public_depth_snapshot(&response(updated * 1_000_000), pair, 10.0, received)
+                .unwrap()
+        };
+        // Check the age boundary independently for the exchange and local clocks.
+        for (updated, received) in [(9_800, 10_000), (10_000, 9_800)] {
+            let books = L2OrderbookMap::default();
+            assert!(!pro_depth_is_fresh(&books, pair, 10_000));
+            let mut pro = snapshot(updated, received);
+            pro.kucoin_pro = true;
+            assert!(publish_depth_book(&books, &prices, pair, pro));
+            assert!(pro_depth_is_fresh(&books, pair, 10_550));
+            assert!(!pro_depth_is_fresh(&books, pair, 10_551));
+            let publish_rest = |stamp| {
+                publish_depth_book(&books, &prices, pair, snapshot(stamp, 10_100))
+            };
+            assert!(!publish_rest(updated));
+            assert!(pro_depth_is_fresh(&books, pair, 10_100));
+            assert!(publish_rest(updated + 1));
+            assert!(!pro_depth_is_fresh(&books, pair, 10_100));
+        }
     }
 
     #[test]

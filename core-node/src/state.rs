@@ -24,6 +24,9 @@ pub type L2OrderbookMap = Arc<DashMap<String, L2Snapshot>>;
 
 #[derive(Clone, Debug, Default)]
 pub struct L2Snapshot {
+    /// True only for a validated KuCoin Pro frame. Keep provenance under
+    /// the same book lock so a newer fallback cannot inherit Pro readiness.
+    pub kucoin_pro: bool,
     /// Sorted descending by price (best bid first)
     pub bids: Vec<(f64, f64)>,
     /// Sorted ascending by price (best ask first)
@@ -198,6 +201,7 @@ mod tests {
         let key = "test:PAIR";
         let write = |updated_ms, received_ms, price| {
             store_newer_book(&books, key.to_string(), L2Snapshot {
+                kucoin_pro: false,
                 bids: vec![(price, 1.0)],
                 asks: vec![(price + 1.0, 1.0)],
                 updated_ms,

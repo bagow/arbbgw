@@ -243,7 +243,11 @@ pub(super) fn priced_books(
     // Drop each DashMap guard before acquiring the next one.
     let leg = |key: &str, buy: bool| {
         let book = ctx.l2_books.get(key)?;
-        if !execution_book_is_fresh(&book, now) {
+        // Check the source while the exact entry and unwind levels are locked.
+        // Classic and REST remain useful for discovery and risk reduction.
+        if !execution_book_is_fresh(&book, now)
+            || (key.starts_with("kucoin:") && !book.kucoin_pro)
+        {
             return None;
         }
         let quote = |side| super::book::quote(&book.bids, &book.asks, side, quantity);
@@ -1065,6 +1069,7 @@ mod l2_gate_tests {
 
     fn book(updated_ms: i64) -> L2Snapshot {
         L2Snapshot {
+            kucoin_pro: false,
             bids: vec![(100.0, 1.0)],
             asks: vec![(101.0, 1.0)],
             updated_ms,
@@ -1332,12 +1337,31 @@ mod l2_gate_tests {
     }
 
     #[test]
+    fn only_a_current_pro_book_can_authorize_kucoin_entry_on_either_side() {
+        let ctx = EngineContext::default();
+        let now = 10_000;
+        let (a, b) = ("binance:ORIGINUSDT", "kucoin:ORIGINUSDT");
+        ctx.l2_books.insert(a.into(), book(now - 200));
+        let mut pro = book(now - 200);
+        pro.kucoin_pro = true;
+        ctx.l2_books.insert(b.into(), pro);
+        assert!(entry_books(&ctx, a, b, true, 1.0, now).is_some());
+        assert!(entry_books(&ctx, b, a, false, 1.0, now).is_some());
+        // A new REST snapshot can arrive after preflight but before pricing.
+        crate::state::store_newer_book(&ctx.l2_books, b.into(), book(now - 100));
+        assert!(execution_books_are_fresh(&ctx, a, b, now));
+        assert!(priced_books(&ctx, a, b, true, 1.0, now, None).is_none());
+        assert!(priced_books(&ctx, b, a, false, 1.0, now, None).is_none());
+    }
+
+    #[test]
     fn executable_spread_uses_full_depth_instead_of_top_quotes() {
         let ctx = EngineContext::default();
         let now = 10_000;
         ctx.l2_books.insert(
             "binance:TESTUSDT".into(),
             L2Snapshot {
+                kucoin_pro: false,
                 bids: vec![(110.0, 0.02), (99.0, 1.0)],
                 asks: vec![(111.0, 1.0)],
                 updated_ms: now,
@@ -1347,6 +1371,7 @@ mod l2_gate_tests {
         ctx.l2_books.insert(
             "kucoin:TESTUSDT".into(),
             L2Snapshot {
+                kucoin_pro: true,
                 bids: vec![(98.0, 1.0)],
                 asks: vec![(100.0, 0.02), (101.0, 1.0)],
                 updated_ms: now,
@@ -1386,6 +1411,7 @@ mod l2_gate_tests {
             ("high", vec![(0.008267, 3660.0)], vec![(0.008268, 730.0)]),
         ] {
             ctx.l2_books.insert(key.into(), L2Snapshot {
+                kucoin_pro: false,
                 bids, asks, updated_ms: 10_000, received_ms: 10_000,
             });
         }
@@ -1413,6 +1439,7 @@ mod l2_gate_tests {
             ("buy", vec![(99.99, 1.0)], vec![(100.0, 1.0)]),
         ] {
             ctx.l2_books.insert(key.into(), L2Snapshot {
+                kucoin_pro: false,
                 bids, asks, updated_ms: 10_000, received_ms: 10_000,
             });
         }
@@ -1432,6 +1459,7 @@ mod l2_gate_tests {
         ctx.l2_books.insert(
             "binance:TESTUSDT".into(),
             L2Snapshot {
+                kucoin_pro: false,
                 bids: vec![(101.0, 2.0)],
                 asks: vec![(101.2, 2.0)],
                 updated_ms: now,
@@ -1441,6 +1469,7 @@ mod l2_gate_tests {
         ctx.l2_books.insert(
             "kucoin:TESTUSDT".into(),
             L2Snapshot {
+                kucoin_pro: true,
                 bids: vec![(99.8, 2.0)],
                 asks: vec![(100.0, 2.0)],
                 updated_ms: now,
@@ -1461,6 +1490,7 @@ mod l2_gate_tests {
         ctx.l2_books.insert(
             "binance:TESTUSDT".into(),
             L2Snapshot {
+                kucoin_pro: false,
                 bids: vec![(101.0, 2.0)],
                 asks: vec![(101.02, 2.0)],
                 updated_ms: now,
@@ -1470,6 +1500,7 @@ mod l2_gate_tests {
         ctx.l2_books.insert(
             "kucoin:TESTUSDT".into(),
             L2Snapshot {
+                kucoin_pro: true,
                 bids: vec![(99.98, 2.0)],
                 asks: vec![(100.0, 2.0)],
                 updated_ms: now,

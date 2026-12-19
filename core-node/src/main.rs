@@ -552,7 +552,7 @@ fn prioritize_candidate_preflight(
             let metric = if !paired {
                 "candidate_full_l1_waiting_books_total"
             } else if (row.exchange_a == "kucoin" || row.exchange_b == "kucoin")
-                && !collector::kucoin::pro_depth_is_fresh(&row.pair, now)
+                && !collector::kucoin::pro_depth_is_fresh(&ctx.l2_books, &row.pair, now)
             {
                 "candidate_full_l1_waiting_pro_total"
             } else {
@@ -2225,6 +2225,7 @@ mod diagnostic_l2_tests {
         let now = engine::utils::now_ms();
         for ex in ["kucoin", "binance"] {
             ctx.l2_books.insert(format!("{ex}:P6USDT"), state::L2Snapshot {
+                kucoin_pro: false,
                 bids: vec![(1.0, 100.0)],
                 asks: vec![(1.01, 100.0)],
                 updated_ms: now, received_ms: now,
@@ -2234,6 +2235,10 @@ mod diagnostic_l2_tests {
         prioritize_candidate_preflight(&mut single, &ctx, &ts);
         assert_eq!(count("candidate_full_l1_waiting_pro_total"), 1);
         assert_eq!(count("candidate_full_l1_fresh_books_total"), 0);
+        ctx.l2_books.get_mut("kucoin:P6USDT").unwrap().kucoin_pro = true;
+        let mut single = [original[6]];
+        prioritize_candidate_preflight(&mut single, &ctx, &ts);
+        assert_eq!(count("candidate_full_l1_fresh_books_total"), 1);
         let mut queue = original;
         let funding = unstable_row();
         queue.insert(0, (&funding, &p, 2));

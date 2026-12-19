@@ -18,7 +18,6 @@ use tracing::{info, warn};
 
 use crate::state::{L2OrderbookMap, L2Snapshot, PriceMap, TickerData, UpdateSignal};
 
-static PRO_DEPTH_UPDATED_MS: OnceLock<dashmap::DashMap<String, i64>> = OnceLock::new();
 // Shared by Classic L1/depth, Pro depth and REST prewarm. A per-connection
 // timestamp cannot order updates from the other publishers or survive reconnects.
 static TICKER_SOURCES: OnceLock<dashmap::DashMap<String, (i64, bool)>> = OnceLock::new();
@@ -54,10 +53,6 @@ fn is_classic_depth_baseline(symbol: &str) -> bool {
     symbol == CLASSIC_DEPTH_BASELINE_SYMBOL
 }
 
-fn pro_depth_updates() -> &'static dashmap::DashMap<String, i64> {
-    PRO_DEPTH_UPDATED_MS.get_or_init(dashmap::DashMap::new)
-}
-
 fn ticker_source_map() -> &'static dashmap::DashMap<String, (i64, bool)> {
     TICKER_SOURCES.get_or_init(dashmap::DashMap::new)
 }
@@ -66,13 +61,13 @@ pub(crate) fn ticker_source_ms(pair: &str) -> Option<i64> {
     ticker_source_map().get(pair).map(|stamp| stamp.0)
 }
 
-/// Entry must never silently fall back to the 100 ms Classic depth stream.
-pub fn pro_depth_is_fresh(pair: &str, now_ms: i64) -> bool {
-    pro_depth_updates().get(pair).is_some_and(|updated| {
-        // Same tolerance as the publisher (`pro_book_update_ms`): a future
-        // exchange timestamp accepted there must not be rejected here, or
-        // the signal is guaranteed to die at the final preflight.
-        crate::engine::utils::local_timestamp_is_fresh(now_ms, *updated, 750)
+/// A newer REST or Classic book cannot inherit a previous Pro update's eligibility.
+pub fn pro_depth_is_fresh(books: &L2OrderbookMap, pair: &str, now_ms: i64) -> bool {
+    use crate::engine::utils::local_timestamp_is_fresh;
+    books.get(&format!("kucoin:{pair}")).is_some_and(|book| {
+        book.kucoin_pro
+            && local_timestamp_is_fresh(now_ms, book.updated_ms, 750)
+            && local_timestamp_is_fresh(now_ms, book.received_ms, 750)
     })
 }
 
@@ -757,11 +752,13 @@ async fn run_pro_depth(
                     };
                     if !publish_depth_book(
                         l2_books, price_map, normalized,
-                        L2Snapshot { bids, asks, updated_ms: source_ms, received_ms: now_ms },
+                        L2Snapshot {
+                            bids, asks, updated_ms: source_ms, received_ms: now_ms,
+                            kucoin_pro: true,
+                        },
                     ) {
                         continue;
                     }
-                    pro_depth_updates().insert(normalized.to_string(), source_ms);
                     if is_snapshot {
                         PRO_DEPTH_SNAPSHOTS_ACCEPTED.fetch_add(1, AtomicOrdering::Relaxed);
                         if snapshot_had_old_matching_time {
@@ -929,7 +926,7 @@ pub(crate) fn apply_depth_ticker(
 }
 
 /// Keep Classic, Pro, and REST publications monotonic across reconnects.
-/// Only the Pro stream is allowed to update the separate Pro freshness clock.
+/// The book carries its own source through the same monotonic replacement.
 pub(crate) fn publish_depth_book(
     books: &L2OrderbookMap,
     prices: &PriceMap,
@@ -1127,6 +1124,7 @@ async fn run_ws(
                                                 asks,
                                                 updated_ms: source_ms,
                                                 received_ms: now_ms,
+                                                kucoin_pro: false,
                                             },
                                         ) {
                                             signal.notify_one();
@@ -1458,6 +1456,7 @@ mod tests {
         let publish = |source_ms, bid| publish_depth_book(&books, &prices, pair, L2Snapshot {
             bids: vec![(bid, 2.0)], asks: vec![(bid + 1.0, 3.0)],
             updated_ms: source_ms, received_ms: 10_000,
+            kucoin_pro: false,
         });
         assert!(publish(9_900, 100.0));
         assert!(!publish(9_800, 95.0));
@@ -1465,7 +1464,7 @@ mod tests {
         assert_eq!(books.get("kucoin:PUBLISHUSDT").unwrap().updated_ms, 9_900);
         assert_eq!(prices.get("kucoin").unwrap()[pair].bid, 100.0);
         assert_eq!(ticker_source_ms(pair), Some(9_900));
-        assert!(!pro_depth_is_fresh(pair, 10_000));
+        assert!(!pro_depth_is_fresh(&books, pair, 10_000));
     }
 
     #[test]
@@ -1703,7 +1702,10 @@ mod tests {
             .expect("KuCoin Pro L2 did not publish a BTC snapshot");
         assert!(!book.bids.is_empty());
         assert!(!book.asks.is_empty());
+        assert!(book.kucoin_pro);
+        drop(book);
         assert!(pro_depth_is_fresh(
+            &books,
             "BTCUSDT",
             crate::engine::utils::now_ms()
         ));
