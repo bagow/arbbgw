@@ -230,8 +230,9 @@ fn parse_public_depth_snapshot(body: &Value, received_ms: i64) -> Result<crate::
     if bids.is_empty()
         || asks.is_empty()
         || bids[0].0 >= asks[0].0
-        || bids.windows(2).any(|levels| levels[0].0 < levels[1].0)
-        || asks.windows(2).any(|levels| levels[0].0 > levels[1].0)
+        // Each price aggregates its full size. Repeated levels inflate the reserve.
+        || bids.windows(2).any(|levels| levels[0].0 <= levels[1].0)
+        || asks.windows(2).any(|levels| levels[0].0 >= levels[1].0)
     {
         return Err("Invalid or unsorted Binance depth response".into());
     }
@@ -1286,6 +1287,24 @@ mod fee_tests {
         assert_eq!(snapshot.updated_ms, 9_500);
         assert_eq!(snapshot.bids[0], (100.0, 2.0));
         assert_eq!(snapshot.asks[0], (101.0, 4.0));
+    }
+
+    #[test]
+    fn public_depth_requires_distinct_prices_on_both_sides() {
+        let valid = json!({
+            "E": 9_750,
+            "bids": [["0.9999", "15"], ["0.9998", "15"], ["0.9997", "15"]],
+            "asks": [["1.0000", "15"], ["1.0001", "15"], ["1.0002", "15"]]
+        });
+        let ws = |book: &Value| json!({"status": 200, "result": book});
+        assert!(parse_public_depth_snapshot(&valid, 10_000).is_ok());
+        assert!(parse_public_depth_ws_response(&ws(&valid), 10_000).is_ok());
+        for (side, price) in [("bids", "0.99980"), ("asks", "1.00010")] {
+            let mut duplicate = valid.clone();
+            duplicate[side][2][0] = json!(price);
+            assert!(parse_public_depth_snapshot(&duplicate, 10_000).is_err());
+            assert!(parse_public_depth_ws_response(&ws(&duplicate), 10_000).is_err());
+        }
     }
 
     #[test]

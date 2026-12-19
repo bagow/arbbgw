@@ -23,7 +23,7 @@ use crate::state::{EngineContext, L2OrderbookMap, L2Snapshot, PriceMap, TickerDa
 // timestamp cannot order updates from the other publishers or survive reconnects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TickerSource {
-    L1,
+    L1(i64),
     Depth,
     Pro(i64),
 }
@@ -1083,8 +1083,8 @@ fn validated_depth_snapshot(
     if bids.is_empty()
         || asks.is_empty()
         || bids[0].0 >= asks[0].0
-        || bids.windows(2).any(|levels| levels[1].0 > levels[0].0)
-        || asks.windows(2).any(|levels| levels[1].0 < levels[0].0)
+        || bids.windows(2).any(|levels| levels[1].0 >= levels[0].0)
+        || asks.windows(2).any(|levels| levels[1].0 <= levels[0].0)
     {
         return None;
     }
@@ -1101,8 +1101,11 @@ fn price_update_is_newer(
         return source_ms > last_ms;
     }
     match (previous, source) {
-        (TickerSource::L1, TickerSource::Depth | TickerSource::Pro(_)) => true,
-        (TickerSource::Pro(old), TickerSource::Pro(new)) => old > 0 && new > old,
+        (TickerSource::L1(_), TickerSource::Depth | TickerSource::Pro(_)) => true,
+        // tickerV2 timestamps are truncated from ns. Break ms ties only
+        // within the same feed, never between Classic and Pro sequences.
+        (TickerSource::L1(old), TickerSource::L1(new))
+        | (TickerSource::Pro(old), TickerSource::Pro(new)) => old > 0 && new > old,
         _ => false,
     }
 }
@@ -1126,7 +1129,7 @@ fn apply_price_update(
         || update.price <= 0.0
         || update.bid_size < 0.0
         || update.ask_size < 0.0
-        || (source != TickerSource::L1 && (update.bid_size == 0.0 || update.ask_size == 0.0))
+        || (!matches!(source, TickerSource::L1(_)) && (update.bid_size == 0.0 || update.ask_size == 0.0))
         || !price_update_is_newer(
             ticker_source_map().get(symbol).map(|source| *source),
             source_ms,
@@ -1381,14 +1384,14 @@ async fn run_ws(
                                         d.ts.map(|n| n / 1_000_000)
                                     };
                                     let Some(source_ms) = source_ms.filter(|t|(0..=750).contains(&(now_ms-*t))) else {continue;};
-                                    if let Some(seq) = d.sequence {
-                                        // A tickerV2 topic spans a chunk of symbols and the
-                                        // sequence is per symbol, so keying by topic alone
-                                        // dropped valid updates for every other symbol on it.
-                                        let seq_key = format!("{topic}:{raw_sym}");
-                                        if sequences.get(&seq_key).map(|old|seq<=*old).unwrap_or(false) {continue;}
-                                        sequences.insert(seq_key,seq);
-                                    } else {continue;}
+                                    let Some(seq) = d.sequence else { continue; };
+                                    // A tickerV2 topic spans a chunk of symbols. Its
+                                    // sequence is only comparable within a symbol.
+                                    let seq_key = format!("{topic}:{raw_sym}");
+                                    if sequences.get(&seq_key).is_some_and(|old| seq <= *old) {
+                                        continue;
+                                    }
+                                    sequences.insert(seq_key, seq);
                                     if depth {
                                         let Some((bids, asks)) = validated_depth_snapshot(
                                             d.bids.as_deref(),
@@ -1439,7 +1442,7 @@ async fn run_ws(
                                             sym,
                                             classic_ticker((bid, bid_qty), (ask, ask_qty), price, *mult),
                                             source_ms,
-                                            TickerSource::L1,
+                                            TickerSource::L1(seq),
                                         ) {
                                             continue;
                                         }
@@ -1805,6 +1808,10 @@ mod tests {
         assert_eq!(parsed_bids, vec![(100.0, 20.0), (99.0, 30.0)]);
         assert_eq!(parsed_asks, vec![(101.0, 40.0), (102.0, 50.0)]);
 
+        let repeated_bid = levels(serde_json::json!([["100", 2], [100.0, 3]]));
+        let repeated_ask = levels(serde_json::json!([["101", 4], [101.0, 5]]));
+        assert!(validated_depth_snapshot(Some(&repeated_bid), Some(&asks), 10.0).is_none());
+        assert!(validated_depth_snapshot(Some(&bids), Some(&repeated_ask), 10.0).is_none());
         let malformed = levels(serde_json::json!([["100", 2], ["bad", 3]]));
         assert!(validated_depth_snapshot(Some(&malformed), Some(&asks), 10.0).is_none());
         let unsorted = levels(serde_json::json!([["99", 2], ["100", 3]]));
@@ -1845,13 +1852,13 @@ mod tests {
     #[test]
     fn newest_topic_wins_and_depth_wins_equal_timestamp() {
         use TickerSource::{Depth, L1, Pro};
-        assert!(price_update_is_newer(None, 100, L1));
-        assert!(price_update_is_newer(Some((100, L1)), 100, Depth));
-        assert!(!price_update_is_newer(Some((100, Depth)), 100, L1));
+        assert!(price_update_is_newer(None, 100, L1(1)));
+        assert!(price_update_is_newer(Some((100, L1(1))), 100, Depth));
+        assert!(!price_update_is_newer(Some((100, Depth)), 100, L1(1)));
         assert!(!price_update_is_newer(Some((101, Depth)), 100, Depth));
-        assert!(price_update_is_newer(Some((100, Depth)), 101, L1));
-        assert!(price_update_is_newer(Some((100, L1)), 100, Pro(1)));
-        assert!(!price_update_is_newer(Some((100, Pro(1))), 100, L1));
+        assert!(price_update_is_newer(Some((100, Depth)), 101, L1(1)));
+        assert!(price_update_is_newer(Some((100, L1(1))), 100, Pro(1)));
+        assert!(!price_update_is_newer(Some((100, Pro(1))), 100, L1(1)));
         assert!(!price_update_is_newer(Some((100, Pro(1))), 100, Depth));
         assert!(!price_update_is_newer(Some((100, Depth)), 100, Pro(1)));
         assert!(!price_update_is_newer(Some((100, Pro(1))), 99, Pro(2)));
@@ -1869,10 +1876,67 @@ mod tests {
     }
 
     #[test]
+    fn ticker_v2_sequence_breaks_same_ms_ties_without_overriding_depth() {
+        use TickerSource::L1;
+        let symbol = "KUCOIN_TICKER_V2_TIE_TEST";
+        let ms = 1_797_715_125_815;
+        let seq = 1_708_519_185_294;
+        let mut venue = HashMap::new();
+        let quote = |ask| classic_ticker((0.2550, 2.0), (ask, 3.0), 0.2552, 1.0);
+        assert!(apply_price_update(&mut venue, symbol, quote(0.2554), ms, L1(seq)));
+        assert!(apply_price_update(&mut venue, symbol, quote(0.2555), ms, L1(seq + 1)));
+        for (time, update) in [(ms, seq), (ms, seq + 1), (ms - 1, seq + 2)] {
+            assert!(!apply_price_update(&mut venue, symbol, quote(0.2554), time, L1(update)));
+        }
+        assert!(!price_update_is_newer(Some((ms, L1(0))), ms, L1(seq)));
+        assert_eq!(venue[symbol].ask, 0.2555);
+        assert_eq!(ticker_source_ms(symbol), Some(ms));
+        assert!(apply_depth_ticker(
+            &mut venue, symbol, &[(0.2551, 2.0)], &[(0.2556, 4.0)], ms,
+        ));
+        assert!(!apply_price_update(&mut venue, symbol, quote(0.2557), ms, L1(seq + 2)));
+        assert_eq!(venue[symbol].ask, 0.2556);
+        assert_eq!(ticker_source_ms(symbol), Some(ms));
+    }
+
+    #[test]
+    fn same_ms_ticker_correction_can_reset_the_directional_premium() {
+        let pair = "SAMECLOCKCROSSUSDT";
+        let key = format!("{pair}|binance|kucoin");
+        let ms = crate::engine::utils::now_ms();
+        let prices = PriceMap::default();
+        let ctx = EngineContext::default();
+        let ts = shared::TechnicalSettings {
+            spread_threshold: -1.0,
+            intra_spread_max_pct: 0.2,
+            ..Default::default()
+        };
+        for exchange in ["binance", "kucoin"] {
+            let quote = TickerData {
+                vol: 2_000_000.0,
+                volume_updated_ms: ms,
+                last_updated: (ms / 1000) as u64,
+                ..classic_ticker((0.2552, 2.0), (0.2553, 3.0), 0.25525, 1.0)
+            };
+            prices.insert(exchange.into(), HashMap::from([(pair.to_string(), quote)]));
+        }
+        crate::collector::binance::record_ticker_source_ms(pair, ms);
+        for (seq, ask, crossed) in [(10, 0.2554, false), (11, 0.2555, true), (12, 0.2554, true)] {
+            let quote = classic_ticker((0.2550, 2.0), (ask, 3.0), 0.2552, 1.0);
+            assert!(apply_price_update(
+                &mut prices.get_mut("kucoin").unwrap(), pair, quote, ms, TickerSource::L1(seq),
+            ));
+            let _ = crate::spreads::compute_spreads(&prices, 0.0, &ts, &ctx);
+            assert_eq!(crate::spreads::crossings::both_directions_blocked(&key, ms), crossed);
+            assert_eq!(ticker_source_ms(pair), Some(ms));
+        }
+    }
+
+    #[test]
     fn delayed_depth_cannot_rewind_a_newer_l1_price_or_its_source() {
         let symbol = "KUCOIN_DEPTH_HANDOFF_TEST";
         let mut venue = HashMap::new();
-        assert!(apply_price_update(&mut venue, symbol, test_price(110.0), 1_000_900, TickerSource::L1));
+        assert!(apply_price_update(&mut venue, symbol, test_price(110.0), 1_000_900, TickerSource::L1(1)));
         assert!(!apply_depth_ticker(
             &mut venue, symbol, &[(100.0, 2.0)], &[(101.0, 4.0)], 1_000_800,
         ));
@@ -1899,11 +1963,11 @@ mod tests {
         // A fresh Classic connection has no local watermark. The shared price
         // source still rejects its delayed/equal-time L1 after a Pro/REST top.
         for source_ms in [2_000_800, 2_000_900] {
-            assert!(!apply_price_update(&mut venue, symbol, test_price(100.0), source_ms, TickerSource::L1));
+            assert!(!apply_price_update(&mut venue, symbol, test_price(100.0), source_ms, TickerSource::L1(1)));
             assert_eq!(venue[symbol].bid, 110.0);
             assert_eq!(ticker_source_ms(symbol), Some(2_000_900));
         }
-        assert!(apply_price_update(&mut venue, symbol, test_price(112.0), 2_000_950, TickerSource::L1));
+        assert!(apply_price_update(&mut venue, symbol, test_price(112.0), 2_000_950, TickerSource::L1(1)));
         assert_eq!(venue[symbol].bid, 112.0);
         assert_eq!(ticker_source_ms(symbol), Some(2_000_950));
     }
@@ -1914,12 +1978,12 @@ mod tests {
             let symbol = format!("KUCOIN_EQUAL_TIME_TEST_{index}");
             let mut venue = HashMap::new();
             if !depth_first {
-                assert!(apply_price_update(&mut venue, &symbol, test_price(100.0), 3_000_100, TickerSource::L1));
+                assert!(apply_price_update(&mut venue, &symbol, test_price(100.0), 3_000_100, TickerSource::L1(1)));
             }
             assert!(apply_depth_ticker(
                 &mut venue, &symbol, &[(110.0, 2.0)], &[(111.0, 4.0)], 3_000_100,
             ));
-            assert!(!apply_price_update(&mut venue, &symbol, test_price(100.0), 3_000_100, TickerSource::L1));
+            assert!(!apply_price_update(&mut venue, &symbol, test_price(100.0), 3_000_100, TickerSource::L1(1)));
             assert_eq!(venue[&symbol].bid, 110.0);
             assert_eq!(ticker_source_ms(&symbol), Some(3_000_100));
         }
@@ -1929,13 +1993,13 @@ mod tests {
     fn rejected_price_does_not_poison_the_shared_source() {
         let symbol = "KUCOIN_INVALID_HANDOFF_TEST";
         let mut venue = HashMap::new();
-        assert!(!apply_price_update(&mut venue, symbol, test_price(f64::NAN), 4_000_900, TickerSource::L1));
+        assert!(!apply_price_update(&mut venue, symbol, test_price(f64::NAN), 4_000_900, TickerSource::L1(1)));
         assert!(!apply_depth_ticker(
             &mut venue, symbol, &[(100.0, f64::MAX)], &[(101.0, 4.0)], 4_000_900,
         ));
         assert!(ticker_source_ms(symbol).is_none());
         assert!(!venue.contains_key(symbol));
-        assert!(apply_price_update(&mut venue, symbol, test_price(100.0), 4_000_800, TickerSource::L1));
+        assert!(apply_price_update(&mut venue, symbol, test_price(100.0), 4_000_800, TickerSource::L1(1)));
         assert_eq!(ticker_source_ms(symbol), Some(4_000_800));
     }
 
@@ -2007,7 +2071,7 @@ mod tests {
         assert_eq!(venue[pair].bid_size, 202.0);
         assert_eq!(venue[pair].ask, 102.0);
         assert_eq!(ticker_source_ms(pair), Some(ms));
-        assert!(apply_price_update(&mut venue, pair, test_price(105.0), ms + 1, TickerSource::L1));
+        assert!(apply_price_update(&mut venue, pair, test_price(105.0), ms + 1, TickerSource::L1(1)));
         assert!(!apply_depth_ticker_from(
             &mut venue, pair, &[(101.0, 2.0)], &[(102.0, 3.0)], ms, TickerSource::Pro(seq + 2),
         ));

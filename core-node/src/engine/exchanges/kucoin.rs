@@ -81,8 +81,8 @@ fn parse_public_depth_snapshot(
     let bids = parse_public_depth_side(&data["bids"], multiplier)?;
     let asks = parse_public_depth_side(&data["asks"], multiplier)?;
     if bids[0].0 >= asks[0].0
-        || bids.windows(2).any(|levels| levels[1].0 > levels[0].0)
-        || asks.windows(2).any(|levels| levels[1].0 < levels[0].0)
+        || bids.windows(2).any(|levels| levels[1].0 >= levels[0].0)
+        || asks.windows(2).any(|levels| levels[1].0 <= levels[0].0)
     {
         return Err("KuCoin public depth snapshot is crossed or unsorted".into());
     }
@@ -681,6 +681,12 @@ mod public_depth_tests {
         let mut unsorted = response(9_800_000_000);
         unsorted["data"]["bids"][1][0] = json!(0.1274);
         assert!(parse_public_depth_snapshot(&unsorted, "NILUSDT", 1.0, 10_000).is_err());
+
+        for (side, price) in [("bids", 0.1273), ("asks", 0.1274)] {
+            let mut duplicate = response(9_800_000_000);
+            duplicate["data"][side][1][0] = json!(price);
+            assert!(parse_public_depth_snapshot(&duplicate, "NILUSDT", 1.0, 10_000).is_err());
+        }
 
         let mut malformed = response(9_800_000_000);
         malformed["data"]["asks"][0][1] = json!("nan");
