@@ -232,6 +232,49 @@ class ResultsTests(unittest.TestCase):
         self.assertNotIn("| 17 |", table)
         self.assertIn("Для 37 обычных снимков", report)
 
+    def test_actual_gaps_use_the_same_short_and_long_at_exit_and_signed_funding(self):
+        row = dict(id=14, pair="EXAMPLEUSDT", entry_time=1700000000000, exit_time=1700000001000,
+                   status="CLOSED", accounting_status="VERIFIED", close_reason="TP", verified=True,
+                   balanced=True, exchange_a="binance", exchange_b="kucoin", short_leg="A",
+                   opened_qty_a=3, opened_qty_b=3, closed_qty_a=3, closed_qty_b=3,
+                   entry_price_a=2.01, entry_price_b=2, exit_price_a=1.998, exit_price_b=2,
+                   gross_pnl=.036, commission_cost=.012, funding_cost=.003, net_usdt=.021,
+                   exit_signal=dict(price_a=99, price_b=98))
+        reverse = dict(row, id=15, short_leg="B", gross_pnl=-.036,
+                       funding_cost=-.018, net_usdt=-.030)
+        self.state["ledger"].update(trades=[row, reverse, dict(row, id=16, closed_qty_b=None)],
+                                    verified_count=3)
+        report = results.render(self.state, self.state["as_of_ms"])
+        table = report.split("### Разница цен по исполнениям, USDT за монету")[1].split("## Проверка")[0]
+        self.assertIn("14 | EXAMPLEUSDT | binance / kucoin | 3 | +0.01 | -0.002 | +0.005 |", table)
+        self.assertIn("15 | EXAMPLEUSDT | kucoin / binance | 3 | -0.01 | +0.002 | -0.008 |", table)
+        self.assertNotIn("| 16 |", table)
+
+    def test_old_gap_requires_a_unique_side_and_all_four_balanced_quantities(self):
+        row = dict(status="CLOSED", accounting_status="VERIFIED", verified=True, balanced=True,
+                   exchange_a="binance", exchange_b="kucoin", opened_qty_a=2, opened_qty_b=2,
+                   closed_qty_a=2, closed_qty_b=2, entry_price_a=100, entry_price_b=101,
+                   exit_price_a=102, exit_price_b=102, gross_pnl=2, commission_cost=.05,
+                   funding_cost=-.17, net_usdt=2.12)
+        self.assertEqual(results.execution_spreads(row), ("kucoin", "binance", 2, 1, 0, 1.06))
+        flat = dict(row, exit_price_a=101, gross_pnl=0, net_usdt=.12)
+        self.assertIsNone(results.execution_spreads(flat))
+        self.assertEqual(results.execution_spreads(dict(flat, short_leg="B"))[3:], (1, 1, 1.06))
+        for changed in [
+            dict(verified=False), dict(balanced=False), dict(status="OPEN"),
+            dict(accounting_status="FUNDING_PENDING"), dict(exchange_a="kucoin"),
+            dict(short_leg="A"), dict(short_leg=None), dict(short_leg="X"),
+            dict(closed_qty_a=1), dict(opened_qty_b=1, closed_qty_b=1),
+            dict(entry_price_b=0), dict(exit_price_b=None), dict(exit_price_a=float("nan")),
+            dict(closed_qty_b=True), dict(funding_cost=float("inf")),
+            dict(gross_pnl=-1), dict(net_usdt=1.95),
+        ]:
+            with self.subTest(changed=changed):
+                self.assertIsNone(results.execution_spreads(dict(row, **changed)))
+        for missing in row:
+            with self.subTest(missing=missing):
+                self.assertIsNone(results.execution_spreads({k: v for k, v in row.items() if k != missing}))
+
     def test_paper_only_then_first_and_final_real_alert_once(self):
         with patch.object(results, "fetch", return_value=self.state), patch.object(results, "notify") as alert:
             self.assertFalse(results.sync(self.out, 12))

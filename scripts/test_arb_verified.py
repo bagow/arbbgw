@@ -231,6 +231,30 @@ class VerifiedTest(unittest.TestCase):
         self.assertAlmostEqual(report["net_usdt"], 3.97 - 2.02 + 2.95 + 2.12 - .05)
         self.assertFalse(report["trades"][2]["balanced"])
         self.assertEqual(report["trades"][1]["exit_price_a"], 102)
+        self.assertEqual([row.get("short_leg") for row in report["trades"]],
+                         ["B", "B", None, None, None])
+
+    def test_short_leg_follows_fills_even_with_flat_gross_and_unequal_exit_sizes(self):
+        self.add_trade(price=101)
+        # A closes 0.5 at 99.5 and 1.5 at 101.5. Its VWAP remains 101.
+        self.db.execute("""UPDATE execution_orders SET observation=json_set(
+            observation,'$.filled_quantity',0.5,'$.average_price',99.5)
+            WHERE leg='A' AND created_ms=2101""")
+        self.db.execute("""UPDATE execution_orders SET request=json_set(request,'$.quantity',1.5),
+            observation=json_set(observation,'$.filled_quantity',1.5)
+            WHERE leg='A' AND created_ms=2102""")
+        row = self.report()["trades"][0]
+        self.assertTrue(row["verified"])
+        self.assertEqual((row["short_leg"], row["exit_price_a"], row["gross_pnl"]), ("B", 101, 0))
+        for order in self.db.execute("SELECT client_id,request FROM execution_orders").fetchall():
+            req = json.loads(order["request"])
+            req["is_buy"] = not req["is_buy"]
+            self.db.execute("UPDATE execution_orders SET request=? WHERE client_id=?",
+                            (json.dumps(req), order["client_id"]))
+        self.db.execute("""UPDATE trades SET pnl_a=-2,pnl_b=2,net_pnl_a=-2.03,net_pnl_b=1.98""")
+        self.assertEqual(self.report()["trades"][0]["short_leg"], "A")
+        self.db.execute("DELETE FROM execution_orders WHERE leg='A' AND created_ms=2102")
+        self.assertNotIn("short_leg", self.report()["trades"][0])
 
     def test_unresolved_and_empty(self):
         self.add_trade(qty_a=0, qty_b=0)

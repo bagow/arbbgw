@@ -1567,26 +1567,27 @@ async fn main() -> Result<()> {
                                 break;
                             }
                         }
-                        let candidate_preflight_scheduled = preflights.into_iter().any(|(row, profile, _)| {
+                        use engine::managed::CandidateTask;
+                        let schedule = |task| {
+                            preflights.iter().any(|&(row, profile, _)| {
+                                engine::managed::prewarm_candidate(
+                                    &row.exchange_a, &row.exchange_b, &row.pair,
+                                    profile.leverage as f64, profile.max_holding_time_ms,
+                                    task, t_http.clone(), t_keys.clone(), t_e_ctx.clone(),
+                                )
+                            })
+                        };
+
+                        // New candidates and outstanding probes always precede
+                        // preventive renewal for a currently prepared route.
+                        if !schedule(CandidateTask::Full) && !fee_probes.into_iter().any(|(row, leverage)| {
                             engine::managed::prewarm_candidate(
                                 &row.exchange_a, &row.exchange_b, &row.pair,
-                                profile.leverage as f64, profile.max_holding_time_ms,
-                                false, t_http.clone(), t_keys.clone(), t_e_ctx.clone(),
+                                leverage as f64, 0, CandidateTask::ProbeFees,
+                                t_http.clone(), t_keys.clone(), t_e_ctx.clone(),
                             )
-                        });
-
-                        // An account can pay less than the default fee. Verify that
-                        // possibility without changing leverage or checking open
-                        // orders, and only use an otherwise idle preflight slot.
-                        if !candidate_preflight_scheduled {
-                            for (row, leverage) in fee_probes {
-                                if engine::managed::prewarm_candidate(
-                                    &row.exchange_a, &row.exchange_b, &row.pair,
-                                    leverage as f64, 0, true, t_http.clone(), t_keys.clone(), t_e_ctx.clone(),
-                                ) {
-                                    break;
-                                }
-                            }
+                        }) {
+                            schedule(CandidateTask::RenewFees);
                         }
 
                         // Keep a bounded public L2 head start for the best

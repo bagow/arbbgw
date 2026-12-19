@@ -177,6 +177,45 @@ def lot_comparison(analysis, profile):
     return lines + [""]
 
 
+def execution_spreads(trade):
+    """Signed gaps per coin from the reconciled, quantity-weighted fill prices."""
+    if (trade.get("verified") is not True or trade.get("balanced") is not True
+            or trade.get("status") != "CLOSED" or trade.get("accounting_status") != "VERIFIED"):
+        return None
+    venues = trade.get("exchange_a"), trade.get("exchange_b")
+    if not all(isinstance(v, str) and v for v in venues) or venues[0] == venues[1]:
+        return None
+    quantities = [trade.get(key) for key in
+                  ("opened_qty_a", "opened_qty_b", "closed_qty_a", "closed_qty_b")]
+    prices = [trade.get(key) for key in
+              ("entry_price_a", "entry_price_b", "exit_price_a", "exit_price_b")]
+    amounts = [trade.get(key) for key in
+               ("gross_pnl", "commission_cost", "funding_cost", "net_usdt")]
+    if (not all(type(v) in (float, int) and math.isfinite(v) for v in quantities + prices + amounts)
+            or min(quantities + prices) <= 0):
+        return None
+    qty = quantities[0]
+    if not all(math.isclose(qty, q, rel_tol=1e-12) for q in quantities):
+        return None
+    gross, fees, funding, net = amounts
+    entry_a, entry_b, exit_a, exit_b = prices
+    # Old summaries lack the side. Use them only if the reconciled gross
+    # uniquely determines it. Do not assume the higher fill was the short.
+    if "short_leg" not in trade and abs(gross) <= 1e-9:
+        return None
+    matches = []
+    for leg, (short, long) in (("A", venues), ("B", venues[::-1])):
+        if "short_leg" in trade and trade["short_leg"] != leg:
+            continue
+        entry = entry_a - entry_b if leg == "A" else entry_b - entry_a
+        exit_gap = exit_a - exit_b if leg == "A" else exit_b - exit_a
+        breakeven = entry - (fees + funding) / qty
+        if (math.isclose((entry - exit_gap) * qty, gross, rel_tol=1e-10, abs_tol=1e-9)
+                and math.isclose((breakeven - exit_gap) * qty, net, rel_tol=1e-10, abs_tol=1e-9)):
+            matches.append((short, long, qty, entry, exit_gap, breakeven))
+    return matches[0] if len(matches) == 1 else None
+
+
 def render(s, now, offline=False):
     live = s["ledger"]
     analysis = s["analysis"]
@@ -228,6 +267,19 @@ def render(s, now, offline=False):
                 lines.append(f"| {t['id']} | {t['gross_pnl'] * scale:+.2f} | "
                              f"{t['commission_cost'] * scale:.2f} | {t['funding_cost'] * scale:.2f} | "
                              f"{t['net_usdt'] * scale:+.2f} |")
+        gaps = [(t, values) for t in live["trades"] if (values := execution_spreads(t))]
+        if gaps:
+            lines += ["", "### Разница цен по исполнениям, USDT за монету", "",
+                      "Показаны сверенные сделки с одинаковым объёмом на обеих биржах. "
+                      "Спред на входе и выходе равен цене на бирже шорта минус цена на бирже лонга. "
+                      "Цены взвешены по исполненному объёму. Уровень безубыточности равен спреду "
+                      "входа за вычетом комиссий и расходов на фандинг на монету. "
+                      "Полученный фандинг повышает этот уровень. Выход ниже него означает прибыль.", "",
+                      "| № | Пара | Шорт / лонг | Монет | Вход | Выход | Выход в ноль |",
+                      "|---|---|---|---:|---:|---:|---:|"]
+            for t, (short, long, qty, entry, exit_gap, breakeven) in gaps:
+                lines.append(f"| {t['id']} | {t['pair']} | {short} / {long} | {qty:.10g} | "
+                             f"{entry:+.10g} | {exit_gap:+.10g} | {breakeven:+.10g} |")
         checked = [t for t in live["trades"] if t["verified"] and t.get("entry_check")]
         if checked:
             lines += ["", "### Оценки перед отправкой ордеров", "",

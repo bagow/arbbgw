@@ -374,11 +374,48 @@ fn fee_covers_window(stamp: i64, now: i64, required_ms: i64) -> bool {
         && now - stamp <= FEE_TTL_MS - required_ms
 }
 
-// Only a full preflight with a reserved retry window needs this lead.
-// Reuse the original fee deadline for admission, including during refresh.
+// Scheduling and fetching must cover the same retry deadline. Admission
+// keeps using the original fee window, including during a refresh.
 fn preflight_fee_coverage_ms(entry_ms: i64, now: i64, retry_at: i64) -> i64 {
     let wait = retry_at.saturating_sub(now).clamp(0, CANDIDATE_PREWARM_RETRY_MS);
     entry_ms.saturating_add(wait)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CandidateTask {
+    Full,
+    ProbeFees,
+    RenewFees,
+}
+
+impl CandidateTask {
+    fn fee_coverage(self, holding: i64, now: i64, retry_at: i64) -> i64 {
+        match self {
+            Self::ProbeFees => 0,
+            Self::Full | Self::RenewFees => {
+                preflight_fee_coverage_ms(entry_fee_coverage_ms(holding), now, retry_at)
+            }
+        }
+    }
+
+    fn fees_only(self) -> bool {
+        self != Self::Full
+    }
+}
+
+// A renewal needs one still-admissible rate near expiry. Missing or
+// already expired rates require normal full preparation.
+fn fee_renewal_due(ctx: &EngineContext, venues: [&str; 2], pair: &str, holding: i64, now: i64) -> bool {
+    let coverage = entry_fee_coverage_ms(holding);
+    let through_retry = CandidateTask::RenewFees.fee_coverage(
+        holding, now, now.saturating_add(CANDIDATE_PREWARM_RETRY_MS),
+    );
+    venues.into_iter().any(|exchange| {
+        let key = super::utils::exchange_pair_key(exchange, pair);
+        ctx.fee_updated_ms.get(&key).is_some_and(|stamp| {
+            fee_covers_window(*stamp, now, coverage) && !fee_covers_window(*stamp, now, through_retry)
+        })
+    })
 }
 
 async fn actual_taker_fee(
@@ -968,24 +1005,32 @@ fn reserve_candidate<'a>(
 
 /// Returns true when a job started or the global lane is full for this tick.
 /// A pending job for one pair leaves other ranked candidates eligible.
-pub fn prewarm_candidate(
+pub(crate) fn prewarm_candidate(
     exchange_a: &str,
     exchange_b: &str,
     pair: &str,
     leverage: f64,
     max_holding_ms: i64,
-    fees_only: bool,
+    task: CandidateTask,
     http: Client,
     keys: Arc<ExchangeKeys>,
     ctx: Arc<EngineContext>,
 ) -> bool {
-    // A public funding lead can trigger an account fee probe without
-    // authorizing an entry. Full preparation and both entry checks use
-    // the same stricter deadline.
-    let coverage = if fees_only { 0 } else { entry_fee_coverage_ms(max_holding_ms) };
-    if candidate_is_prepared(exchange_a, exchange_b, pair, leverage, coverage, &ctx) {
+    let renewal = task == CandidateTask::RenewFees;
+    if renewal && !fee_renewal_due(ctx.as_ref(), [exchange_a, exchange_b], pair, max_holding_ms, now_ms()) {
         return false;
     }
+    let coverage = match task {
+        CandidateTask::ProbeFees => 0,
+        _ => entry_fee_coverage_ms(max_holding_ms),
+    };
+    let ready = candidate_is_prepared(exchange_a, exchange_b, pair, leverage, coverage, &ctx);
+    // Only use the idle renewal pass for a pair still ready for admission.
+    // A regular job skips any pair that is already prepared.
+    if ready != renewal {
+        return false;
+    }
+    let fees_only = task.fees_only();
     let lane = CANDIDATE_PREWARM.get_or_init(Mutex::default);
     let reserved_at = now_ms();
     let slot = match reserve_candidate(
@@ -1002,6 +1047,8 @@ pub fn prewarm_candidate(
         // Release the pair on success, error, panic or cancellation.
         let _slot = slot;
         let started_ms = now_ms();
+        let retry_at = reserved_at.saturating_add(CANDIDATE_PREWARM_RETRY_MS);
+        let coverage = task.fee_coverage(max_holding_ms, started_ms, retry_at);
         let result = match (get_connector(&exchange_a), get_connector(&exchange_b)) {
             (Some(ca), Some(cb)) if fees_only => {
                 let (a, b) = tokio::join!(
@@ -1011,10 +1058,6 @@ pub fn prewarm_candidate(
                 a.and(b).map(|_| ())
             }
             (Some(ca), Some(cb)) => {
-                // If a cached leg expires while retries are suppressed, the
-                // other requests can succeed yet the pair becomes unusable.
-                let retry_at = reserved_at.saturating_add(CANDIDATE_PREWARM_RETRY_MS);
-                let coverage = preflight_fee_coverage_ms(coverage, now_ms(), retry_at);
                 let (
                     fee_a,
                     fee_b,
@@ -1092,7 +1135,12 @@ pub fn prewarm_candidate(
         };
         match result {
             Ok(()) if fees_only => {
-                *ctx.scanner_status.entry("funding_fee_probes_total".into()).or_insert(0) += 1;
+                let metric = if task == CandidateTask::RenewFees {
+                    "candidate_fee_renewals_total"
+                } else {
+                    "funding_fee_probes_total"
+                };
+                *ctx.scanner_status.entry(metric.into()).or_insert(0) += 1;
             }
             Ok(()) => tracing::info!(
                 "[managed] Candidate prewarm ready for {} {}-{} in {}ms",
@@ -2445,6 +2493,57 @@ mod transport_tests {
         }
         assert_eq!(preflight_fee_coverage_ms(entry, retry_at + 1, retry_at), entry);
         assert_eq!(preflight_fee_coverage_ms(entry, now - 1, retry_at), preflight);
+    }
+
+    #[test]
+    fn schedule_renewal_before_a_valid_fee_expires_during_entry_confirmation() {
+        let now = 5_000_000;
+        let retry = now + CANDIDATE_PREWARM_RETRY_MS;
+        let holding = 600_000;
+        let entry = entry_fee_coverage_ms(holding);
+        let stamp = now - FEE_TTL_MS + entry + 350;
+        let required = |at| CandidateTask::RenewFees.fee_coverage(holding, at, retry);
+
+        // Valid now, but the old rate will fail the 500 ms check.
+        assert!(fee_covers_window(stamp, now + 350, entry));
+        assert!(!fee_covers_window(stamp, now + 500, entry));
+        assert!(!fee_covers_window(stamp, now, required(now)));
+        assert!(!fee_covers_window(stamp, now + 100, required(now + 100)));
+        assert!(fee_covers_window(now + 200, now + 500, entry));
+        assert_eq!(CandidateTask::ProbeFees.fee_coverage(holding, now, retry), 0);
+        assert_eq!(CandidateTask::Full.fee_coverage(holding, now, retry), required(now));
+        assert!(CandidateTask::RenewFees.fees_only());
+        assert!(!CandidateTask::Full.fees_only());
+
+        // Queueing the fetch must not push its deadline forward a second time.
+        let boundary = retry - FEE_TTL_MS + entry;
+        for at in [now, now + 100, retry] {
+            assert!(fee_covers_window(boundary, at, required(at)));
+            assert!(!fee_covers_window(boundary - 1, at, required(at)));
+        }
+    }
+
+    #[test]
+    fn idle_fee_renewal_covers_either_venue_only_before_expiry() {
+        let ctx = EngineContext::default();
+        let now = 5_000_000;
+        let holding = 600_000;
+        let expiry = now - FEE_TTL_MS + entry_fee_coverage_ms(holding);
+        let pair = "TESTUSDT";
+        let venues = ["binance", "kucoin"];
+        let due = || fee_renewal_due(&ctx, venues, pair, holding, now);
+        assert!(!due());
+        for ex in venues {
+            let key = super::super::utils::exchange_pair_key(ex, pair);
+            let boundary = expiry + CANDIDATE_PREWARM_RETRY_MS;
+            for (stamp, expected) in [
+                (expiry - 1, false), (expiry, true), (boundary - 1, true),
+                (boundary, false), (now + 1, false), (now, false),
+            ] {
+                ctx.fee_updated_ms.insert(key.clone(), stamp);
+                assert_eq!(due(), expected);
+            }
+        }
     }
 
     #[test]

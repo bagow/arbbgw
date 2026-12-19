@@ -211,7 +211,10 @@ def summary(db, after_id, profile_id):
         net = sum(gross.values()) - sum(fees.values()) - sum(costs.values())
         matches(t["pnl"], net, "net")
         balanced = len(buys) == 2 and math.isclose(opened["a"], opened["b"], rel_tol=1e-8)
-        return net, balanced
+        # The entry side comes from filled orders, even when the prices
+        # crossed or the two venue spreads did not move at all.
+        short_leg = ("B" if buys["a"] else "A") if balanced else None
+        return net, balanced, short_leg
 
     def public_row(t):
         # Never pass free-form accounting errors, request JSON or IDs through.
@@ -395,9 +398,11 @@ def summary(db, after_id, profile_id):
             else:
                 if result is None:  # an empty cancellation
                     continue
-                net, balanced = result
+                net, balanced, short_leg = result
                 results.append(net)
                 item.update(balanced=balanced, net_usdt=net)
+                if balanced:
+                    item["short_leg"] = short_leg
                 if balanced and net > 1e-9 and t["pnl"] > 1e-9:
                     wins += 1
                     if first_win is None:
