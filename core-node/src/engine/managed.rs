@@ -320,6 +320,7 @@ pub async fn kill(ctx: &EngineContext, j: &Journal, reason: String) {
 enum EntryTickerError {
     Stale,
     Volume,
+    ExpiredVolume,
 }
 
 fn check_entry_tickers(
@@ -335,9 +336,11 @@ fn check_entry_tickers(
     for exchange in [&signal.exchange_a, &signal.exchange_b] {
         // REST can replace turnover between discovery and commit. The WS
         // timestamp describes price only. Read both from the same ticker.
-        let (updated, volume) = prices
+        let (updated, volume, volume_ms) = prices
             .get(exchange)
-            .and_then(|venue| venue.get(&signal.pair).map(|d| (d.last_updated, d.vol)))
+            .and_then(|venue| {
+                venue.get(&signal.pair).map(|d| (d.last_updated, d.vol, d.volume_updated_ms))
+            })
             .ok_or(EntryTickerError::Stale)?;
         if !super::utils::local_timestamp_is_fresh(
             now, (updated as i64).saturating_mul(1_000), 1_999,
@@ -346,6 +349,9 @@ fn check_entry_tickers(
         }
         if !volume.is_finite() || volume <= 0.0 || volume < minimum {
             return Err(EntryTickerError::Volume);
+        }
+        if !crate::state::turnover_is_fresh(exchange, now, volume_ms) {
+            return Err(EntryTickerError::ExpiredVolume);
         }
     }
     Ok(())
@@ -1352,6 +1358,7 @@ async fn enter(
             let decision = match reason {
                 EntryTickerError::Stale => "rejected_executable_l2",
                 EntryTickerError::Volume => "rejected_ticker_volume",
+                EntryTickerError::ExpiredVolume => "rejected_ticker_volume_age",
             };
             record_entry_decision(ctx, decision);
             continue;

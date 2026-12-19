@@ -63,6 +63,7 @@ const BASELINE_HEALTH_REFRESH_AGE_MS: i64 = 250;
 // Binance REST callers still share the 2,200/minute hard stop below the
 // documented 2,400/minute limit.
 const DISCOVERY_REST_REFRESH_SECS: u64 = 1;
+const VOLUME_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 // Public funding metadata is research input for the funding/basis strategy.
 // It never authorizes an order by itself; the managed entry path still fetches
 // each candidate's funding deadline just in time.
@@ -320,6 +321,11 @@ async fn connect_market_ws(url: &str) -> Result<(MarketWs, String)> {
 // receive backlog observed even on a five-symbol combined stream.
 const FALLBACK_DEPTH_SYMBOLS: &[&str] = &["BTCUSDT"];
 
+fn binance_disabled(profiles: &[crate::settings::TradingSettings]) -> bool {
+    !profiles.is_empty()
+        && profiles.iter().all(|p| p.disabled_exchanges.iter().any(|ex| ex == "binance"))
+}
+
 pub async fn run(
     prices: PriceMap,
     signal: UpdateSignal,
@@ -336,17 +342,22 @@ pub async fn run(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("Binance discovery client");
-    let mut volume_retry_at = Instant::now();
+    // Keep one clock through socket rotations and profile changes. The first
+    // successful ping enables the initial request. Dropping run cancels both sets.
+    let (volume_enabled, enabled) = tokio::sync::watch::channel(false);
+    let mut volume_worker = tokio::task::JoinSet::new();
+    volume_worker.spawn(run_volume_refresh(
+        discovery_http.clone(),
+        prices.clone(),
+        discovery_ready.clone(),
+        settings.clone(),
+        enabled,
+    ));
 
     let mut backoff = Duration::from_secs(1);
     loop {
-        let is_disabled = {
-            let p = settings.read().await;
-            !p.is_empty()
-                && p.iter()
-                    .all(|x| x.disabled_exchanges.contains(&"binance".to_string()))
-        };
-        if is_disabled {
+        if binance_disabled(settings.read().await.as_slice()) {
+            volume_enabled.send_replace(false);
             children.abort_all();
             while children.join_next().await.is_some() {}
             if backoff == Duration::from_secs(1) {
@@ -387,7 +398,10 @@ pub async fn run(
                 crate::engine::exchanges::binance::record_binance_response(status, resp.headers());
                 if status != 200 {
                     let delay = match status {
-                        403 => FORBIDDEN_RETRY_DELAY,
+                        403 => {
+                            volume_enabled.send_replace(false);
+                            FORBIDDEN_RETRY_DELAY
+                        }
                         418 | 429 => Duration::from_secs(10), // recheck the shared ban above
                         _ => Duration::from_secs(60),
                     };
@@ -404,6 +418,7 @@ pub async fn run(
         }
 
         info!("[binance] Connecting (ban check passed)...");
+        volume_enabled.send_replace(true);
 
         // Spawn L2 depth stream ONCE (not on every reconnect)
         while children.try_join_next().is_some() {}
@@ -471,20 +486,14 @@ pub async fn run(
         let disable_watcher = async {
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                let is_disabled = {
-                    let p = settings.read().await;
-                    !p.is_empty()
-                        && p.iter()
-                            .all(|x| x.disabled_exchanges.contains(&"binance".to_string()))
-                };
-                if is_disabled {
+                if binance_disabled(settings.read().await.as_slice()) {
                     break;
                 }
             }
         };
 
         tokio::select! {
-            res = handler(&prices, &signal, &discovery_ready, &l2_books, &discovery_http, &mut volume_retry_at) => {
+            res = handler(&prices, &signal, &l2_books) => {
                 match res {
                     Ok(_)  => { backoff = Duration::from_secs(1); }
                     Err(e) => warn!("[binance] WS disconnected: {}. Reconnecting in {:?}", e, backoff),
@@ -493,6 +502,7 @@ pub async fn run(
                 backoff = (backoff * 2).min(Duration::from_secs(120));
             }
             _ = disable_watcher => {
+                volume_enabled.send_replace(false);
                 info!("[binance] Exchange was disabled dynamically. Dropping connection.");
                 backoff = Duration::from_secs(1);
             }
@@ -727,7 +737,7 @@ async fn run_l2_health_fallback(
     }
 }
 
-fn apply_volume_snapshot(snapshot: &Value, price_map: &PriceMap) -> Result<usize> {
+fn apply_volume_snapshot(snapshot: &Value, price_map: &PriceMap, requested_ms: i64) -> Result<usize> {
     // A broken response is not a replacement snapshot. A missing or invalid
     // volume on an identified contract, however, must revoke its old turnover.
     let rows = snapshot
@@ -757,16 +767,88 @@ fn apply_volume_snapshot(snapshot: &Value, price_map: &PriceMap) -> Result<usize
     let mut venue = price_map.entry("binance".into()).or_default();
     for (symbol, ticker) in venue.iter_mut() {
         ticker.vol = volumes.remove(symbol.as_str()).unwrap_or_default();
+        ticker.volume_updated_ms = if ticker.vol > 0.0 { requested_ms } else { 0 };
     }
     for (symbol, volume) in volumes {
-        venue.entry(symbol.to_owned()).or_default().vol = volume;
+        let ticker = venue.entry(symbol.to_owned()).or_default();
+        ticker.vol = volume;
+        ticker.volume_updated_ms = requested_ms;
     }
     Ok(count)
 }
 
+async fn wait_for_volume_refresh(
+    enabled: &mut tokio::sync::watch::Receiver<bool>,
+    due: Instant,
+) -> bool {
+    // A late wakeup issues at most one request. Re-enabling cannot skip the
+    // deadline, including a 403 cooldown, or postpone an overdue refresh.
+    if due > Instant::now() {
+        tokio::time::sleep_until(due.into()).await;
+    }
+    enabled.wait_for(|active| *active).await.is_ok()
+}
+
+enum VolumeAttempt {
+    GuardBlocked { ban_seconds: Option<i64> },
+    Sent,
+    Forbidden,
+}
+
+fn volume_retry_at(previous: Instant, now: Instant, attempt: VolumeAttempt) -> Instant {
+    let delay = match attempt {
+        // The shared guard reports truncated seconds. Use the ping's safety margin.
+        VolumeAttempt::GuardBlocked { ban_seconds: Some(seconds) } => {
+            Duration::from_secs(seconds.max(0) as u64 + 30)
+        }
+        // The weight window is private to the shared guard, which resets strictly
+        // after the end of the minute. Recheck it before any network request.
+        VolumeAttempt::GuardBlocked { ban_seconds: None } => Duration::from_millis(60_001),
+        VolumeAttempt::Sent => VOLUME_REFRESH_INTERVAL,
+        VolumeAttempt::Forbidden => FORBIDDEN_RETRY_DELAY,
+    };
+    previous.max(now + delay)
+}
+
+async fn run_volume_refresh(
+    http: Client,
+    prices: PriceMap,
+    discovery_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    settings: std::sync::Arc<tokio::sync::RwLock<Vec<crate::settings::TradingSettings>>>,
+    mut enabled: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut due = Instant::now();
+    while wait_for_volume_refresh(&mut enabled, due).await {
+        // The socket supervisor may be sleeping in its connection backoff.
+        if binance_disabled(settings.read().await.as_slice()) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+        if !*enabled.borrow() {
+            continue;
+        }
+        match seed_volumes(&http, &prices, &mut due).await {
+            Ok(count) => {
+                discovery_ready.store(count > 0, Ordering::Release);
+                info!("[binance] Refreshed 24h volume for {} symbols", count);
+            }
+            // Failed requests and malformed snapshots must not renew turnover.
+            Err(error) => warn!("[binance] Volume refresh failed: {}", error),
+        }
+    }
+}
+
 async fn seed_volumes(http: &Client, prices: &PriceMap, retry_at: &mut Instant) -> Result<usize> {
     use crate::engine::exchanges::binance;
-    binance::check_before_binance_rest().map_err(anyhow::Error::msg)?;
+    if let Err(reason) = binance::check_before_binance_rest() {
+        let ban_seconds = binance::is_binance_banned().then(binance::binance_ban_remaining_secs);
+        *retry_at = volume_retry_at(
+            *retry_at, Instant::now(), VolumeAttempt::GuardBlocked { ban_seconds },
+        );
+        return Err(anyhow::Error::msg(reason));
+    }
+    *retry_at = volume_retry_at(*retry_at, Instant::now(), VolumeAttempt::Sent);
+    let requested_ms = crate::engine::utils::now_ms();
     let response = http
         .get("https://fapi.binance.com/fapi/v1/ticker/24hr")
         .timeout(Duration::from_secs(15))
@@ -776,32 +858,19 @@ async fn seed_volumes(http: &Client, prices: &PriceMap, retry_at: &mut Instant) 
     binance::record_binance_response(status.as_u16(), response.headers());
     if status == reqwest::StatusCode::FORBIDDEN {
         // Keep the cooldown through reconnects without stalling WebSocket discovery.
-        *retry_at = Instant::now() + FORBIDDEN_RETRY_DELAY;
+        *retry_at = volume_retry_at(*retry_at, Instant::now(), VolumeAttempt::Forbidden);
     }
     if status != reqwest::StatusCode::OK {
         return Err(anyhow!("Binance 24h ticker returned HTTP {status}"));
     }
-    apply_volume_snapshot(&response.json::<Value>().await?, prices)
+    apply_volume_snapshot(&response.json::<Value>().await?, prices, requested_ms)
 }
 
 async fn handler(
     price_map: &PriceMap,
     signal: &UpdateSignal,
-    discovery_ready: &std::sync::atomic::AtomicBool,
     l2_books: &L2OrderbookMap,
-    http: &Client,
-    volume_retry_at: &mut Instant,
 ) -> Result<()> {
-    if Instant::now() >= *volume_retry_at {
-        match seed_volumes(http, price_map, volume_retry_at).await {
-            Ok(count) => {
-                discovery_ready.store(count > 0, Ordering::Release);
-                info!("[binance] Seeded volume for {} symbols", count);
-            }
-            Err(error) => warn!("[binance] Volume refresh failed: {}", error),
-        }
-    }
-
     // The all-market book ticker is intentionally discovery-only. Binance documents
     // this aggregate stream with a five-second update speed, and execution needs full
     // quantity depth rather than a top quote. Fresh candidate depth is handled by the
@@ -1682,11 +1751,62 @@ mod tests {
     }
 
     #[test]
+    fn volume_guard_deferral_does_not_consume_a_request_interval_or_shorten_a_cooldown() {
+        use VolumeAttempt::*;
+        let now = Instant::now();
+        let blocked = |ban_seconds| GuardBlocked { ban_seconds };
+        let weight = volume_retry_at(now, now, blocked(None));
+        assert_eq!(weight - now, Duration::from_millis(60_001));
+        for seconds in [0, 12, 900, 1_800] {
+            assert_eq!(
+                volume_retry_at(now, now, blocked(Some(seconds))) - now,
+                Duration::from_secs(seconds as u64 + 30)
+            );
+        }
+        let sent = volume_retry_at(weight, weight, Sent);
+        assert_eq!(sent - weight, Duration::from_secs(300));
+        let response = weight + Duration::from_secs(4);
+        let forbidden = volume_retry_at(sent, response, Forbidden);
+        assert_eq!(forbidden - response, Duration::from_secs(300));
+        assert_eq!(volume_retry_at(forbidden, response, blocked(None)), forbidden);
+    }
+
+    #[tokio::test]
+    async fn turnover_waits_for_initial_ping_and_preserves_its_clock_on_reconnect() {
+        let (active, mut enabled) = tokio::sync::watch::channel(false);
+        let now = Instant::now();
+        {
+            let first = wait_for_volume_refresh(&mut enabled, now);
+            tokio::pin!(first);
+            assert!(futures_util::poll!(&mut first).is_pending());
+            active.send_replace(true);
+            assert!(first.await);
+        }
+        assert_eq!(VOLUME_REFRESH_INTERVAL, Duration::from_secs(300));
+        for delay in [VOLUME_REFRESH_INTERVAL, FORBIDDEN_RETRY_DELAY] {
+            let waiting = wait_for_volume_refresh(&mut enabled, now + delay);
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            for value in [true, true, false, true] {
+                active.send_replace(value);
+                assert!(futures_util::poll!(&mut waiting).is_pending());
+            }
+        }
+        // An overdue timer remains pending while disabled, then runs immediately.
+        active.send_replace(false);
+        let overdue = wait_for_volume_refresh(&mut enabled, now);
+        tokio::pin!(overdue);
+        assert!(futures_util::poll!(&mut overdue).is_pending());
+        active.send_replace(true);
+        assert!(overdue.await);
+    }
+
+    #[test]
     fn volume_snapshot_replaces_only_turnover_and_seeds_new_usdt_pairs() {
         let prices = PriceMap::default();
         let old = TickerData {
             bid: 10.0, ask: 11.0, price: 10.5, vol: 1_000_000.0, funding_rate: 0.0001,
-            bid_size: 52.0, ask_size: 53.0, last_updated: 1234,
+            bid_size: 52.0, ask_size: 53.0, last_updated: 1234, volume_updated_ms: 100,
         };
         prices.insert("binance".into(), HashMap::from([
             ("KEEPUSDT".into(), old.clone()),
@@ -1697,12 +1817,15 @@ mod tests {
             {"symbol":"NEWUSDT","quoteVolume":6789.5},
             {"symbol":"OTHERUSDC","quoteVolume":9999}
         ]);
-        assert_eq!(apply_volume_snapshot(&snapshot, &prices).unwrap(), 2);
+        assert_eq!(apply_volume_snapshot(&snapshot, &prices, 1_234_567).unwrap(), 2);
         let venue = prices.get("binance").unwrap();
         assert_eq!(venue.len(), 3);
         assert_eq!(venue["NEWUSDT"].vol, 6789.5);
         assert_eq!(venue["KEEPUSDT"].vol, 1234.5);
         assert_eq!(venue["GONEUSDT"].vol, 0.0);
+        assert_eq!(venue["NEWUSDT"].volume_updated_ms, 1_234_567);
+        assert_eq!(venue["KEEPUSDT"].volume_updated_ms, 1_234_567);
+        assert_eq!(venue["GONEUSDT"].volume_updated_ms, 0);
         for ticker in [&venue["KEEPUSDT"], &venue["GONEUSDT"]] {
             assert_eq!((ticker.bid, ticker.ask, ticker.price), (10.0, 11.0, 10.5));
             assert_eq!((ticker.bid_size, ticker.ask_size), (52.0, 53.0));
@@ -1724,9 +1847,11 @@ mod tests {
             json!([{"symbol":"OLDUSDT","quoteVolume":-1}]),
             json!([{"symbol":"OLDUSDT","quoteVolume":10},{"symbol":"OLDUSDT","quoteVolume":20}]),
         ] {
-            assert_eq!(apply_volume_snapshot(&good, &prices).unwrap(), 1);
-            assert_eq!(apply_volume_snapshot(&snapshot, &prices).unwrap(), 0);
-            assert_eq!(prices.get("binance").unwrap()["OLDUSDT"].vol, 0.0);
+            assert_eq!(apply_volume_snapshot(&good, &prices, 100).unwrap(), 1);
+            assert_eq!(apply_volume_snapshot(&snapshot, &prices, 200).unwrap(), 0);
+            let venue = prices.get("binance").unwrap();
+            assert_eq!(venue["OLDUSDT"].vol, 0.0);
+            assert_eq!(venue["OLDUSDT"].volume_updated_ms, 0);
         }
     }
 
@@ -1735,14 +1860,16 @@ mod tests {
         use serde_json::json;
         let prices = PriceMap::default();
         let good = json!([{"symbol":"KEEPUSDT","quoteVolume":123}]);
-        apply_volume_snapshot(&good, &prices).unwrap();
+        apply_volume_snapshot(&good, &prices, 100).unwrap();
         for snapshot in [
             json!({"code":-1003}),
             json!([]),
             json!([{"symbol":"KEEPUSDT","quoteVolume":999}, {"code":-1003}]),
         ] {
-            assert!(apply_volume_snapshot(&snapshot, &prices).is_err());
-            assert_eq!(prices.get("binance").unwrap()["KEEPUSDT"].vol, 123.0);
+            assert!(apply_volume_snapshot(&snapshot, &prices, 200).is_err());
+            let venue = prices.get("binance").unwrap();
+            assert_eq!(venue["KEEPUSDT"].vol, 123.0);
+            assert_eq!(venue["KEEPUSDT"].volume_updated_ms, 100);
         }
     }
 
@@ -1755,6 +1882,7 @@ mod tests {
                 "BTCUSDT".into(),
                 TickerData {
                     vol: 123_456.0,
+                    volume_updated_ms: 1_234,
                     funding_rate: 0.0001,
                     ..Default::default()
                 },
@@ -1772,6 +1900,7 @@ mod tests {
         assert_eq!(venue.len(), 1);
         assert_eq!(venue["BTCUSDT"].funding_rate, -0.00001234);
         assert_eq!(venue["BTCUSDT"].vol, 123_456.0);
+        assert_eq!(venue["BTCUSDT"].volume_updated_ms, 1_234);
     }
 
     #[test]
@@ -1861,6 +1990,7 @@ mod tests {
                 "AINUSDT".into(),
                 TickerData {
                     vol: 9_000_000.0,
+                    volume_updated_ms: 1_234,
                     ..Default::default()
                 },
             )]),
@@ -1885,6 +2015,7 @@ mod tests {
         let venue = prices.get("binance").unwrap();
         let ticker = &venue["AINUSDT"];
         assert_eq!(ticker.vol, 9_000_000.0);
+        assert_eq!(ticker.volume_updated_ms, 1_234);
         assert_eq!(ticker.bid_size, 20.0);
         assert_eq!(ticker.ask_size, 30.06);
     }
@@ -2090,6 +2221,7 @@ mod tests {
             symbol.to_string(),
             TickerData {
                 vol: 42.0,
+                volume_updated_ms: 123_456,
                 ..Default::default()
             },
         )]);
@@ -2109,6 +2241,7 @@ mod tests {
         assert!(apply_book_ticker(&mut venue, ticker, 1_000_100, None));
         let updated = &venue[symbol];
         assert_eq!(updated.vol, 42.0);
+        assert_eq!(updated.volume_updated_ms, 123_456);
         assert_eq!(updated.bid, 100.0);
         assert_eq!(updated.ask, 101.0);
 
@@ -2140,11 +2273,13 @@ mod tests {
             symbol.to_string(),
             TickerData {
                 vol: 42.0,
+                volume_updated_ms: 123_456,
                 ..Default::default()
             },
         )]);
         assert!(apply_book_ticker(&mut venue, ticker, 1_000_100, None));
         assert_eq!(venue[symbol].vol, 42.0);
+        assert_eq!(venue[symbol].volume_updated_ms, 123_456);
         assert_eq!(venue[symbol].bid_size, 200.0);
         assert_eq!(venue[symbol].ask_size, 303.0);
         assert_eq!(venue[symbol].last_updated, 1_000);

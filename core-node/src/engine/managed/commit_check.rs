@@ -97,6 +97,7 @@ fn check_commit_tickers(
     check_entry_tickers(prices, signal, profile, now).map_err(|reason| match reason {
         EntryTickerError::Stale => "rejected_commit_preflight",
         EntryTickerError::Volume => "rejected_commit_volume",
+        EntryTickerError::ExpiredVolume => "rejected_commit_volume_age",
     })
 }
 
@@ -307,12 +308,46 @@ mod tests {
                     ask: 100.0,
                     price: 99.995,
                     vol: 500_000.0,
+                    volume_updated_ms: 9_980,
                     last_updated: 10,
                     ..Default::default()
                 },
             );
         }
         prices
+    }
+
+    #[test]
+    fn turnover_can_expire_between_entry_and_commit_even_with_fresh_quotes() {
+        let (_, mut signal, mut profile) = fixture(true);
+        profile.min_volume_millions = 0.5;
+        signal.exchange_a = "binance".into();
+        signal.exchange_b = "kucoin".into();
+        let now = 1_000_000;
+        for (exchange, ttl) in [("binance", 630_000), ("kucoin", 150_000)] {
+            let prices = tickers(&signal);
+            for mut row in prices.iter_mut() {
+                let quote = row.get_mut(&signal.pair).unwrap();
+                quote.last_updated = 1_000;
+                quote.volume_updated_ms = now;
+            }
+            let set_time = |stamp| {
+                prices.get_mut(exchange).unwrap().get_mut(&signal.pair).unwrap().volume_updated_ms = stamp;
+            };
+            set_time(now - ttl);
+            assert_eq!(check_entry_tickers(&prices, &signal, &profile, now), Ok(()));
+            assert_eq!(
+                check_commit_tickers(&prices, &signal, &profile, now + 1),
+                Err("rejected_commit_volume_age"),
+            );
+            for bad in [0, now + 1] {
+                set_time(bad);
+                assert_eq!(
+                    check_entry_tickers(&prices, &signal, &profile, now),
+                    Err(EntryTickerError::ExpiredVolume),
+                );
+            }
+        }
     }
 
     #[test]

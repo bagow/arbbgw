@@ -18,6 +18,13 @@ pub use shared::TickerData;
 /// exchange_id → symbol → TickerData (e.g. "gate" → "BTCUSDT" → {...})
 pub type PriceMap = Arc<DashMap<String, HashMap<String, TickerData>>>;
 
+/// Allow one missed refresh and 30s for network delays. Binance polls every
+/// 300s and KuCoin waits 60s between requests. Quotes never extend this TTL.
+pub(crate) fn turnover_is_fresh(exchange: &str, now: i64, started_ms: i64) -> bool {
+    let limit = if exchange == "binance" { 630_000 } else { 150_000 };
+    started_ms > 0 && (0..=limit).contains(&now.saturating_sub(started_ms))
+}
+
 /// Live L2 orderbook depth — updated by the fastest validated venue WS feed.
 /// Key: "exchange:PAIR" (e.g. "binance:BTCUSDT")
 /// Value: (bids, asks) where each is Vec<(price, size_in_base_asset)> sorted by best first.

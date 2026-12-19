@@ -654,6 +654,14 @@ pub fn compute_spreads_with_rechecks(
                 }
                 let is_verified = tau_valid && (already_verified || observed_qualifies);
 
+                // Keep the live price history across a turnover outage, but
+                // do not nominate either direction or a funding probe.
+                if !crate::state::turnover_is_fresh(name_a, now_ms, data_a.volume_updated_ms)
+                    || !crate::state::turnover_is_fresh(name_b, now_ms, data_b.volume_updated_ms)
+                {
+                    cnt_volume += 1;
+                    continue;
+                }
                 let before = rows.len();
                 let mut ticker_basis = None;
                 for a_first in [price_a_first, !price_a_first] {
@@ -1020,6 +1028,7 @@ mod quality_tests {
                 ask,
                 price: (bid + ask) / 2.0,
                 vol: 2_000_000.0,
+                volume_updated_ms: crate::engine::utils::now_ms(),
                 funding_rate: rate,
                 last_updated: crate::engine::utils::now_secs() as u64,
                 ..Default::default()
@@ -1027,6 +1036,24 @@ mod quality_tests {
             prices.insert(venue.into(), HashMap::from([(pair.into(), quote)]));
         }
         prices
+    }
+
+    #[test]
+    fn fresh_prices_cannot_renew_expired_turnover_on_either_venue() {
+        let pair = "TESTTURNOVERCLOCKUSDT";
+        let ts = TechnicalSettings { spread_threshold: 0.5, ..Default::default() };
+        let prices = test_prices(pair, 0.0, 0.002);
+        let ctx = EngineContext::default();
+        for (venue, ttl) in [("binance", 630_000), ("kucoin", 150_000)] {
+            let set_time = |stamp| {
+                prices.get_mut(venue).unwrap().get_mut(pair).unwrap().volume_updated_ms = stamp;
+            };
+            let now = crate::engine::utils::now_ms();
+            set_time(now - ttl - 1);
+            assert!(compute_spreads(&prices, 0.0, &ts, &ctx).is_empty());
+            set_time(now);
+            assert_eq!(compute_spreads(&prices, 0.0, &ts, &ctx).len(), 2);
+        }
     }
 
     #[test]

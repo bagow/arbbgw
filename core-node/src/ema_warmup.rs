@@ -923,6 +923,7 @@ mod tests {
         for (venue, bid, ask) in [("binance", 101.9, 102.0), ("kucoin", 99.9, 100.0)] {
             prices.entry(venue.to_owned()).or_default().insert(pair.to_owned(), shared::TickerData {
                 bid, ask, price: (bid + ask) / 2.0, vol: 2_000_000.0, last_updated: now_secs(),
+                volume_updated_ms: crate::engine::utils::now_ms(),
                 ..Default::default()
             });
         }
@@ -970,6 +971,7 @@ mod tests {
         for (venue, bid) in [("binance", 102.0), ("kucoin", 100.0)] {
             prices.entry(venue.into()).or_default().insert(pair.into(), shared::TickerData {
                 bid, ask: bid + 0.001, price: bid, vol: 2_000_000.0, last_updated: now_secs(),
+                volume_updated_ms: crate::engine::utils::now_ms(),
                 ..Default::default()
             });
         }

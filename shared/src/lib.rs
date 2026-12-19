@@ -18,6 +18,9 @@ pub struct TickerData {
     pub ask: f64,
     pub price: f64,
     pub vol: f64,
+    /// Local start time of the request supplying this turnover, independent of quotes.
+    #[serde(skip)]
+    pub volume_updated_ms: i64,
     #[serde(rename = "fundingRate", default)]
     pub funding_rate: f64,
     /// Notional in quote currency at the best bid level.

@@ -1941,7 +1941,7 @@ async fn main() -> Result<()> {
         .allow_headers(Any);
     let app_state = (journal.clone(), engine_ctx.clone());
     let app = Router::new()
-        .route("/health", get(handle_health))
+        .route("/health", get(handle_health).layer(axum::Extension(prices.clone())))
         .route("/api/positions/close", post(handle_close_position))
         .with_state(app_state)
         .layer(cors);
@@ -2003,6 +2003,7 @@ fn accounting_ready(
 }
 
 async fn handle_health(
+    axum::Extension(prices): axum::Extension<PriceMap>,
     State((journal, ctx)): State<(engine::journal::Journal, Arc<state::EngineContext>)>,
 ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
     let now = engine::utils::now_ms();
@@ -2044,6 +2045,7 @@ async fn handle_health(
     let process_healthy =
         active.is_ok() && engine::utils::local_timestamp_is_fresh(now, supervisor_tick_ms, 4_999);
     let mut market_ready_venues = 0usize;
+    let mut volume_ready_venues = 0usize;
     let venues: Vec<_> = ["binance", "kucoin"]
         .iter()
         .map(|ex| {
@@ -2077,12 +2079,36 @@ async fn handle_health(
             if fresh > 0 && specs > 0 {
                 market_ready_venues += 1;
             }
+            let mut fresh_volumes = 0usize;
+            let mut expired_volumes = 0usize;
+            let mut newest_volume_ms = 0i64;
+            if let Some(venue) = prices.get(*ex) {
+                let volume_clock = engine::utils::now_ms();
+                for quote in venue.values().filter(|d| d.vol.is_finite() && d.vol > 0.0) {
+                    newest_volume_ms = newest_volume_ms.max(quote.volume_updated_ms);
+                    if state::turnover_is_fresh(ex, volume_clock, quote.volume_updated_ms) {
+                        fresh_volumes += 1;
+                    } else {
+                        expired_volumes += 1;
+                    }
+                }
+            }
+            if fresh_volumes > 0 {
+                volume_ready_venues += 1;
+            }
+            let volume_age_ms = (newest_volume_ms > 0)
+                .then(|| engine::utils::now_ms().saturating_sub(newest_volume_ms));
             let balance_age_ms = ctx.balances_updated_ms.get(*ex).map(|stamp| now - *stamp);
             let positions_age_ms = ctx
                 .positions_updated_ms
                 .get(*ex)
                 .map(|stamp| now - *stamp);
-            serde_json::json!({"exchange":ex,"books":books,"fresh_books":fresh,"wanted_books":wanted_books,"current_specs":specs,"balance_age_ms":balance_age_ms,"positions_age_ms":positions_age_ms})
+            serde_json::json!({
+                "exchange": ex, "books": books, "fresh_books": fresh, "wanted_books": wanted_books,
+                "current_specs": specs, "balance_age_ms": balance_age_ms, "positions_age_ms": positions_age_ms,
+                "fresh_volumes": fresh_volumes, "expired_volumes": expired_volumes,
+                "volume_age_ms": volume_age_ms,
+            })
         })
         .collect();
     let market_ready = market_ready_venues >= 2;
@@ -2118,7 +2144,9 @@ async fn handle_health(
     let order_ws_ready = engine::exchanges::ws_trader::order_lane_ready()
         && engine::exchanges::ws_kucoin_order::is_ready();
     let healthy = process_healthy && market_ready;
+    let volume_ready = volume_ready_venues >= 2;
     let trading_ready = healthy
+        && volume_ready
         && accounting_ready
         && private_ready
         && order_ws_ready
@@ -2150,6 +2178,7 @@ async fn handle_health(
                 "healthy": healthy,
                 "process_healthy": process_healthy,
                 "market_ready": market_ready,
+                "volume_ready": volume_ready,
                 "private_ready": private_ready,
                 "order_ws_ready": order_ws_ready,
                 "trading_ready": trading_ready,
