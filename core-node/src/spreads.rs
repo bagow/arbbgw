@@ -67,16 +67,7 @@ impl Premium {
         );
     }
 
-    fn merge_live(&mut self, live: Self, decay: f64, disjoint: bool) {
-        if disjoint {
-            // Replace the live seed's residual contribution, preserving all
-            // later ticks at the weights already applied by observe().
-            self.ema = live.ema + decay * (self.ema - live.first);
-        } else {
-            // Overlapping history cannot isolate the live suffix. Keep the
-            // existing blend for this case, including a history-only seed.
-            self.ema += (1.0 - decay) * (live.ema - self.ema);
-        }
+    fn merge_evidence(&mut self, live: Self) {
         self.max = self.max.max(live.max);
         self.min = self.min.min(live.min);
         if let Some(stamp) = live.last_nonpositive {
@@ -95,11 +86,31 @@ impl Premium {
     }
 }
 
+/// When history arrives late, replay only ticks after its last matched
+/// candle. Their EMA is a linear function of the value at the close.
+/// Three 15-minute boundaries cover the inclusive 30-minute history limit.
+#[derive(Clone, Copy, Default)]
+struct LiveSuffix {
+    close: f64,
+    weight: f64,
+    contribution: [f64; 2],
+}
+
+impl LiveSuffix {
+    fn advance(&mut self, alpha: f64, prices: [f64; 2]) {
+        self.weight *= 1.0 - alpha;
+        for (value, tick) in self.contribution.iter_mut().zip(prices) {
+            *value += alpha * (tick - *value);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct EmaEntry {
     premium_12: Premium,
     premium_21: Premium,
     seed_weight: f64,
+    pending: Option<[LiveSuffix; 3]>,
     observed_since: f64,
     last_ts: f64,
     sigma_last_ts: f64,
@@ -111,6 +122,7 @@ impl EmaEntry {
             premium_12: Premium::new(p12, stamp),
             premium_21: Premium::new(p21, stamp),
             seed_weight: 1.0,
+            pending: Some([LiveSuffix::default(); 3]),
             observed_since: stamp,
             last_ts: stamp,
             sigma_last_ts: stamp,
@@ -129,6 +141,30 @@ impl EmaEntry {
         let sigma_dt = stamp - self.sigma_last_ts;
         // Keep the actual decay even if tau changes during background warmup.
         self.seed_weight *= 1.0 - alpha;
+        if let Some(suffixes) = &mut self.pending {
+            let step = crate::ema_warmup::CANDLE_SECS as f64;
+            let last_close = (stamp / step).floor() * step;
+            let ticks = [p12, p21];
+            for suffix in suffixes.iter_mut() {
+                if suffix.close > 0.0 {
+                    suffix.advance(alpha, ticks);
+                }
+            }
+            if last_close > self.last_ts {
+                for i in (0..suffixes.len()).rev() {
+                    let close = last_close - i as f64 * step;
+                    if close <= self.last_ts {
+                        continue;
+                    }
+                    // Split the first tick's interval at the candle, even
+                    // when a single update crosses two boundaries.
+                    let part = if valid_tau { 1.0 - (-(stamp - close) / tau).exp() } else { 0.0 };
+                    suffixes.rotate_right(1);
+                    suffixes[0] = LiveSuffix { close, weight: 1.0, contribution: [0.0; 2] };
+                    suffixes[0].advance(part, ticks);
+                }
+            }
+        }
         self.premium_12.observe(p12, stamp, alpha, sigma_dt, tau);
         self.premium_21.observe(p21, stamp, alpha, sigma_dt, tau);
         if sigma_dt >= SIGMA_MIN_DT_SECS && valid_tau {
@@ -137,16 +173,29 @@ impl EmaEntry {
         self.last_ts = stamp;
     }
 
-    fn merge_live(&mut self, live: Self, tau: f64) {
+    fn merge_live(&mut self, live: Self, tau: f64) -> bool {
         let gap = live.observed_since - self.last_ts;
-        let disjoint = gap >= 0.0;
-        let decay = if disjoint {
-            (-gap / tau).exp() * live.seed_weight
-        } else {
-            (-(live.last_ts - self.last_ts).max(0.0) / tau).exp()
-        };
-        self.premium_12.merge_live(live.premium_12, decay, disjoint);
-        self.premium_21.merge_live(live.premium_21, decay, disjoint);
+        if gap >= 0.0 {
+            // Replace the live seed, keeping each subsequent tick's weight.
+            let decay = (-gap / tau).exp() * live.seed_weight;
+            self.premium_12.ema = live.premium_12.ema
+                + decay * (self.premium_12.ema - live.premium_12.first);
+            self.premium_21.ema = live.premium_21.ema
+                + decay * (self.premium_21.ema - live.premium_21.first);
+        } else if live.last_ts > self.last_ts {
+            let Some(suffix) = live.pending.as_ref().and_then(|items| {
+                items.iter().find(|s| s.close > 0.0 && s.close == self.last_ts)
+            }) else {
+                // A partial or unmatched interval cannot verify a new baseline.
+                return false;
+            };
+            self.premium_12.ema = suffix.weight * self.premium_12.ema + suffix.contribution[0];
+            self.premium_21.ema = suffix.weight * self.premium_21.ema + suffix.contribution[1];
+        }
+        self.pending = None;
+        // Crossings are vetoes, including those from before the last close.
+        self.premium_12.merge_evidence(live.premium_12);
+        self.premium_21.merge_evidence(live.premium_21);
         if live.sigma_last_ts > self.sigma_last_ts {
             self.premium_12.last_x = live.premium_12.last_x;
             self.premium_21.last_x = live.premium_21.last_x;
@@ -156,6 +205,7 @@ impl EmaEntry {
         // live premium can shorten its directional window.
         // Completing a REST request is not a new market observation.
         self.last_ts = self.last_ts.max(live.last_ts);
+        true
     }
 }
 
@@ -910,6 +960,7 @@ pub(crate) fn warmup_with_diagnostics(
         };
         let (first, a, b) = rows[0];
         let mut historical = EmaEntry::new(first, a, b);
+        historical.pending = None;
         for (stamp, a, b) in rows.into_iter().skip(1) {
             historical.observe(stamp, a, b, ts.ema_tau_secs);
         }
@@ -939,7 +990,10 @@ pub(crate) fn warmup_with_diagnostics(
                 historical.observed_since = historical.observed_since.min(start);
             }
         }
-        historical.merge_live(*slot, ts.ema_tau_secs);
+        if !historical.merge_live(*slot, ts.ema_tau_secs) {
+            rejected.live_gap += 1;
+            continue;
+        }
         *slot = historical;
         historically_verified.insert(key.clone());
         verified.insert(key);
@@ -1253,7 +1307,7 @@ mod quality_tests {
                 live.observe(start + elapsed, a, b, tick_tau);
                 replayed.observe(start + elapsed, a, b, tick_tau);
             }
-            merged.merge_live(live, tau);
+            assert!(merged.merge_live(live, tau));
             assert!((merged.premium_12.ema - replayed.premium_12.ema).abs() < 1e-12);
             assert!((merged.premium_21.ema - replayed.premium_21.ema).abs() < 1e-12);
             assert_eq!(merged.last_ts, replayed.last_ts);
@@ -1261,18 +1315,88 @@ mod quality_tests {
     }
 
     #[test]
-    fn overlapping_warmup_preserves_the_blend_and_live_crossing() {
+    fn overlapping_warmup_replays_only_ticks_after_the_matched_close() {
         let tau = 86_400.0;
-        let mut history = EmaEntry::new(900.0, 0.8, -0.79);
-        history.observe(1_000.0, 0.8, -0.79, tau);
-        let mut live = EmaEntry::new(950.0, -0.1, 0.1);
-        live.observe(1_100.0, 1.9, -1.86, tau);
-        let alpha = 1.0 - (-100.0 / tau).exp();
-        let expected = 0.8 + alpha * (live.premium_12.ema - 0.8);
-        history.merge_live(live, tau);
-        assert!((history.premium_12.ema - expected).abs() < 1e-12);
-        assert_eq!(history.premium_12.last_nonpositive, Some(950.0));
-        assert_eq!(history.premium_21.last_nonpositive, Some(1_100.0));
+        for close in [1_800.0, 2_700.0, 3_600.0] {
+            let mut merged = EmaEntry::new(close, 0.65, -0.64);
+            let mut replayed = merged;
+            let mut live = EmaEntry::new(1_650.0, -0.1, 0.1);
+            // One tick straddles two closes. Another lands exactly on
+            // a close. The last 15-minute candle may be missing on one side.
+            for (at, a, b, tick_tau) in [
+                (1_725.0, 2.5, -2.4, tau),
+                (2_715.0, 1.35, -1.33, 3_600.0),
+                (2_716.0, 1.29, -1.28, tau),
+                (3_600.0, 0.42, -0.41, 7_200.0),
+            ] {
+                live.observe(at, a, b, tick_tau);
+                if at > close {
+                    replayed.observe(at, a, b, tick_tau);
+                }
+            }
+            assert!(merged.merge_live(live, tau));
+            assert!((merged.premium_12.ema - replayed.premium_12.ema).abs() < 1e-12);
+            assert!((merged.premium_21.ema - replayed.premium_21.ema).abs() < 1e-12);
+            assert_eq!(merged.premium_12.last_nonpositive, Some(1_650.0));
+            assert_eq!(merged.premium_21.last_nonpositive, Some(3_600.0));
+            assert_eq!(merged.last_ts, 3_600.0);
+            assert!(merged.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn overlaps_ignore_pre_close_prices_but_keep_pre_and_post_close_vetoes() {
+        let tau = 86_400.0;
+        let close = 1_800.0;
+        for first in [0.10, 2.50] {
+            let mut merged = EmaEntry::new(close, 0.65, -0.64);
+            let mut live = EmaEntry::new(close - 60.0, first, -first);
+            live.observe(close, 0.0, 0.0, tau);
+            for i in 1..=6_000 {
+                live.observe(close + f64::from(i) / 10.0, 1.35, -1.33, tau);
+            }
+            let mut unmatched = EmaEntry::new(close + 1.0, 0.65, -0.64);
+            assert!(!unmatched.merge_live(live, tau));
+            assert_eq!(unmatched.premium_12.ema, 0.65);
+            assert!(merged.merge_live(live, tau));
+            let expected = 0.65 + (1.0 - (-600.0 / tau).exp()) * (1.35 - 0.65);
+            assert!((merged.premium_12.ema - expected).abs() < 1e-11);
+            assert_eq!(merged.premium_12.last_nonpositive, Some(close));
+            assert_eq!(merged.premium_21.last_nonpositive, Some(close + 600.0));
+        }
+    }
+
+    #[test]
+    fn delayed_history_replaces_a_live_baseline_even_after_live_verification() {
+        let pair = "TESTLATEOVERLAPUSDT";
+        let key = format!("{pair}|binance|kucoin");
+        let ts = TechnicalSettings { ema_tau_secs: 86_400.0, ..Default::default() };
+        let step = crate::ema_warmup::CANDLE_SECS as i64;
+        let close = ((crate::engine::utils::now_secs() - 120) / step * step) as f64;
+        let mut history = positive_history(pair, 96);
+        for (i, candle) in history.iter_mut().enumerate() {
+            candle.0 = close - (96 - i) as f64 * step as f64;
+            candle.1 = 0.65;
+            candle.2 = -0.64;
+        }
+        let mut live = EmaEntry::new(close - 700.0, 2.5, -2.4);
+        for i in 1..=175 {
+            live.observe(close - 700.0 + f64::from(i) * 4.0, 2.5, -2.4, ts.ema_tau_secs);
+        }
+        for i in 1..=30 {
+            live.observe(close + f64::from(i) * 4.0, 1.35, -1.33, ts.ema_tau_secs);
+        }
+        let map = STRUCTURAL_EMA.get_or_init(DashMap::new);
+        map.insert(key.clone(), live);
+        VERIFIED_KEYS.get_or_init(DashSet::new).insert(key.clone());
+        assert_eq!(warmup_ema_from_premiums(&history, &ts), 1);
+        let loaded = *map.get(&key).unwrap();
+        let alpha = 1.0 - (-120.0 / ts.ema_tau_secs).exp();
+        assert!((loaded.premium_12.ema - (0.65 + alpha * 0.70)).abs() < 1e-12);
+        assert!((loaded.premium_21.ema - (-0.64 - alpha * 0.69)).abs() < 1e-12);
+        assert_eq!(loaded.last_ts, close + 120.0);
+        assert!(loaded.pending.is_none());
+        assert_eq!(warmup_ema_from_premiums(&history, &ts), 0);
     }
 
     #[test]
@@ -1326,7 +1450,7 @@ mod quality_tests {
                 live.observe(90_001.0, -0.1, 0.1, 86_400.0);
             }
             live.observe(90_002.0, 0.1, -0.1, 86_400.0);
-            historical.merge_live(live, 86_400.0);
+            assert!(historical.merge_live(live, 86_400.0));
             assert!(!historical
                 .premium_12
                 .persistent(historical.observed_since, 90_003.0));
