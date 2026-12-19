@@ -16,6 +16,41 @@ class MonitorTests(unittest.TestCase):
         self.profile = dict(sample.profile, enabled=True, disabled_exchanges=[],
                             trailing_activation_percent=0.1, trailing_distance_percent=0.1)
         self.samples = sample._paper_samples()
+        for row in self.samples[:5]:
+            row["book_a"]["asks"] = [[101.12, 2]]
+
+    def next_books(self, row, delay=100):
+        follow = copy.deepcopy(row)
+        follow["recorded_ms"] += delay
+        for key in ("book_a", "book_b"):
+            for name in ("received_ms", "updated_ms"):
+                follow[key][name] += delay
+        return follow
+
+    def test_recent_variant_requires_two_separate_pre_signal_exit_quotes_at_size(self):
+        for case in ("sufficient", "thin", "repeated", "late", "stale", "expired"):
+            with self.subTest(case=case):
+                a = watch.Analysis()
+                first = self.next_books(self.samples[0], -12_000)
+                first["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+                first["capture_reason"] = "outcome_followup"
+                second = self.next_books(first, {"repeated": 1_000, "late": 10_000}.get(case, 3_000))
+                if case == "thin":
+                    first["book_a"]["asks"] = [[100.01, 0.1]]
+                if case == "stale":
+                    first["book_a"]["received_ms"] -= 800
+                if case == "expired":
+                    first = self.next_books(first, -700_000)
+                for row in (first, second):
+                    a.sample(row, self.profile)
+                for row in copy.deepcopy(self.samples[:6]):
+                    row["capture_reason"] = "discovery"
+                    a.sample(row, self.profile)
+                self.assertEqual(a.snapshot()["history_checked"], 2)
+                self.assertEqual(a.snapshot()["history_passed"], 2 if case == "sufficient" else 0)
+                for lane in ("ema_next", "tight_next"):
+                    self.assertIn((lane, "TESTUSDT"), a.forward.open)
+                    self.assertEqual((lane + "_recent", "TESTUSDT") in a.forward.open, case == "sufficient")
 
     def test_require_multiple_real_winners_positive_total_and_clean_accounting(self):
         base = dict(wins=2, verified_count=4, unresolved_count=0, clean=True, net_usdt=0.01)
@@ -34,6 +69,8 @@ class MonitorTests(unittest.TestCase):
         row = self.samples[-1]
         row["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
         a.sample(row, self.profile)
+        self.assertFalse(a.forward.closed)
+        a.sample(self.next_books(row), self.profile)
         trade, = a.forward.closed
         self.assertEqual(trade["outcome"], "TP")
         self.assertEqual(trade["lane"], "no_persistence")
@@ -63,8 +100,9 @@ class MonitorTests(unittest.TestCase):
         row["spread"] = {k: row["spread"][k] for k in ("pair", "exchangeA", "exchangeB")}
         row["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
         a.sample(row, self.profile)
+        a.sample(self.next_books(row), self.profile)
         self.assertEqual(a.forward.closed[0]["outcome"], "TP")
-        self.assertEqual(a.counters["outcome_followup"], 1)
+        self.assertEqual(a.counters["outcome_followup"], 2)
         self.assertFalse(a.forward.pending)
 
     def test_global_gap_counts_use_distinct_batches_and_reset_with_build(self):
@@ -109,12 +147,43 @@ class MonitorTests(unittest.TestCase):
             a.sample(rows[6], self.profile)
             rows[7]["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
             a.sample(rows[7], self.profile)
-            for lane in ("ema_next", "tight_next"):
+            a.sample(self.next_books(rows[7]), self.profile)
+            for lane in ("ema_next", "tight_next", "ema_next_converging", "tight_next_converging"):
                 totals = a.forward.totals[lane]
                 self.assertEqual(totals["wins"], int(kind == "both"))
                 if kind != "both":
                     self.assertEqual(totals["ONE_SIDED" if kind == "one" else "NO_ENTRY_QUOTE"], 1)
                     self.assertEqual(totals["net_usdt"], 0)
+
+    def test_crossed_target_disappearing_on_next_quote_is_not_a_paper_win(self):
+        for kind in ("missing", "both", "one"):
+            with self.subTest(kind=kind):
+                a = self.next_quote_analysis()
+                a.sample(self.samples[6], self.profile)
+                row = self.samples[7]
+                row["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+                a.sample(row, self.profile)
+                self.assertFalse(a.forward.closed)
+                follow = self.next_books(row, 251 if kind == "missing" else 100)
+                follow["book_a"].update(bids=[[101, 2]], asks=[[101.01, 2]])
+                if kind == "both":
+                    follow["book_b"].update(bids=[[99, 2]], asks=[[99.01, 2]])
+                a.sample(follow, self.profile)
+                for lane in ("ema_next", "tight_next", "ema_next_converging", "tight_next_converging"):
+                    tally = a.forward.totals[lane]
+                    reason = {"missing": "NO_EXIT_QUOTE", "both": "EXIT_MISSED", "one": "EXIT_ONE_SIDED"}[kind]
+                    self.assertEqual(tally[reason], 1)
+                    self.assertEqual(tally["wins"], 0)
+                    self.assertEqual(tally["net_usdt"], 0.0)
+
+    def test_flat_exit_gap_blocks_only_experimental_convergence(self):
+        a = watch.Analysis()
+        for row in self.samples[:6]:
+            row["capture_reason"] = "discovery"
+            row["spread"].update(has_structural_spread=True)
+            row["book_a"]["asks"] = [[101.11, 2]]
+            a.sample(row, self.profile)
+        self.assertEqual({key[0] for key in a.forward.open}, {"profile", "no_persistence", "ema_next", "tight_next"})
 
     def test_opposite_funding_row_does_not_cancel_ema_confirmation(self):
         for missing in (False, True):

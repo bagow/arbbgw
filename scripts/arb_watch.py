@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only ongoing trade verification and forward replay. No exchange client."""
 import argparse
-from collections import Counter
+from collections import Counter, OrderedDict, deque
 from contextlib import closing
 from datetime import datetime, timezone
 import json
@@ -137,11 +137,82 @@ def check_next_quote(entry, sample, config, first=None):
     return ("NO_FILL", "ONE_SIDED", "REACHABLE")[sum(hit for _, _, hit in first.values())]
 
 
+def exit_limits(entry, sample):
+    """Reuse the two independent venue checks with reversed buy/sell sides."""
+    request = dict(entry, recorded_ms=sample["recorded_ms"], is_a_higher=not entry["is_a_higher"])
+    books = replay.books_for_route(sample, entry["route"])
+    if not books:
+        return None
+    for leg, book, buy in zip("ab", books, (entry["is_a_higher"], not entry["is_a_higher"])):
+        if not book or not book.get("received_ms"):
+            return None
+        quote = replay.quote(book["asks" if buy else "bids"], entry["quantity"], buy)
+        if not quote:
+            return None
+        request["entry_" + leg] = quote["worst"]
+        request["book_" + leg + "_received_ms"] = book["received_ms"]
+        request["book_" + leg + "_updated_ms"] = book["updated_ms"]
+    return request
+
+
+class ExitHistory:
+    """Bounded past quotes for research. No prediction of the next spread."""
+
+    def __init__(self):
+        self.by_pair = OrderedDict()
+        self.checked = self.passed = 0
+
+    def observe(self, sample, config):
+        now, sp = sample["recorded_ms"], sample["spread"]
+        pair = sp["pair"]
+        rows = self.by_pair.get(pair)
+        # One snapshot per two seconds. Both venue clocks must be available.
+        if rows and now - rows[-1][0] < 2_000:
+            return
+        a, b = sample.get("book_a"), sample.get("book_b")
+        if (not a or not b or not a.get("received_ms") or not b.get("received_ms")
+                or replay.book_rejection(a, b, now, config["max_book_skew_ms"])):
+            return
+        if rows is None:
+            if len(self.by_pair) >= 48:
+                self.by_pair.popitem(last=False)
+            rows = self.by_pair[pair] = deque(maxlen=301)
+        self.by_pair.move_to_end(pair)
+        # Keep only public top levels. A truncated book cannot establish
+        # executable size when the last consumed level is deeper.
+        def compact(book):
+            return dict(bids=book["bids"][:5], asks=book["asks"][:5],
+                        updated_ms=book["updated_ms"], received_ms=book["received_ms"])
+        value = dict(recorded_ms=now, book_a=compact(a), book_b=compact(b),
+                     spread={k: sp[k] for k in ("pair", "exchangeA", "exchangeB")})
+        rows.append((now, json.dumps(value, separators=(",", ":"))))
+
+    def supports(self, entry, config):
+        self.checked += 1
+        now = entry["recorded_ms"]
+        horizon = min(600_000, config["max_holding_time_ms"] or 600_000)
+        hits = 0
+        for stamp_ms, sample in reversed(self.by_pair.get(entry["route"][0], ())):
+            age = now - stamp_ms
+            if age > horizon:
+                break
+            if age < 5_000:
+                continue
+            valuation = replay.exit_valuation(entry, json.loads(sample), config["max_book_skew_ms"])
+            if valuation and valuation["worst"]["net_pct"] >= max(0.05, config["take_profit_percent"]):
+                hits += 1
+                if hits == 2:
+                    self.passed += 1
+                    return True
+        return False
+
+
 class Forward:
     """One position per virtual strategy and pair. Never writes to trading DBs."""
 
     def __init__(self):
         self.open = {}
+        self.history = ExitHistory()
         self.pending = {}
         self.cooldown = {}
         self.closed = []
@@ -185,6 +256,8 @@ class Forward:
         for key, pos in list(self.open.items()):
             if pos.get("pending_fill") and now - pos["last"] > 250:
                 self.close(key, now, "NO_ENTRY_QUOTE")
+            elif pos.get("pending_exit") and now - pos["last"] > 250:
+                self.close(key, now, "NO_EXIT_QUOTE")
             elif now - pos["last"] > 750:
                 self.close(key, now, "MISSING_BOOKS")
         if now // 1000 != getattr(self, "pruned", None):
@@ -199,6 +272,15 @@ class Forward:
             if key[1] != pair or now <= pos["last"]:
                 continue
             entry, config = pos["entry"], pos["config"]
+            if pos.get("pending_exit"):
+                check = check_next_quote(pos["pending_exit"], sample, config, pos["first_quotes"])
+                if check == "REACHABLE":
+                    self.close(key, now, pos["trigger"], pos["trigger_net"])
+                elif check != "WAIT":
+                    self.close(key, now, {"NO_ENTRY_QUOTE": "NO_EXIT_QUOTE",
+                                         "NO_FILL": "EXIT_MISSED",
+                                         "ONE_SIDED": "EXIT_ONE_SIDED"}[check])
+                continue
             if pos.get("pending_fill"):
                 check = check_next_quote(entry, sample, config, pos["first_quotes"])
                 if check == "WAIT":
@@ -231,7 +313,16 @@ class Forward:
                 outcome = "TIME_STOP"
             else:
                 continue
-            self.close(key, now, outcome, valuation["worst"]["net_usdt"])
+            net = valuation["worst"]["net_usdt"]
+            if net > 1e-8:
+                # Seeing a positive mark does not establish an attainable exit.
+                request = exit_limits(entry, sample)
+                if request is None:
+                    self.close(key, now, "NO_EXIT_QUOTE")
+                else:
+                    pos.update(pending_exit=request, first_quotes={}, trigger=outcome, trigger_net=net)
+            else:
+                self.close(key, now, outcome, net)
 
     def consider(self, lane, sample, event, config, *, next_quote=False):
         sp = sample["spread"]
@@ -248,16 +339,23 @@ class Forward:
         seq.append(event)
         if len(seq) > 24:
             del seq[:-24]
-        confirmed = replay.confirmed_entry(seq, 500)
+        confirmed = replay.confirmed_entry(
+            seq, 500, require_convergence=lane.endswith("_converging"),
+        )
         if confirmed is None:
             return
         # Both opposing legs must fit the limits. Use the actual rounded caps,
         # not a mid-price or a hindsight-picked best entry.
         self.pending.pop(route, None)
         entry = dict(confirmed, entry_a=confirmed["ioc_limit_a"], entry_b=confirmed["ioc_limit_b"])
+        if lane.endswith("_recent") and not self.history.supports(entry, config):
+            return
         if next_quote:
             for leg in "ab":
-                entry["book_" + leg + "_received_ms"] = sample["book_" + leg]["received_ms"]
+                received = sample["book_" + leg].get("received_ms")
+                if not received:
+                    return
+                entry["book_" + leg + "_received_ms"] = received
         deadline = now + (config["max_holding_time_ms"] or 3_600_000)
         if entry.get("funding_deadline_ms"):
             deadline = min(deadline, entry["funding_deadline_ms"])
@@ -276,7 +374,7 @@ class Analysis:
         self.last_profile = None
 
     def research(self, row, config):
-        """Two fixed forward tests use the executable books and the next tick.
+        """Compare two price caps with and without the unwind confirmation.
 
         Restrict the input to ordinary observations. Relabeling a frozen
         nomination as live would bias both the direction and the lot size.
@@ -306,6 +404,8 @@ class Analysis:
                 self.counters[name + "/" + reason] += 1
             if event is not None or self.forward.pending:
                 self.forward.consider(name, row, event, model, next_quote=True)
+                self.forward.consider(name + "_converging", row, event, model, next_quote=True)
+                self.forward.consider(name + "_recent", row, event, model, next_quote=True)
 
     def economics(self, row, config):
         """Check the price hurdle independently of fee refresh and L2 availability."""
@@ -377,6 +477,7 @@ class Analysis:
         self.counters["sampled"] += 1
         if self.forward.open or self.forward.pending:
             self.forward.mark(row)
+        self.forward.history.observe(row, config)
         if row.get("capture_reason") == "outcome_followup":
             self.counters["outcome_followup"] += 1
             return
@@ -404,7 +505,7 @@ class Analysis:
             event, reason = replay.evaluate(row, config) if funded is None else (None, "funding_priority")
             self.counters["profile/" + reason] += 1
             self.pairs[(name, reason)] += 1
-            self.forward.consider("profile", row, event, config)
+            self.forward.consider("profile", row, event, config, next_quote=True)
         # Keep the alternate model separate even when both accept the same sample.
         event, reason = trial_event(row, config)
         self.counters["paper/" + reason] += 1
@@ -418,6 +519,8 @@ class Analysis:
                     execution=sorted(self.execution.values(), key=lambda p: -p["delta_pct"])[:6],
                     reasons=[dict(pair=pair, reason=why, count=n)
                              for (pair, why), n in self.pairs.most_common(16)],
+                    history_checked=self.forward.history.checked,
+                    history_passed=self.forward.history.passed,
                     paper_open=len(self.forward.open), paper_closed=self.forward.closed,
                     paper_totals=self.forward.totals)
 

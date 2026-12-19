@@ -51,6 +51,21 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("0.7057 | 0.993 | нет оценки выхода более 750 мс | —", paper)
         self.assertIn("цель | +0.01100000", paper)
 
+    def test_display_reconciled_costs_and_exit_signal_only_where_available(self):
+        now = self.state["as_of_ms"]
+        row = dict(id=14, pair="EXAMPLEUSDT", entry_time=now-1234, exit_time=now,
+                   status="CLOSED", close_reason="HARD_STOP", verified=True, net_usdt=-0.017,
+                   gross_pnl=-0.005, commission_cost=0.012, funding_cost=0.0,
+                   exit_signal=dict(source="L2", net_pct=-0.37, worst_pct=-0.41))
+        pending = dict(row, id=13, verified=False, issue="pending", commission_cost=9.87654321)
+        del pending["exit_signal"]
+        self.state["ledger"].update(trades=[row, pending], losses=1, unresolved_count=1,
+                                    verified_count=1, net_usdt=-0.017)
+        report = results.render(self.state, now)
+        self.assertIn("1.234 | -0.00500000 | 0.01200000 | 0.00000000 | L2 | -0.3700 | -0.4100", report)
+        self.assertIn("1.234 | — | — | — | — | — | —", report)
+        self.assertNotIn("9.87654321", report)
+
     def test_failed_notification_retries_and_blocks_completion(self):
         self.state["ledger"].update(wins=2, verified_count=2, first_win_id=14, net_usdt=0.01)
         self.state["goal_met"] = True

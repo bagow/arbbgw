@@ -77,6 +77,21 @@ class VerifiedTest(unittest.TestCase):
         finally:
             self.db.execute("PRAGMA query_only=OFF")
 
+    def test_trigger_metadata_does_not_change_fills_and_never_exposes_arbitrary_text(self):
+        self.add_trade(2050)
+        baseline = self.report()
+        self.db.execute("CREATE TABLE execution_events(id INTEGER PRIMARY KEY, trade_id,event,at_ms,detail)")
+        detail = json.dumps(dict(source="L2", quote_ms=2500, net_pct=0.25, worst_pct=0.11,
+                                 price_a="PRIVATE_PRICE", extra="PRIVATE_NOTE"))
+        self.db.executemany("INSERT INTO execution_events VALUES(NULL,2050,'SEND_STARTED',?,?)",
+                            [(1000, None), (2510, detail), (2520, "PRIVATE_NOTE")])
+        observed = self.report()
+        info = observed["trades"][0].pop("exit_signal")
+        self.assertEqual(info, dict(source="L2", quote_ms=2500, net_pct=0.25, worst_pct=0.11))
+        self.assertEqual(observed, baseline)
+        self.db.execute("UPDATE execution_events SET detail='broken'")
+        self.assertEqual(self.report(), baseline)
+
     def test_scope_and_totals(self):
         self.add_trade(2049)
         self.add_trade(2050, profile="other")

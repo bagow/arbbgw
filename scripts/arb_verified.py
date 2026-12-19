@@ -229,6 +229,30 @@ def summary(db, after_id, profile_id):
             out[name] = val if type(val) in (float, int) and math.isfinite(val) else None
         return out
 
+    def describe_exit(item):
+        # Advisory only. Never count trigger estimates as exchange receipts.
+        row = db.execute("""
+            SELECT detail FROM execution_events WHERE trade_id=?
+            AND event='SEND_STARTED' AND detail IS NOT NULL
+            ORDER BY at_ms, id LIMIT 1
+        """, (item["id"],)).fetchone()
+        if not row:
+            return
+        try:
+            values = json.loads(row[0])
+            source = values.get("source")
+            if source not in ("L2", "L1", "unavailable"):
+                return
+            details = {"source": source}
+            for field in ("quote_ms", "net_pct", "worst_pct", "hard_stop_pct",
+                          "price_a", "price_b", "worst_a", "worst_b"):
+                val = values.get(field)
+                if type(val) in (float, int) and math.isfinite(val):
+                    details[field] = val
+            item["exit_signal"] = details
+        except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
+            return
+
     wins = losses = unresolved = 0
     first_win = None
     results = []
@@ -262,6 +286,9 @@ def summary(db, after_id, profile_id):
             item["verified"] = "issue" not in item
             unresolved += int(not item["verified"])
             recent.appendleft(item)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_events'").fetchone():
+            for item in recent:
+                describe_exit(item)
     finally:
         if own_transaction:
             db.rollback()

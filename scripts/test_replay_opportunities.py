@@ -162,6 +162,21 @@ class ReplayOpportunityTests(unittest.TestCase):
         ]
         self.assertEqual(replay.confirmed_entry(rows, 500), rows[6])
 
+    def test_require_executable_unwind_improvement_without_late_rebound(self):
+        def run(gaps, **change):
+            rows = [dict(recorded_ms=i*100, gross_pct=2.0, book_a_updated_ms=i*100,
+                         book_b_updated_ms=i*100, min_tick=0.01, quantity=1, exit_gap=value)
+                    for i, value in enumerate(gaps)]
+            rows[3].update(change)
+            return replay.confirmed_entry(rows, 500, require_convergence=True)
+        shrinking = [2, 2, 2, 1.99, 1.98, 1.99]
+        self.assertIsNotNone(run(shrinking))
+        self.assertIsNone(run([2, 2, 2, 2, 2, 2]))
+        self.assertIsNone(run([2, 2, 2, 1.95, 1.96, 1.99]))
+        for changes in (dict(quantity=2), dict(exit_gap=None), dict(min_tick=0.02),
+                        dict(min_tick=float("nan")), dict(exit_gap=float("nan"))):
+            self.assertIsNone(run(shrinking, **changes))
+
     def test_confirmation_rejects_sparse_or_one_sided_book_updates(self):
         sparse = [
             {"recorded_ms": 1_000, "gross_pct": 1.0, "book_a_updated_ms": 990, "book_b_updated_ms": 995},

@@ -560,8 +560,16 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
     crossing = None
     if unwind_a is not None and unwind_b is not None:
         crossing = crossing_cost_pct(short_a, pa, pb, unwind_a["vwap"], unwind_b["vwap"])
+    # Exit gap is in quote currency per base unit. A change in the long
+    # quote alone must not change the unit in which improvement is measured.
+    gap = None
+    if unwind_a is not None and unwind_b is not None:
+        gap = (unwind_a["vwap"] - unwind_b["vwap"]) * (1 if short_a else -1)
+    ticks = (spec_a.get("price_tick"), spec_b.get("price_tick"))
     event = {
         "recorded_ms": now_ms,
+        "exit_gap": gap,
+        "min_tick": min(ticks) if all(map(finite_positive, ticks)) else None,
         "gross_pct": gross,
         "required_pct": required,
         "quantity": quantity,
@@ -791,13 +799,14 @@ def group_windows(events, gap_ms):
     return sorted(windows, key=lambda window: window[1][0]["recorded_ms"])
 
 
-def confirmed_entry(rows, confirmation_ms, max_observation_gap_ms=250):
+def confirmed_entry(rows, confirmation_ms, max_observation_gap_ms=250, *, require_convergence=False):
     """Model the non-blocking production confirmation state machine.
 
     Eligibility must be observed continuously at the recorder cadence, both
-    venue books must advance, and widening at the confirmation boundary
-    restarts the clock.
+    venue books must advance, and the entry spread cannot widen. Only
+    the experimental variants require a cheaper unwind at the same size.
     """
+    minimum_gap = None
     initial = None
     previous = None
     for observed in rows:
@@ -809,6 +818,18 @@ def confirmed_entry(rows, confirmation_ms, max_observation_gap_ms=250):
         if not all(isinstance(value, (int, float)) for value in timestamps):
             initial = previous = None
             continue
+        if require_convergence:
+            gap, tick = observed.get("exit_gap"), observed.get("min_tick")
+            if (not finite_positive(tick) or not finite_positive(observed.get("quantity"))
+                    or not isinstance(gap, (int, float)) or not math.isfinite(gap)):
+                initial = previous = None
+                continue
+            if (initial is None or observed["quantity"] != initial["quantity"]
+                    or tick != initial["min_tick"]):
+                initial = None
+                minimum_gap = gap
+            else:
+                minimum_gap = min(minimum_gap, gap)
         discontinuous = (
             previous is not None
             and (
@@ -832,8 +853,14 @@ def confirmed_entry(rows, confirmation_ms, max_observation_gap_ms=250):
             confirmation_due
             and observed["gross_pct"] > initial["gross_pct"] + 0.000001
         )
-        if initial is None or discontinuous or regressed or widened_at_confirmation:
+        failed_reversal = False
+        if require_convergence and confirmation_due:
+            epsilon = tick * 1e-6
+            failed_reversal = (initial["exit_gap"] - gap < tick - epsilon
+                               or gap - minimum_gap > tick + epsilon)
+        if initial is None or discontinuous or regressed or widened_at_confirmation or failed_reversal:
             initial = observed
+            minimum_gap = observed.get("exit_gap")
         elif (
             confirmation_due
             and observed["book_a_updated_ms"] > initial["book_a_updated_ms"]

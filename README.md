@@ -50,6 +50,8 @@ Trade states are `ENTRY → OPEN → CLOSING → CLOSED`; `RECONCILING` means an
 
 Net PnL is actual price PnL minus actual fees and funding. `VERIFIED` means evidence was reconciled; pending or legacy rows must not be reported as exact results. Wallet-balance changes are not trading PnL.
 
+Binance order polling reads fill status and quantity without waiting for fee history. Position management reserves fees until post-close settlement retrieves and reconciles exchange fills. The engine saves the reduce-only orders for a close and their `SEND_STARTED` events in one transaction before parallel dispatch. The event detail includes the exit decision for subsequent analysis. A fresh synchronized depth quote can price the exit even if the discovery ticker is stale.
+
 For funding captures, each leg has its own settlement time. The reconciler bounds exposure from the order journal, including partial fills. A close confirmed before the relevant settlement needs no scheduled payment. For old plans with only the later time, both legs are known to have closed early if confirmed more than 60 seconds before it. If a leg may have crossed a settlement, missing evidence keeps the trade pending. The 90-second allowance covers ledger publication delays only. A successful fee refresh moves the trade from `FEES_PENDING` to `FUNDING_PENDING` until settlement succeeds.
 
 ## Configuration and operation
@@ -101,6 +103,10 @@ The shadow writer trims expired rows in each transaction. It accepts up to 12 qu
 The shadow sampler reserves up to four of the existing 20 recording slots for tracking subsequent quotes. An `outcome_followup` record contains the venue and pair identifiers and the current books. It can value an existing simulated position and cannot start another one. Neither a retained pair nor a recorded quote requests market data or initiates a trade. A gap longer than 750 ms leaves the nomination outcome unresolved.
 
 The `ema_next` and `tight_next` paper variants use a 0.50% minimum spread, 0.10 percentage point EMA deviation and per-leg limit movement capped at 0.05% and 0.025% respectively. Each venue must supply a new receipt and exchange update within 250 ms. The model tests each limit against that venue’s first new recorded quote. A one-sided opportunity is recorded as incomplete because its unwind cost is unknown. These models never update live settings. Changing the engine build or profile resets the research counters while preserving live results.
+
+Each cap has two independent comparison variants. The `_converging` variant requires improvement of at least one tick in the cost of closing the same quantity over the confirmation window. The `_recent` variant checks whether the proposed entry would have reached the net target against two earlier synchronized books at full size. It samples up to five levels every two seconds across up to 48 pairs, ignores the last five seconds and limits the lookback to the shorter of the holding window and ten minutes. Missing history cannot confirm an entry.
+
+For any positive simulated exit, the observer checks both closing limits against the first new venue quotes within 250 ms. Missing updates, a missed limit or a one-sided exit leave the outcome incomplete. Even a passed check is a paper estimate with no guarantee of fills. The desktop report separates verified costs and actual PnL from these comparisons and from exit signal estimates.
 
 ### Clearing history
 
