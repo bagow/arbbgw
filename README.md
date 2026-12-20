@@ -152,6 +152,8 @@ This offline experiment evaluates both directions, including negative opening sp
 
 Only discovery rows can start a signal. A candidate needs a median return that covers the take-profit target with a floor of 0.05%. Confirmation takes at least 500 ms and requires an improvement in the price of closing the hedge. The entry and any positive exit must fit their limits on both next quotes within 250 ms. Losses are estimates at the observed worst closing prices. Missing observations can leave outcomes unresolved. The archive covers selected routes, so missing symbols and gaps limit the conclusions.
 
+The `movement` counts split historical estimates into no spread improvement, improvements consumed by fees, and improvements above fees. For each direction `matched_move_pct` and `matched_fees_pct` describe the same middle quote or pair of quotes ranked by closing cost. Their difference gives `median_net_pct`. The opening spread alone is `gross_pct`. These counts can include repeated observations of a single opportunity.
+
 Use `--build <full-sha>` to select an engine build. By default the replay requires fresh fee records and known settlement schedules. The optional `--estimated-fees 0.0005 0.0006` substitutes example Binance and KuCoin taker rates. `--allow-unknown-funding` approximates missing schedules using the next hourly boundary and preserves known blackouts. The output separates historical estimates, signals and simulated outcomes. This script has no access to the order path.
 
 ### Continuous read-only evaluation

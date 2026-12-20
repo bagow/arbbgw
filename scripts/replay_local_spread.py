@@ -15,7 +15,6 @@ from functools import lru_cache
 import json
 import math
 from pathlib import Path
-from statistics import median
 
 import arb_watch as watch
 import replay_opportunities as replay
@@ -140,11 +139,13 @@ def opposite_cost(raw, short, size, short_fee, long_fee):
     buy = replay.quote(a["asks"], size, True)
     sell = replay.quote(b["bids"], size, False)
     if buy and sell:
-        return buy["worst"] * (1 + short_fee) - sell["worst"] * (1 - long_fee)
+        close_short, close_long = buy["worst"], sell["worst"]
+        cost = close_short * (1 + short_fee) - close_long * (1 - long_fee)
+        return cost, close_short - close_long, close_short * short_fee + close_long * long_fee
     return None
 
 
-def historical_net(history, entry):
+def historical_return(history, entry):
     """Median net if this fixed size could exit at past opposing prices."""
     now = entry["recorded_ms"]
     sell, buy = "ab" if entry["is_a_higher"] else "ba"
@@ -164,13 +165,24 @@ def historical_net(history, entry):
             costs.append(cost)
     if len(costs) < MIN_POINTS or latest - earliest < MIN_SPAN_MS:
         return None
-    proceeds = entry["entry_" + sell] * (1 - fs) - entry["entry_" + buy] * (1 + fl)
-    return 100 * (proceeds - median(costs)) / max(entry["entry_a"], entry["entry_b"])
+    # Select the middle observation(s) by all-in closing cost. Sorting each
+    # component separately would attribute fees from an unrelated exit.
+    costs.sort(key=lambda quote: quote[0])
+    n = len(costs)
+    left, right = costs[(n - 1) // 2], costs[n // 2]
+    closing, gap, fees = ((a + b) / 2 for a, b in zip(left, right))
+    short_price, long_price = entry["entry_" + sell], entry["entry_" + buy]
+    proceeds = short_price * (1 - fs) - long_price * (1 + fl)
+    base = max(short_price, long_price)
+    return dict(median_net_pct=100 * (proceeds - closing) / base,
+                matched_move_pct=100 * (short_price - long_price - gap) / base,
+                matched_fees_pct=100 * (short_price * fs + long_price * fl + fees) / base,
+                history_points=n)
 
 
 def replay_rows(rows, config, *, allow_unknown_funding=False, build=None):
     forward = watch.Forward()
-    counts, decisions = Counter(), Counter()
+    counts, decisions, movement = Counter(), Counter(), Counter()
     seen, observed, best = {}, {}, {}
     session = None
     for row in rows:
@@ -235,14 +247,21 @@ def replay_rows(rows, config, *, allow_unknown_funding=False, build=None):
             view = directional_row(row, short)
             event, reason = (None, problem) if problem else price(view, config)
             if event:
-                net = historical_net(forward.history, event)
-                if net is None:
+                estimate = historical_return(forward.history, event)
+                if estimate is None:
                     reason, event = "history", None
                 else:
+                    net = estimate["median_net_pct"]
+                    if estimate["matched_move_pct"] <= 1e-10:
+                        movement["no_narrowing"] += 1
+                    elif net <= 1e-10:
+                        movement["within_fees"] += 1
+                    else:
+                        movement["above_fees"] += 1
                     direction = event["route"][3]
                     if direction not in best or net > best[direction]["median_net_pct"]:
                         best[direction] = dict(pair=pair, recorded_ms=now, quantity=event["quantity"],
-                                               gross_pct=event["gross_pct"], median_net_pct=net,
+                                               gross_pct=event["gross_pct"], **estimate,
                                                estimated_metadata=estimated)
                     if net < max(0.05, config["take_profit_percent"]):
                         reason, event = "median_net", None
@@ -253,7 +272,7 @@ def replay_rows(rows, config, *, allow_unknown_funding=False, build=None):
             forward.consider(LANE, view, event, config)
     forward.interrupt(forward.last, "END_OF_ARCHIVE")
     return dict(mode="offline_paper", build=build, snapshots=dict(counts), directions=dict(decisions),
-                best_by_direction=best, estimated_fees=config["fee_overrides"],
+                movement=dict(movement), best_by_direction=best, estimated_fees=config["fee_overrides"],
                 allow_unknown_funding=allow_unknown_funding, paper=forward.totals.get(LANE, {}),
                 recent_paper=forward.closed)
 

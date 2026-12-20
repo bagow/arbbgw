@@ -68,6 +68,38 @@ class LocalSpreadTests(unittest.TestCase):
             self.assertFalse(entry["estimated_metadata"])
             self.assertEqual(self.profile["min_entry_spread"], 1)
 
+    def test_distinguishes_spread_costs_from_unfavorable_movement(self):
+        for reverse in (False, True):
+            report = self.replay(past() + [sample(100_000, 100.15, reverse=reverse)])
+            self.assertEqual(report["movement"], {"within_fees": 1, "no_narrowing": 1})
+            direction = "kucoin>binance" if reverse else "binance>kucoin"
+            best = report["best_by_direction"][direction]
+            self.assertEqual(best["history_points"], 18)
+            self.assertAlmostEqual(best["matched_move_pct"], 100 * .13 / 100.15)
+            fs, fl = (.0006, .0005) if reverse else (.0005, .0006)
+            self.assertAlmostEqual(best["matched_fees_pct"], 100 * (200.16 * fs + 200.01 * fl) / 100.15)
+            self.assertAlmostEqual(best["matched_move_pct"] - best["matched_fees_pct"],
+                                   best["median_net_pct"])
+            self.assertFalse(report["paper"])
+
+    def test_same_history_rows_price_the_median_and_its_fee_components(self):
+        # The expensive underlying raises fees despite a lower raw gap.
+        rows = past()
+        for i, row in enumerate(rows):
+            bid, gap = (100., .2) if i < 9 else (200., .15) if i == 9 else (100., .23)
+            row["book_a"].update(asks=[[bid + gap, 2]], bids=[[bid + gap - .01, 2]])
+            row["book_b"].update(bids=[[bid, 2]], asks=[[bid + .01, 2]])
+        # 18 usable prices, costs for gaps .2 and .23 precede the .15 price.
+        report = self.replay(rows + [sample(100_000, 100.8)])
+        best = report["best_by_direction"]["binance>kucoin"]
+        self.assertAlmostEqual(best["matched_move_pct"], 100 * (.79 - .215) / 100.8)
+        self.assertAlmostEqual(best["matched_fees_pct"], 100 * (201.015 * .0005 + 200.01 * .0006) / 100.8)
+        self.assertEqual(report["movement"]["above_fees"], 1)
+        # With 17 prices the ninth by total cost now has a .23 gap.
+        odd = self.replay(rows[1:] + [sample(100_000, 100.8)])["best_by_direction"]["binance>kucoin"]
+        self.assertEqual(odd["history_points"], 17)
+        self.assertAlmostEqual(odd["matched_move_pct"], 100 * (.79 - .23) / 100.8)
+
     def test_local_reversal_may_start_with_a_negative_raw_spread(self):
         report = self.replay(past(99.0) + [sample(100_000, 99.9)])
         lead = report["best_by_direction"]["binance>kucoin"]
