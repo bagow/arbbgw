@@ -170,7 +170,7 @@ pub struct SpreadPayload {
 ///   9=max_active_trades  10=commission_rate  11=slippage_percent
 ///   12=funding_rate_8h  13=min_volume_millions  14=collector_interval_secs
 ///   15=pending_commands  …  19=disabled_exchanges
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TradingSettings {
     pub id: String,
@@ -300,7 +300,7 @@ impl TradingSettings {
 
 /// Global engine parameters — previously hardcoded across spreads.rs and real.rs.
 /// Stored in `technical_settings` table (key-value) and loaded by core-node on startup.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TechnicalSettings {
     // ── Spread computation (spreads.rs) ──
     pub spread_threshold: f64,

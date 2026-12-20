@@ -59,7 +59,21 @@ struct EntryConfirmation {
     last_buy_book_ms: i64,
 }
 
-static ENTRY_CONFIRMATIONS: OnceLock<DashMap<String, EntryConfirmation>> = OnceLock::new();
+// The same profile ID can acquire stricter admission rules during a live
+// settings reload. Observations from the old rules cannot count toward it.
+struct PendingConfirmation {
+    state: EntryConfirmation,
+    profile: TradingSettings,
+    technical: TechnicalSettings,
+}
+
+impl PendingConfirmation {
+    fn matching(&self, profile: &TradingSettings, technical: &TechnicalSettings) -> Option<EntryConfirmation> {
+        (&self.profile == profile && &self.technical == technical).then_some(self.state)
+    }
+}
+
+static ENTRY_CONFIRMATIONS: OnceLock<DashMap<String, PendingConfirmation>> = OnceLock::new();
 
 fn advance_entry_confirmation(
     previous: Option<EntryConfirmation>,
@@ -343,7 +357,13 @@ pub(super) fn priced_books(
     priced_books_from(
         |key| ctx.l2_books.get(key),
         key_a, key_b, is_a_higher, quantity, now, reserve_usd,
-    )
+    ).map(|(books, sell, buy, _)| (books, sell, buy))
+}
+
+// Both exchange and receipt clocks already passed the upper bound on
+// future timestamps. At a later time only the oldest can expire first.
+fn observation_is_current(started: i64, observed: i64, oldest: i64) -> bool {
+    observed >= started && local_timestamp_is_fresh(observed, oldest, 750)
 }
 
 fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
@@ -354,7 +374,7 @@ fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
     quantity: f64,
     now: i64,
     reserve_usd: Option<f64>,
-) -> Option<(EntryBooks, i64, i64)> {
+) -> Option<(EntryBooks, i64, i64, i64)> {
     let generation = |book: &crate::state::L2Snapshot| {
         (book.updated_ms, book.received_ms, book.kucoin_pro, book.kucoin_pro_sequence)
     };
@@ -396,7 +416,7 @@ fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
                 entry_a, entry_b, exit_a, exit_b, is_a_higher, quantity,
                 close_cross_cost_pct: super::scanner_common::close_cross_cost_pct(top_a, top_b),
             },
-            sell, buy,
+            sell, buy, update_a.min(update_b).min(time_a).min(time_b),
         ));
     }
     None
@@ -502,6 +522,8 @@ pub fn generate_signals(
     let mut structural_rejections = 0u64;
     let mut lot_grid_rejections = 0u64;
     let mut depth_rejections = 0u64;
+    let mut expired_during_scan = 0u64;
+    let mut confirmation_rule_resets = 0u64;
     let mut l2_budget_rejections = 0u64;
     let mut funding_basis_rejections = 0u64;
     let mut funding_unwind_rejections = 0u64;
@@ -867,15 +889,23 @@ pub fn generate_signals(
                 profile.trade_volume,
                 profile.min_depth_percent,
             );
-            let Some((books, sell_ms, buy_ms)) =
-                priced_books(e_ctx, &key_a, &key_b, is_a_higher, phys_qty, now, reserve_usd)
-            else {
+            let Some((books, sell_ms, buy_ms, oldest_ms)) = priced_books_from(
+                |key| e_ctx.l2_books.get(key),
+                &key_a, &key_b, is_a_higher, phys_qty, now, reserve_usd,
+            ) else {
                 depth_rejections += 1;
                 if let Some(p) = &diag_prefix {
                     tracing::info!("{} -> no executable L2 quote covering lot and reserve", p);
                 }
                 continue;
             };
+            // Pricing later routes can straddle the 750 ms boundary. Check
+            // the four timestamps from the exact generations just priced.
+            let observed_ms = now_ms();
+            if !observation_is_current(now, observed_ms, oldest_ms) {
+                expired_during_scan += 1;
+                continue;
+            }
             let (entry_a, entry_b) = (books.entry_a.vwap, books.entry_b.vwap);
             let executable_spread = books.spread_at(entry_a, entry_b);
             let break_even_pct = costs_at(executable_spread);
@@ -982,8 +1012,8 @@ pub fn generate_signals(
 
             // An untradable symbol must not displace a confirmed signal
             // in the managed execution queue, even if its spread is larger.
-            if !spec_a.permits(now, phys_qty, entry_a, mult_a, tick_a)
-                || !spec_b.permits(now, phys_qty, entry_b, mult_b, tick_b)
+            if !spec_a.permits(observed_ms, phys_qty, entry_a, mult_a, tick_a)
+                || !spec_b.permits(observed_ms, phys_qty, entry_b, mult_b, tick_b)
             {
                 specification_rejections += 1;
                 continue;
@@ -1023,7 +1053,7 @@ pub fn generate_signals(
             let edge = net_edge(
                 funding_capture, execution_budget, executable_spread, structural_reserve, break_even_pct,
             );
-            ranked.push((edge, sell_ms, buy_ms, TradeSignal {
+            ranked.push((edge, observed_ms, sell_ms, buy_ms, profile, TradeSignal {
                 profile_id: profile.id.clone(),
                 pair: row.pair.clone(),
                 exchange_a: row.exchange_a.clone(),
@@ -1069,12 +1099,18 @@ pub fn generate_signals(
     // Confirm each admissible direction independently. Alternating ranks
     // must not continually reset both clocks on a multi-venue pair.
     let mut signals = Vec::new();
-    for (_, sell_book_ms, buy_book_ms, signal) in ranked {
+    for (_, observed_ms, sell_book_ms, buy_book_ms, profile, signal) in ranked {
         let route_key = confirmation_route(&signal);
         if !observed_confirmation_keys.insert(route_key.clone()) {
             continue;
         }
-        let previous = confirmations.get(&route_key).map(|state| *state);
+        let previous = confirmations.get(&route_key).and_then(|pending| {
+            let state = pending.matching(profile, ts);
+            if state.is_none() {
+                confirmation_rule_resets += 1;
+            }
+            state
+        });
         let confirmation_value = if signal.funding_capture {
             // Cross-venue basis is deliberately absent from funding-capture
             // economics. Require both books to advance for 500 ms; the final
@@ -1085,7 +1121,7 @@ pub fn generate_signals(
         };
         let (next, ready) = advance_entry_confirmation(
             previous,
-            now,
+            observed_ms,
             confirmation_value,
             sell_book_ms,
             buy_book_ms,
@@ -1107,12 +1143,16 @@ pub fn generate_signals(
                     signal.exchange_b,
                     signal.spread,
                     signal.break_even_pct,
-                    now.saturating_sub(next.first_seen_ms),
+                    observed_ms.saturating_sub(next.first_seen_ms),
                 );
             }
             signals.push(signal);
         } else {
-            confirmations.insert(route_key, next);
+            confirmations.insert(route_key, PendingConfirmation {
+                state: next,
+                profile: profile.clone(),
+                technical: ts.clone(),
+            });
             signals_awaiting_confirmation += 1;
         }
     }
@@ -1151,6 +1191,8 @@ pub fn generate_signals(
         ("structural_rejections", structural_rejections),
         ("lot_grid_rejections", lot_grid_rejections),
         ("depth_rejections", depth_rejections),
+        ("expired_during_scan", expired_during_scan),
+        ("confirmation_rule_resets", confirmation_rule_resets),
         ("l2_budget_rejections", l2_budget_rejections),
         ("ema_budget_rejections", ema_budget_rejections),
         ("funding_basis_rejections", funding_basis_rejections),
@@ -1175,6 +1217,8 @@ pub fn generate_signals(
         ("structural_rejections", structural_rejections),
         ("lot_grid_rejections", lot_grid_rejections),
         ("depth_rejections", depth_rejections),
+        ("expired_during_scan", expired_during_scan),
+        ("confirmation_rule_resets", confirmation_rule_resets),
         ("l2_budget_rejections", l2_budget_rejections),
         ("ema_budget_rejections", ema_budget_rejections),
         ("funding_basis_rejections", funding_basis_rejections),
@@ -1487,6 +1531,60 @@ mod l2_gate_tests {
     }
 
     #[test]
+    fn slow_pricing_rechecks_the_oldest_of_all_four_clocks() {
+        let ctx = EngineContext::default();
+        for expired in 0..4 {
+            let mut clocks = [9_700; 4];
+            clocks[expired] = 9_500;
+            ctx.l2_books.insert("a".into(), L2Snapshot {
+                received_ms: clocks[1],
+                ..book(clocks[0])
+            });
+            ctx.l2_books.insert("b".into(), L2Snapshot {
+                received_ms: clocks[3],
+                ..book(clocks[2])
+            });
+            let (_, _, _, oldest) = priced_books_from(
+                |key| ctx.l2_books.get(key), "a", "b", true, 1.0, 10_250, None,
+            ).unwrap();
+            assert!(observation_is_current(10_250, 10_250, oldest));
+            assert!(!observation_is_current(10_250, 10_252, oldest));
+            assert!(!observation_is_current(10_250, 10_249, oldest));
+        }
+    }
+
+    #[test]
+    fn reloading_equal_rules_keeps_the_window_but_stricter_depth_restarts_it() {
+        let mut profile = TradingSettings::default();
+        profile.trade_volume = 6.0;
+        profile.min_depth_percent = 100.0;
+        let mut technical = TechnicalSettings::default();
+        let (initial, _) = advance_entry_confirmation(None, 1_000, 1.6, 990, 995, 120.0);
+        let (state, _) =
+            advance_entry_confirmation(Some(initial), 1_250, 1.6, 1_240, 1_245, 120.0);
+        let prior = PendingConfirmation {
+            state,
+            profile: profile.clone(),
+            technical: technical.clone(),
+        };
+        let observed = prior.matching(&profile, &technical);
+        assert!(advance_entry_confirmation(observed, 1_500, 1.6, 1_490, 1_495, 120.0).1);
+
+        profile.min_depth_percent = 500.0;
+        let observed = prior.matching(&profile, &technical);
+        let (reset, ready) =
+            advance_entry_confirmation(observed, 1_500, 1.6, 1_490, 1_495, 120.0);
+        assert!(!ready);
+        assert_eq!(reset.first_seen_ms, 1_500);
+        let (middle, _) =
+            advance_entry_confirmation(Some(reset), 1_750, 1.6, 1_740, 1_745, 120.0);
+        assert!(advance_entry_confirmation(Some(middle), 2_000, 1.6, 1_990, 1_995, 120.0).1);
+
+        technical.vol_tolerance_pct += 1.0;
+        assert!(prior.matching(&prior.profile, &technical).is_none());
+    }
+
+    #[test]
     fn entry_confirmation_is_non_blocking_and_requires_both_books_to_advance() {
         let (initial, ready) = advance_entry_confirmation(None, 1_000, 1.0, 990, 995, 1.0);
         assert!(!ready);
@@ -1741,8 +1839,9 @@ mod l2_gate_tests {
             }
             books.get(key)
         };
-        let (quotes, sell, buy) =
+        let (quotes, sell, buy, oldest) =
             priced_books_from(read, a, b, true, 1.0, 10_000, Some(30.0)).unwrap();
+        assert_eq!(oldest, 9_901);
         assert_eq!(reads_b, 2);
         assert_eq!((sell, buy), (9_901, 9_903));
         assert_eq!((quotes.entry_a.vwap, quotes.entry_b.vwap), (99.0, 102.0));
@@ -1776,7 +1875,7 @@ mod l2_gate_tests {
             let result = priced_books_from(read, a, b, false, 1.0, 10_000, None);
             assert_eq!(reads_b, 2);
             if changes == 1 {
-                let (quotes, sell, buy) = result.unwrap();
+                let (quotes, sell, buy, _) = result.unwrap();
                 assert_eq!((sell, buy), (9_950, 9_900));
                 assert_eq!(quotes.entry_a.vwap, 102.0);
             } else {

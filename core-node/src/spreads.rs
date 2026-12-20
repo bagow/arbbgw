@@ -948,6 +948,15 @@ fn warmup_ema_from_premiums(
     warmup_with_diagnostics(history, ts, &mut HistoryRejections::default())
 }
 
+/// A verified route can age out while wide or missing quotes keep the live
+/// scanner from touching it. A retry must not invalidate an in-flight update.
+pub(crate) fn history_is_current(key: &str, now: f64) -> bool {
+    STRUCTURAL_EMA.get().and_then(|entries| entries.get(key)).is_some_and(|entry| {
+        now - entry.last_ts <= MAX_HISTORY_GAP_SECS
+            && HISTORICALLY_VERIFIED_KEYS.get().is_some_and(|keys| keys.contains(key))
+    })
+}
+
 /// Pre-seed the STRUCTURAL_EMA from historical canonical premiums.
 /// Tuple: (timestamp_secs, premium_12, premium_21, pair, ex1_canonical, ex2_canonical)
 /// A verified baseline can remain too young to pass the directional time gate.
@@ -982,7 +991,7 @@ pub(crate) fn warmup_with_diagnostics(
         rejected.unmatched += 1;
     }
     for (key, mut rows) in grouped {
-        if historically_verified.contains(&key) {
+        if history_is_current(&key, now) {
             rejected.already_loaded += 1;
             continue;
         }
@@ -1020,7 +1029,8 @@ pub(crate) fn warmup_with_diagnostics(
 
         let mut slot = ema_map.entry(key.clone()).or_insert_with(|| historical.restart(&key));
         // The live feed may have restarted while this history was processed.
-        if historically_verified.contains(&key) {
+        let expired = now - slot.last_ts > MAX_HISTORY_GAP_SECS;
+        if !expired && historically_verified.contains(&key) {
             rejected.already_loaded += 1;
             continue;
         }
@@ -1032,7 +1042,7 @@ pub(crate) fn warmup_with_diagnostics(
         // verified ticks. Keep the longer coverage only when the live
         // observations independently span the entire required window.
         // merge_live retains the latest veto from either source per side.
-        if slot.observed_since < historical.observed_since && verified.contains(&key) {
+        if !expired && slot.observed_since < historical.observed_since && verified.contains(&key) {
             if let Some(start) = FIRST_SEEN
                 .get()
                 .and_then(|seen| seen.get(&key))
@@ -1041,7 +1051,14 @@ pub(crate) fn warmup_with_diagnostics(
                 historical.observed_since = historical.observed_since.min(start);
             }
         }
-        if !historical.merge_live(*slot, ts.ema_tau_secs) {
+        if expired {
+            // Same boundary as a live restart. Only directional vetoes
+            // survive the gap. The replacement passed every candle check.
+            historical = historical.after_gap(*slot);
+            if let Some(seen) = FIRST_SEEN.get() {
+                seen.remove(&key);
+            }
+        } else if !historical.merge_live(*slot, ts.ema_tau_secs) {
             rejected.live_gap += 1;
             continue;
         }
@@ -1605,6 +1622,44 @@ mod quality_tests {
         assert_eq!(warmup_ema_from_premiums(&history, &ts), 1);
         let rows = compute_spreads(&prices, 0.0, &ts, &EngineContext::default());
         assert!(rows[0].structural_verified && rows[0].has_structural_spread);
+    }
+
+    #[test]
+    fn background_history_replaces_only_expired_evidence_and_keeps_vetoes() {
+        let pair = "TESTEXPIREDRETRYUSDT";
+        let key = format!("{pair}|binance|kucoin");
+        let ts = TechnicalSettings::default();
+        let history = positive_history(pair, 96);
+        let end = history.last().unwrap().0;
+        let stale = end - MAX_HISTORY_GAP_SECS - 1.0;
+        assert_eq!(warmup_ema_from_premiums(&history, &ts), 1);
+        let map = STRUCTURAL_EMA.get().unwrap();
+        {
+            let mut slot = map.get_mut(&key).unwrap();
+            *slot = EmaEntry::new(stale, -0.5, 0.5);
+            slot.pending = None;
+        }
+        let seen = FIRST_SEEN.get_or_init(DashMap::new);
+        seen.insert(key.clone(), ObservationQuality { first: stale, last: stale, count: 1 });
+        assert!(!history_is_current(&key, end));
+        assert_eq!(warmup_ema_from_premiums(&history[..70], &ts), 0);
+        assert_eq!(map.get(&key).unwrap().last_ts, stale);
+        assert!(seen.contains_key(&key));
+
+        assert_eq!(warmup_ema_from_premiums(&history, &ts), 1);
+        let refreshed = *map.get(&key).unwrap();
+        assert_eq!(refreshed.last_ts, end);
+        assert!(refreshed.premium_12.ema > 0.0);
+        assert_eq!(refreshed.premium_12.last_nonpositive, Some(stale));
+        assert_eq!(refreshed.premium_21.last_nonpositive, Some(end));
+        assert!(!refreshed.premium_12.persistent(refreshed.observed_since, end));
+        assert!(!seen.contains_key(&key));
+        // A second response queued while the entry was stale must not
+        // overwrite the now-fresh history, even with conflicting prices.
+        let mut delayed = history;
+        delayed.last_mut().unwrap().1 = -1.0;
+        assert_eq!(warmup_ema_from_premiums(&delayed, &ts), 0);
+        assert_eq!(map.get(&key).unwrap().premium_12.last_nonpositive, Some(stale));
     }
 
     #[test]
