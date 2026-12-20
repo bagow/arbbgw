@@ -193,6 +193,43 @@ fn retain_diagnostic(
     true
 }
 
+/// An OPEN position can leave the entry ranking at any time. Use only a
+/// spare diagnostic request for its missing or expired book. The supervisor
+/// never waits for this fetch and keeps its existing stop fallback.
+fn refresh_owned_book(
+    owned: &[state::OwnedBook],
+    venue: &str,
+    cursor: &mut usize,
+    ctx: &state::EngineContext,
+    now: i64,
+    mut schedule: impl FnMut(&str, f64) -> bool,
+) -> bool {
+    use engine::utils::local_timestamp_is_fresh;
+    for offset in 0..owned.len() {
+        let index = (*cursor + offset) % owned.len();
+        let leg = &owned[index];
+        let Some((exchange, pair)) = leg.key.split_once(':') else { continue };
+        if exchange != venue || pair.is_empty() {
+            continue;
+        }
+        let Some(grid) = leg.open_grid else { continue };
+        if ctx.l2_books.get(&leg.key).is_some_and(|book| {
+            local_timestamp_is_fresh(now, book.updated_ms, 750)
+                && local_timestamp_is_fresh(now, book.received_ms, 750)
+        }) {
+            continue;
+        }
+        let Some((_, step, tick)) = engine::specification::current_grid(ctx, &leg.key, now)
+            else { continue };
+        if (step, tick) == grid && schedule(pair, step) {
+            // Only a successful reservation advances this venue's queue.
+            *cursor = (index + 1) % owned.len();
+            return true;
+        }
+    }
+    false
+}
+
 // Both spread directions use the same two public books. A live nomination
 // also appears in the retained map and must consume only one refresh slot.
 fn schedule_diagnostic_books<'a>(
@@ -1425,6 +1462,7 @@ async fn main() -> Result<()> {
             let mut last_run = std::time::Instant::now();
             let mut probes = engine::funding_guard::ScheduleProbes::default();
             let mut shadow_recorder = engine::shadow::Recorder::default();
+            let mut owned_cursors = [0usize; 2];
             loop {
                 signal.notified().await;
                 let elapsed = last_run.elapsed();
@@ -1448,6 +1486,7 @@ async fn main() -> Result<()> {
                 let deadlines = Arc::clone(&*loss_deadlines.borrow());
                 let t_probes = &mut probes;
                 let t_shadow_recorder = &mut shadow_recorder;
+                let [binance_cursor, kucoin_cursor] = &mut owned_cursors;
 
                 let tick_result = std::panic::AssertUnwindSafe(async move {
                     let cycle_started = std::time::Instant::now();
@@ -1602,8 +1641,9 @@ async fn main() -> Result<()> {
 
                     // ── UPDATE L2 WANTED SET (demand-driven subscriptions) ──
                     let (diagnostic_l2_pairs, public_l2_warm_pairs, ranked_rows, tick_cost_rows, crossed_rows) = {
+                        let owned = t_e_ctx.owned_l2_wanted.read().await.clone();
                         let mut wanted: std::collections::HashSet<String> =
-                            t_e_ctx.owned_l2_wanted.read().await.iter().cloned().collect();
+                            owned.iter().map(|leg| leg.key.clone()).collect();
                         // Outcome capture owns these public subscriptions until
                         // its fixed deadline, independently of later L1 rank.
                         for nomination in t_e_ctx.diagnostic_l2_rows.iter() {
@@ -1942,6 +1982,34 @@ async fn main() -> Result<()> {
                                     && !profile.disabled_exchanges.contains(&row.exchange_b)) {
                                     schedule_diagnostic_books(&mut diagnostic_books, row);
                                 }
+                            }
+                        }
+                        // Use the ordinary rate limiter, retry delay and
+                        // in-flight limits. Never reserve a second request.
+                        if !owned.is_empty() {
+                            use engine::managed::DepthPurpose::Diagnostic;
+                            let now = engine::utils::now_ms();
+                            if !binance_depth_prewarm_scheduled && refresh_owned_book(
+                                &owned, "binance", binance_cursor, &t_e_ctx, now,
+                                |pair, _| engine::managed::prewarm_binance_execution_book(
+                                    pair, Diagnostic, t_prices.clone(), t_signal.clone(),
+                                    t_http.clone(), t_e_ctx.clone(),
+                                ),
+                            ) {
+                                binance_depth_prewarm_scheduled = true;
+                                *t_e_ctx.scanner_status.entry("binance_depth_owned_scheduled_total".into())
+                                    .or_insert(0) += 1;
+                            }
+                            if !kucoin_depth_prewarm_scheduled && refresh_owned_book(
+                                &owned, "kucoin", kucoin_cursor, &t_e_ctx, now,
+                                |pair, multiplier| engine::managed::prewarm_kucoin_execution_book(
+                                    pair, Diagnostic, multiplier, t_prices.clone(), t_signal.clone(),
+                                    t_http.clone(), t_e_ctx.clone(),
+                                ),
+                            ) {
+                                kucoin_depth_prewarm_scheduled = true;
+                                *t_e_ctx.scanner_status.entry("kucoin_depth_owned_scheduled_total".into())
+                                    .or_insert(0) += 1;
                             }
                         }
                         for row in diagnostic_books {
@@ -2935,6 +3003,49 @@ mod diagnostic_l2_tests {
         wanted.insert("kucoin:MOVRUSDT".into());
         refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[], &[], 1999);
         assert!(wanted.contains("binance:MOVRUSDT") && wanted.contains("kucoin:MOVRUSDT"));
+    }
+
+    #[test]
+    fn owned_refresh_rotates_expired_open_books_with_matching_units_only() {
+        let ctx = state::EngineContext::default();
+        let open = |key: &str| {
+            ctx.tick_sizes.insert(key.into(), 0.0001);
+            ctx.multipliers.insert(key.into(), 10.0);
+            ctx.specifications.insert(key.into(), engine::specification::Specification {
+                fetched_ms: 1_000, quantity_step: 10.0, price_tick: 0.0001,
+                min_quantity: 10.0, max_quantity: 1_000_000.0, min_notional: 0.0,
+            });
+            state::OwnedBook { key: key.into(), open_grid: Some((10.0, 0.0001)) }
+        };
+        let mut owned = [
+            open("binance:A"), open("kucoin:B"), open("kucoin:C"),
+            open("kucoin:D"), open("kucoin:E"), open("kucoin:F"),
+        ];
+        owned[1].open_grid = None; // Opening or closing: mandatory stream only.
+        owned[2].open_grid = Some((1.0, 0.0001));
+        owned[3].open_grid = Some((10.0, 0.001));
+        let mut cursor = 0;
+        let mut next = |legs: &[state::OwnedBook], now, busy: &str| {
+            let mut chosen = None;
+            let reserved = refresh_owned_book(legs, "kucoin", &mut cursor, &ctx, now, |pair, step| {
+                assert_eq!(step, 10.0);
+                if pair == busy { return false; }
+                assert!(chosen.replace(pair.to_string()).is_none());
+                true
+            });
+            assert_eq!(reserved, chosen.is_some());
+            chosen
+        };
+        assert_eq!(next(&owned, 10_000, "").as_deref(), Some("E"));
+        assert_eq!(next(&owned, 10_001, "").as_deref(), Some("F"));
+        assert_eq!(next(&owned, 10_002, "E").as_deref(), Some("F"));
+        ctx.l2_books.insert("kucoin:E".into(), state::L2Snapshot {
+            updated_ms: 9_750, received_ms: 9_820, kucoin_pro: true, ..Default::default()
+        });
+        assert_eq!(next(&owned[..5], 10_500, ""), None);
+        assert_eq!(next(&owned[..5], 10_501, "").as_deref(), Some("E"));
+        assert_eq!(next(&[], 10_501, ""), None);
+        assert_eq!(next(&owned, 601_001, ""), None);
     }
 
     #[test]

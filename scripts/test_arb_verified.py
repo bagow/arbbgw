@@ -224,6 +224,35 @@ class VerifiedTest(unittest.TestCase):
         self.db.execute("UPDATE execution_events SET detail='broken'")
         self.assertEqual(self.report(), baseline)
 
+    def test_exit_book_rejections_only_publish_known_positive_counters(self):
+        self.add_trade()
+        self.db.execute("CREATE TABLE execution_events(id INTEGER PRIMARY KEY, trade_id,event,at_ms,detail)")
+        self.db.execute("INSERT INTO execution_events VALUES(NULL,2050,'SEND_STARTED',2510,NULL)")
+
+        def read(marks):
+            detail = json.dumps(dict(source="L1", exit_marks=marks))
+            self.db.execute("UPDATE execution_events SET detail=?", (detail,))
+            return self.report()
+
+        marks = dict(l2_polls=5, l1_polls=10, missing_polls=2, partial=False)
+        legacy = read(marks)
+        valid = dict.fromkeys(("missing_a", "missing_b", "exchange_age_a", "exchange_age_b",
+                               "receipt_age_a", "receipt_age_b", "invalid_a", "invalid_b",
+                               "depth_a", "depth_b", "changed", "skew"), 1)
+        for supplied, expected in [
+                (dict(valid, PRIVATE_REASON=10), valid),
+                (dict(missing_a=True, missing_b=-1, exchange_age_a=0, exchange_age_b=3.0,
+                      receipt_age_a="PRIVATE", receipt_age_b=2**64, invalid_a=[], invalid_b=None,
+                      depth_a={"PRIVATE": 3}, depth_b="1", changed=False, skew=2), {"skew": 2})]:
+            current = read(dict(marks, l2_rejections=supplied))
+            audit = current["trades"][0]["exit_signal"]["exit_marks"]
+            self.assertEqual(audit.pop("l2_rejections"), expected)
+            self.assertEqual(current, legacy)
+        for invalid in (None, "PRIVATE", ["depth_a"], {}, {"depth_a": 0}, {"PRIVATE": 1},
+                        {"depth_a": 10, "skew": 3}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(read(dict(marks, l2_rejections=invalid)), legacy)
+
     def test_latency_uses_first_matching_quantity_and_largest_delay_per_leg(self):
         self.add_trade()
         for row in self.db.execute("SELECT * FROM execution_orders"):

@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 from zoneinfo import ZoneInfo
@@ -277,6 +278,42 @@ def execution_spreads(trade):
     return matches[0] if len(matches) == 1 else None
 
 
+def exit_book_rejections(trades):
+    by_venue = {
+        "missing": "нет стакана",
+        "exchange_age": "время обновления на бирже вне допуска",
+        "receipt_age": "время получения стакана вне допуска",
+        "invalid": "ошибка на первом уровне стакана",
+        "depth": "не удалось оценить весь объём",
+    }
+    rows = []
+    for t in trades:
+        marks = t["exit_signal"]["exit_marks"]
+        counts = marks.get("l2_rejections")
+        if not isinstance(counts, dict):
+            continue
+        labels = {"skew": ("обе", "разница во времени получения больше 400 мс")}
+        for leg in "ab":
+            venue = t.get("exchange_" + leg)
+            if isinstance(venue, str) and re.fullmatch(r"[a-z0-9]{1,16}", venue):
+                labels.update({f"{key}_{leg}": (venue, text) for key, text in by_venue.items()})
+                if leg == "a":  # The scanner re-reads A after pricing B.
+                    labels["changed"] = (venue, "стакан изменился при повторной проверке")
+        valid = {key: n for key in labels if type(n := counts.get(key)) is int and 0 < n < 2**64}
+        polls = marks.get("l1_polls"), marks.get("missing_polls")
+        if all(type(n) is int and n >= 0 for n in polls) and sum(valid.values()) > sum(polls):
+            continue
+        for key, count in valid.items():
+            venue, label = labels[key]
+            rows.append(f"| {t['id']} | {venue} | {label} | {count} |")
+    if not rows:
+        return []
+    return ["", "### Почему не удалось оценить выход по стаканам", "",
+            "За каждый опрос учтена только первая причина отказа. "
+            "Одна и та же котировка могла попасть в несколько опросов.", "",
+            "| № | Биржа | Причина | Опросов |", "|---|---|---|---:|", *rows]
+
+
 def render(s, now, offline=False):
     live = s["ledger"]
     analysis = s["analysis"]
@@ -385,6 +422,7 @@ def render(s, now, offline=False):
                              f"{fmt(m.get('best_limit_pct'), 4)} | {fmt(m.get('worst_limit_pct'), 4)} | "
                              f"{fmt(elapsed, 3)} | {m.get('l2_price_runs', '—')} | "
                              f"{m.get('max_l2_gap_ms', '—')} | {coverage} |")
+            lines += exit_book_rejections(with_marks)
         measured = [t for t in live["trades"] if t.get("observed_ms") and t["verified"]]
         if measured:
             lines += ["", "### Когда бот увидел исполненный объём", "",

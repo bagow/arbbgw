@@ -131,15 +131,46 @@ fn net_edge(funding: bool, budget: f64, gross: f64, reserve: f64, break_even: f6
 /// market and a lagging peer.
 pub(crate) const MAX_EXECUTION_BOOK_SKEW_MS: i64 = 400;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BookRejection {
+    Missing,
+    ExchangeAge,
+    ReceiptAge,
+    Invalid,
+    Depth,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExitRejection {
+    A(BookRejection),
+    B(BookRejection),
+    Changed,
+    Skew,
+}
+
+pub(super) type ExitQuoteResult =
+    Result<(super::book::DepthQuote, super::book::DepthQuote), ExitRejection>;
+
 fn execution_book_is_fresh(book: &crate::state::L2Snapshot, now: i64) -> bool {
+    check_execution_book(book, now).is_ok()
+}
+
+fn check_execution_book(book: &crate::state::L2Snapshot, now: i64) -> Result<(), BookRejection> {
     // Check both clocks. A venue clock ahead of ours must not keep an old
     // local snapshot fresh, even within the clock-skew tolerance.
-    local_timestamp_is_fresh(now, book.updated_ms, 750)
-        && local_timestamp_is_fresh(now, book.received_ms, 750)
-        && book.bids.first().zip(book.asks.first()).is_some_and(|(bid, ask)| {
-            [bid.0, bid.1, ask.0, ask.1].iter().all(|v| v.is_finite() && *v > 0.0)
-                && bid.0 < ask.0
-        })
+    if !local_timestamp_is_fresh(now, book.updated_ms, 750) {
+        return Err(BookRejection::ExchangeAge);
+    }
+    if !local_timestamp_is_fresh(now, book.received_ms, 750) {
+        return Err(BookRejection::ReceiptAge);
+    }
+    if !book.bids.first().zip(book.asks.first()).is_some_and(|(bid, ask)| {
+        [bid.0, bid.1, ask.0, ask.1].iter().all(|v| v.is_finite() && *v > 0.0)
+            && bid.0 < ask.0
+    }) {
+        return Err(BookRejection::Invalid);
+    }
+    Ok(())
 }
 
 pub(crate) fn execution_books_are_fresh(
@@ -186,7 +217,7 @@ pub(super) fn exit_quotes(
     remaining_a: f64,
     remaining_b: f64,
     now: i64,
-) -> Option<(super::book::DepthQuote, super::book::DepthQuote)> {
+) -> ExitQuoteResult {
     exit_quotes_from(
         |key| ctx.l2_books.get(key),
         key_a, key_b, buy_a, remaining_a, remaining_b, now,
@@ -201,30 +232,32 @@ fn exit_quotes_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
     remaining_a: f64,
     remaining_b: f64,
     now: i64,
-) -> Option<(super::book::DepthQuote, super::book::DepthQuote)> {
+) -> ExitQuoteResult {
     // Each call releases its guard before reading the other venue. All fresh
     // sources, including Classic and REST, remain usable for reducing risk.
     let mut leg = |key: &str, buy, quantity| {
-        let book = read(key)?;
-        if !execution_book_is_fresh(&book, now) {
-            return None;
-        }
-        let quote = super::book::quote(&book.bids, &book.asks, buy, quantity)?;
+        let book = read(key).ok_or(BookRejection::Missing)?;
+        check_execution_book(&book, now)?;
+        // A valid top still needs a usable quote for the entire residual.
+        let quote = super::book::quote(&book.bids, &book.asks, buy, quantity)
+            .ok_or(BookRejection::Depth)?;
         let generation = (book.updated_ms, book.received_ms, book.kucoin_pro, book.kucoin_pro_sequence);
-        Some((quote, generation))
+        Ok((quote, generation))
     };
     for _ in 0..2 {
-        let (a, first) = leg(key_a, buy_a, remaining_a)?;
-        let (b, second) = leg(key_b, !buy_a, remaining_b)?;
+        let (a, first) = leg(key_a, buy_a, remaining_a).map_err(ExitRejection::A)?;
+        let (b, second) = leg(key_b, !buy_a, remaining_b).map_err(ExitRejection::B)?;
         // A stop can be triggered by the last level alone. Discard both
         // valuations if A changed while B was read, even at the same VWAP.
-        let (check, current) = leg(key_a, buy_a, remaining_a)?;
+        let (check, current) = leg(key_a, buy_a, remaining_a).map_err(ExitRejection::A)?;
         if current != first || check.vwap != a.vwap || check.worst_price != a.worst_price {
             continue;
         }
-        return (first.1.abs_diff(second.1) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some((a, b));
+        return (first.1.abs_diff(second.1) <= MAX_EXECUTION_BOOK_SKEW_MS as u64)
+            .then_some((a, b))
+            .ok_or(ExitRejection::Skew);
     }
-    None
+    Err(ExitRejection::Changed)
 }
 
 /// Keep the entry and both liquidation valuations on the same book per venue.
@@ -1199,6 +1232,55 @@ mod l2_gate_tests {
     }
 
     #[test]
+    fn exit_reports_the_first_failed_check_on_the_same_leg_read() {
+        use BookRejection::*;
+        for issue in [Missing, ExchangeAge, ReceiptAge, Invalid, Depth] {
+            for failed in ["a", "b"] {
+                let mut reads = String::new();
+                let read = |key: &str| {
+                    reads.push_str(key);
+                    let mut sample = book(9_250);
+                    if key == failed {
+                        match issue {
+                            Missing => return None,
+                            // Both clocks fail. Exchange age is checked first.
+                            ExchangeAge => sample = book(9_249),
+                            ReceiptAge => sample.received_ms = 9_249,
+                            Invalid => sample.asks[0].0 = sample.bids[0].0,
+                            Depth => {
+                                sample.asks[0].1 = 0.1;
+                                sample.bids[0].1 = 0.1;
+                            }
+                        }
+                    }
+                    Some(Box::new(sample))
+                };
+                let result = exit_quotes_from(read, "a", "b", false, 1.0, 0.5, 10_000);
+                assert!(result.ok().is_none());
+                if failed == "a" {
+                    assert_eq!(result.err(), Some(ExitRejection::A(issue)));
+                    assert_eq!(reads, "a");
+                } else {
+                    assert_eq!(result.err(), Some(ExitRejection::B(issue)));
+                    assert_eq!(reads, "ab");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exit_recheck_reports_a_disappearing_book_without_a_diagnostic_read() {
+        let mut reads = String::new();
+        let read = |key: &str| {
+            reads.push_str(key);
+            (reads.len() != 3).then(|| Box::new(book(9_900)))
+        };
+        let result = exit_quotes_from(read, "a", "b", true, 1.0, 1.0, 10_000);
+        assert_eq!(result.err(), Some(ExitRejection::A(BookRejection::Missing)));
+        assert_eq!(reads, "aba");
+    }
+
+    #[test]
     fn exit_discards_a_false_hard_stop_when_both_books_move_between_reads() {
         let ctx = EngineContext::default();
         let books = &ctx.l2_books;
@@ -1257,7 +1339,7 @@ mod l2_gate_tests {
             let quotes = exit_quotes_from(read, "a", "b", true, 1.0, 0.5, 10_000);
             assert_eq!(reads_b, 2);
             if pro {
-                assert!(quotes.is_none());
+                assert_eq!(quotes.err(), Some(ExitRejection::Changed));
             } else {
                 let (qa, _) = quotes.unwrap();
                 assert_eq!((qa.vwap, qa.worst_price), (101.0, 101.5));
@@ -1275,11 +1357,11 @@ mod l2_gate_tests {
         let quote = |qty_b| exit_quotes(&ctx, "a", "b", true, 2.0, qty_b, 1_500);
         let (qa, qb) = quote(1.0).unwrap();
         assert_eq!((qa.vwap, qb.vwap), (101.5, 100.0));
-        assert!(quote(2.0).is_none());
+        assert_eq!(quote(2.0).err(), Some(ExitRejection::B(BookRejection::Depth)));
         ctx.l2_books.get_mut("b").unwrap().received_ms += 1;
-        assert!(quote(1.0).is_none());
+        assert_eq!(quote(1.0).err(), Some(ExitRejection::Skew));
         ctx.l2_books.get_mut("a").unwrap().received_ms = 749;
-        assert!(quote(1.0).is_none());
+        assert_eq!(quote(1.0).err(), Some(ExitRejection::A(BookRejection::ReceiptAge)));
     }
 
     #[test]

@@ -402,6 +402,44 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("14 | kucoin | — | —", report)
         self.assertIn("Ошибок архивации стаканов — 1", report)
 
+    def test_exit_depth_reasons_follow_the_venues_of_each_trade(self):
+        now = self.state["as_of_ms"]
+        row = dict(id=14, pair="EXAMPLEUSDT", entry_time=now-1234, exit_time=now,
+                   status="CLOSED", close_reason="HARD_STOP", verified=True, net_usdt=-0.017,
+                   gross_pnl=-0.005, commission_cost=0.012, funding_cost=0.0,
+                   exchange_a="kucoin", exchange_b="binance")
+        reverse = dict(row, id=13, exchange_a="binance", exchange_b="kucoin")
+        self.state["ledger"].update(trades=[row, reverse], verified_count=2, losses=2, net_usdt=-0.034)
+        for trade in (row, reverse):
+            trade["exit_signal"] = dict(source="L1", exit_marks=dict(
+                l2_polls=0, l1_polls=10, missing_polls=4, max_l2_gap_ms=700))
+        old = results.render(self.state, now)
+        self.assertNotIn("Почему не удалось оценить выход", old)
+        marks = row["exit_signal"]["exit_marks"]
+        for invalid in (None, ["missing_a"], {}, {"depth_a": 0, "depth_b": False, "changed": 0.1},
+                        {"skew": -2, "invalid_a": "2", "PRIVATE": 123}, {"skew": 2**64},
+                        {"depth_a": 10, "missing_b": 5}):
+            with self.subTest(invalid=invalid):
+                marks["l2_rejections"] = invalid
+                self.assertEqual(results.render(self.state, now), old)
+        marks["l2_rejections"] = dict(missing_a=1, exchange_age_b=3, depth_b=4, changed=2, skew=4,
+                                      PRIVATE=123, invalid_a=True)
+        reverse["exit_signal"]["exit_marks"]["l2_rejections"] = dict(
+            missing_a=7, receipt_age_b=1, invalid_a=4)
+        report = results.render(self.state, now)
+        self.assertEqual(report.count("Почему не удалось оценить выход"), 1)
+        self.assertIn("только первая причина", report)
+        self.assertIn("| 14 | kucoin | нет стакана | 1 |", report)
+        self.assertIn("| 14 | binance | время обновления на бирже вне допуска | 3 |", report)
+        self.assertIn("| 14 | binance | не удалось оценить весь объём | 4 |", report)
+        self.assertIn("| 14 | kucoin | стакан изменился при повторной проверке | 2 |", report)
+        self.assertIn("| 14 | обе | разница во времени получения больше 400 мс | 4 |", report)
+        self.assertIn("| 13 | binance | нет стакана | 7 |", report)
+        self.assertIn("| 13 | kucoin | время получения стакана вне допуска | 1 |", report)
+        self.assertIn("| 13 | binance | ошибка на первом уровне стакана | 4 |", report)
+        self.assertNotIn("PRIVATE", report)
+        self.assertIn("**-0.03400000 USDT**", report)
+
     def test_entry_check_estimates_never_replace_actual_profit(self):
         now = self.state["as_of_ms"]
         value = dict(prices=[20.1, 20.0], spread_pct=0.5, budget_pct=0.125,

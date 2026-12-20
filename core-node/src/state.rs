@@ -175,6 +175,14 @@ pub struct DiagnosticL2Nomination {
     pub expires_ms: i64,
 }
 
+/// Every active leg retains its stream. Only an OPEN position may also
+/// use idle public refresh capacity, in the units recorded on entry.
+#[derive(Clone)]
+pub struct OwnedBook {
+    pub key: String,
+    pub open_grid: Option<(f64, f64)>,
+}
+
 #[derive(Clone)]
 pub struct EngineContext {
     pub specifications: Arc<DashMap<String, crate::engine::specification::Specification>>,
@@ -209,7 +217,7 @@ pub struct EngineContext {
     /// Guard against parallel close attempts on the same trade_id.
     /// Set to true when a close is in-flight; cleared when the spawn finishes.
     pub closing_in_flight: Arc<DashMap<i64, bool>>,
-    pub owned_l2_wanted: Arc<tokio::sync::RwLock<Vec<String>>>,
+    pub owned_l2_wanted: Arc<tokio::sync::RwLock<Vec<OwnedBook>>>,
     pub supervisor_tick_ms: Arc<std::sync::atomic::AtomicI64>,
     /// A completed entry can interrupt the supervisor's periodic wait.
     pub supervisor_wake: Arc<Notify>,

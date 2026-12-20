@@ -376,6 +376,18 @@ def summary(db, after_id, profile_id):
                     v = marks.get(key)
                     if type(v) is int and v >= 0:
                         clean[key] = v
+                rejected = marks.get("l2_rejections")
+                if isinstance(rejected, dict):
+                    reasons = ("missing_a", "missing_b", "exchange_age_a", "exchange_age_b",
+                               "receipt_age_a", "receipt_age_b", "invalid_a", "invalid_b",
+                               "depth_a", "depth_b", "changed", "skew")
+                    counts = {key: n for key in reasons
+                              if type(n := rejected.get(key)) is int and 0 < n < 2**64}
+                    # A failed L2 read falls back to L1 or leaves the poll
+                    # unpriced. Each such poll records at most one reason.
+                    if counts and ("l1_polls" not in clean or "missing_polls" not in clean
+                                   or sum(counts.values()) <= clean["l1_polls"] + clean["missing_polls"]):
+                        clean["l2_rejections"] = counts
                 for key in ("first", "last", "first_l2", "last_l2", "best_vwap",
                             "worst_vwap", "best_limit", "worst_limit"):
                     when = marks.get(key + "_ms")

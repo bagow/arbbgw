@@ -1,12 +1,18 @@
 //! Descriptive exit valuations only. No inputs to the trading decisions.
 use super::{JournalOrder, ManagedTrade};
-use crate::engine::book::DepthQuote;
+use crate::engine::scanner::{BookRejection, ExitQuoteResult, ExitRejection};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 const CAPACITY: usize = 64;
 
 pub(super) type Handle = Arc<Mutex<Marks>>;
+
+pub(super) fn attach_to_decision(history: Option<&Handle>, decision: &mut serde_json::Value) {
+    if let Some(marks) = history.and_then(|h| h.lock().ok()) {
+        decision["exit_marks"] = serde_json::json!(&*marks);
+    }
+}
 
 /// One fixed-size record per OPEN trade, owned by a single supervisor.
 /// TradeGuard serializes the tasks using each handle. No lock spans an await.
@@ -55,6 +61,44 @@ pub(super) fn intact_pair(a: f64, b: f64, orders: &[JournalOrder]) -> bool {
 }
 
 #[derive(Default, serde::Serialize)]
+struct L2Rejections {
+    missing_a: u64,
+    missing_b: u64,
+    exchange_age_a: u64,
+    exchange_age_b: u64,
+    receipt_age_a: u64,
+    receipt_age_b: u64,
+    invalid_a: u64,
+    invalid_b: u64,
+    depth_a: u64,
+    depth_b: u64,
+    changed: u64,
+    skew: u64,
+}
+
+impl L2Rejections {
+    fn record(&mut self, reason: ExitRejection) {
+        use BookRejection::*;
+        use ExitRejection::*;
+        let count = match reason {
+            A(Missing) => &mut self.missing_a,
+            B(Missing) => &mut self.missing_b,
+            A(ExchangeAge) => &mut self.exchange_age_a,
+            B(ExchangeAge) => &mut self.exchange_age_b,
+            A(ReceiptAge) => &mut self.receipt_age_a,
+            B(ReceiptAge) => &mut self.receipt_age_b,
+            A(Invalid) => &mut self.invalid_a,
+            B(Invalid) => &mut self.invalid_b,
+            A(Depth) => &mut self.depth_a,
+            B(Depth) => &mut self.depth_b,
+            Changed => &mut self.changed,
+            Skew => &mut self.skew,
+        };
+        *count += 1;
+    }
+}
+
+#[derive(Default, serde::Serialize)]
 pub(super) struct Marks {
     partial: bool,
     first_ms: i64,
@@ -66,6 +110,7 @@ pub(super) struct Marks {
     l2_price_runs: u64,
     l1_polls: u64,
     missing_polls: u64,
+    l2_rejections: L2Rejections,
     best_vwap_pct: Option<f64>,
     best_vwap_ms: Option<i64>,
     worst_vwap_pct: Option<f64>,
@@ -82,7 +127,7 @@ impl Marks {
     pub(super) fn observe(
         &mut self,
         ms: i64,
-        quotes: Option<(DepthQuote, DepthQuote)>,
+        exit_quote: ExitQuoteResult,
         net_pct: Option<f64>,
         worst_pct: Option<f64>,
     ) {
@@ -101,8 +146,13 @@ impl Marks {
             .max(ms.saturating_sub(self.last_l2_ms.unwrap_or(self.first_ms)));
         let net = net_pct.filter(|v| v.is_finite());
         let limit = worst_pct.filter(|v| v.is_finite());
-        let (Some((a, b)), Some(vwap), Some(limit)) = (quotes, net, limit) else {
-            if quotes.is_none() && net.is_some() {
+        let (Ok((a, b)), Some(vwap), Some(limit)) = (exit_quote, net, limit) else {
+            // Count only a final rejection, never a recovered retry or a
+            // missing valuation with usable books but non-finite PnL.
+            if let Err(reason) = exit_quote {
+                self.l2_rejections.record(reason);
+            }
+            if exit_quote.is_err() && net.is_some() {
                 self.l1_polls += 1;
             } else {
                 self.missing_polls += 1;
@@ -144,9 +194,10 @@ impl Marks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::book::DepthQuote;
 
-    fn prices(vwap: f64, worst_price: f64) -> Option<(DepthQuote, DepthQuote)> {
-        Some((
+    fn prices(vwap: f64, worst_price: f64) -> ExitQuoteResult {
+        Ok((
             DepthQuote { vwap, worst_price },
             DepthQuote {
                 vwap: 10.0,
@@ -156,15 +207,38 @@ mod tests {
     }
 
     #[test]
+    fn rejection_keys_identify_one_check_per_failed_poll() {
+        use BookRejection::*;
+        use ExitRejection::*;
+        let mut m = Marks::default();
+        let cases = [
+            (A(Missing), "missing_a"), (B(Missing), "missing_b"),
+            (A(ExchangeAge), "exchange_age_a"), (B(ExchangeAge), "exchange_age_b"),
+            (A(ReceiptAge), "receipt_age_a"), (B(ReceiptAge), "receipt_age_b"),
+            (A(Invalid), "invalid_a"), (B(Invalid), "invalid_b"),
+            (A(Depth), "depth_a"), (B(Depth), "depth_b"),
+            (Changed, "changed"), (Skew, "skew"),
+        ];
+        for (i, (reason, key)) in cases.into_iter().enumerate() {
+            m.observe(100 + i as i64, Err(reason), Some(0.0), None);
+            let counts = serde_json::json!(&m.l2_rejections);
+            assert_eq!(counts[key], 1);
+            let fields = counts.as_object().unwrap();
+            assert_eq!(fields.len(), cases.len());
+            assert_eq!(fields.values().map(|n| n.as_u64().unwrap()).sum::<u64>(), m.l1_polls);
+        }
+    }
+
+    #[test]
     fn signed_extrema_use_independent_times_and_ignore_fallbacks() {
         let mut m = Marks::default();
-        m.observe(100, None, Some(1.0), None);
+        m.observe(100, Err(ExitRejection::Changed), Some(1.0), None);
         m.observe(120, prices(9.98, 9.97), Some(-0.2), Some(-0.3));
         m.observe(130, prices(9.98, 9.97), Some(-0.2), Some(-0.3));
-        m.observe(135, None, None, None);
+        m.observe(135, Err(ExitRejection::Skew), None, None);
         m.observe(140, prices(9.98, 9.97), Some(-0.2), Some(-0.3));
         m.observe(150, prices(9.99, 9.96), Some(-0.1), Some(-0.4));
-        m.observe(190, None, Some(-2.0), None);
+        m.observe(190, Err(ExitRejection::Changed), Some(-2.0), None);
         let json = serde_json::json!(m);
         assert_eq!(json["best_vwap_pct"], -0.1);
         assert_eq!(json["best_vwap_ms"], 150);
@@ -179,31 +253,36 @@ mod tests {
         assert_eq!(m.max_l2_gap_ms, 40);
         assert_eq!((m.l2_polls, m.l2_price_runs), (4, 2));
         assert_eq!((m.l1_polls, m.missing_polls), (2, 1));
+        assert_eq!(json["l2_rejections"]["changed"], 2);
+        assert_eq!(json["l2_rejections"]["skew"], 1);
         assert!(json.get("last_prices").is_none());
     }
 
     #[test]
     fn no_l2_leaves_extrema_null_and_reports_whole_gap() {
         let mut m = Marks::default();
-        m.observe(100, None, None, None);
-        m.observe(200, None, Some(0.7), None);
+        m.observe(100, Err(ExitRejection::A(BookRejection::Missing)), None, None);
+        m.observe(200, Err(ExitRejection::A(BookRejection::Missing)), Some(0.7), None);
         m.observe(350, prices(10.0, 9.0), Some(0.0), Some(f64::NAN));
         let json = serde_json::json!(m);
         assert!(json["best_vwap_pct"].is_null());
         assert!(json["worst_limit_ms"].is_null());
         assert!(json["first_l2_ms"].is_null());
         assert_eq!((m.l2_polls, m.l1_polls, m.missing_polls), (0, 1, 2));
+        assert_eq!(json["l2_rejections"]["missing_a"], 2);
+        assert_eq!(json["l2_rejections"].as_object().unwrap().values()
+            .map(|v| v.as_u64().unwrap()).sum::<u64>(), 2);
         assert_eq!(m.max_l2_gap_ms, 250);
     }
 
     #[test]
     fn unchanged_prices_measure_coverage_but_are_not_new_price_runs() {
         let mut m = Marks::default();
-        m.observe(100, None, None, None);
+        m.observe(100, Err(ExitRejection::Skew), None, None);
         m.observe(200, prices(10.1, 10.0), Some(1.0), Some(0.0));
         assert_eq!(m.max_l2_gap_ms, 100);
         m.observe(250, prices(10.1, 10.0), Some(1.0), Some(0.0));
-        m.observe(300, None, Some(1.0), None);
+        m.observe(300, Err(ExitRejection::Skew), Some(1.0), None);
         m.observe(400, prices(10.1, 10.0), Some(1.0), Some(0.0));
         m.observe(410, prices(10.1, 9.99), Some(1.0), Some(-0.1));
         assert_eq!(m.max_l2_gap_ms, 150);

@@ -858,6 +858,13 @@ pub fn prewarm_binance_execution_book(
     true
 }
 
+// KuCoin reports contracts. A refresh in flight must not publish
+// quantities scaled with a superseded or unconfirmed multiplier.
+fn kucoin_depth_grid_matches(ctx: &EngineContext, key: &str, multiplier: f64, now: i64) -> bool {
+    super::specification::current_grid(ctx, key, now)
+        .is_some_and(|(_, step, _)| step == multiplier)
+}
+
 /// Fill a stale KuCoin candidate book through the bounded public depth20
 /// endpoint while the demand-driven 10 ms stream is receiving its first
 /// snapshot. This never bypasses the scanner's 750 ms freshness gate.
@@ -875,6 +882,7 @@ pub fn prewarm_kucoin_execution_book(
     if !kucoin_depth_needs_prewarm(&ctx, &key, now)
         || !multiplier.is_finite()
         || multiplier <= 0.0
+        || !kucoin_depth_grid_matches(&ctx, &key, multiplier, now)
     {
         return false;
     }
@@ -930,13 +938,16 @@ pub fn prewarm_kucoin_execution_book(
                     "kucoin_depth_prewarm_last_book_age_ms".to_string(),
                     now_ms().saturating_sub(book.updated_ms).max(0) as u64,
                 );
-                let published = crate::collector::kucoin::publish_depth_book(
+                let confirmed = kucoin_depth_grid_matches(&ctx, &key, multiplier, now_ms());
+                let published = confirmed && crate::collector::kucoin::publish_depth_book(
                     &ctx.l2_books, &prices, &pair, book,
                 );
                 if published {
                     signal.notify_one();
                 }
-                let outcome = if published {
+                let outcome = if !confirmed {
+                    "kucoin_depth_prewarm_grid_changed"
+                } else if published {
                     "kucoin_depth_prewarm_published"
                 } else {
                     "kucoin_depth_prewarm_superseded"
@@ -2033,10 +2044,12 @@ pub fn supervise(
                     *ctx.owned_l2_wanted.write().await = trades
                         .iter()
                         .flat_map(|t| {
-                            [
-                                format!("{}:{}", t.plan.signal.exchange_a, t.plan.signal.pair),
-                                format!("{}:{}", t.plan.signal.exchange_b, t.plan.signal.pair),
-                            ]
+                            let s = &t.plan.signal;
+                            let book = |venue: &str, step, tick| crate::state::OwnedBook {
+                                key: format!("{}:{}", venue, s.pair),
+                                open_grid: (t.state == "OPEN").then_some((step, tick)),
+                            };
+                            [book(&s.exchange_a, s.mult_a, s.tick_a), book(&s.exchange_b, s.mult_b, s.tick_b)]
                         })
                         .collect();
                     for t in trades {
@@ -2217,7 +2230,7 @@ async fn manage(
     // The full-size exit quote validates both exchange and local receipt
     // clocks on both books. A separate, slower discovery ticker must not
     // suppress a fresh stop, TP or trailing evaluation on the owned position.
-    let quotes = super::scanner::exit_quotes(
+    let exit_quote = super::scanner::exit_quotes(
         ctx,
         &format!("{}:{}", s.exchange_a, s.pair),
         &format!("{}:{}", s.exchange_b, s.pair),
@@ -2226,6 +2239,7 @@ async fn manage(
         b.remaining(),
         quote_ms,
     );
+    let quotes = exit_quote.ok();
     let mut profit = false;
     let mut hard_stop = false;
     let mut trailing_stop = false;
@@ -2314,7 +2328,7 @@ async fn manage(
         balanced && exit_marks::intact_pair(a.remaining(), b.remaining(), &orders)
     });
     if let Some(mut marks) = history.as_ref().and_then(|h| h.lock().ok()) {
-        marks.observe(quote_ms, quotes, exit_net_pct, worst_exit_net_pct);
+        marks.observe(quote_ms, exit_quote, exit_net_pct, worst_exit_net_pct);
     }
     if !closing && !timed && !funding_due && !profit && !hard_stop && !trailing_stop {
         return Ok(());
@@ -2374,9 +2388,7 @@ async fn manage(
         "worst_b": quotes.map(|(_, b)| b.worst_price),
         "hard_stop_pct": t.plan.settings.hard_stop_percent, "emergency": emergency,
     });
-    if let Some(marks) = history.as_ref().and_then(|h| h.lock().ok()) {
-        decision["exit_marks"] = serde_json::json!(&*marks);
-    }
+    exit_marks::attach_to_decision(history.as_ref(), &mut decision);
     let decision = decision.to_string();
     let mut legs = vec![
         ("A", a.remaining(), quotes.map(|(qa, _)| qa.worst_price)),
@@ -2907,6 +2919,28 @@ mod transport_tests {
     }
 
     #[test]
+    fn kucoin_depth_rechecks_contract_units_after_a_request() {
+        let ctx = EngineContext::default();
+        let k = "kucoin:GRIDUSDT";
+        let approve = |step| {
+            ctx.tick_sizes.insert(k.into(), 0.01);
+            ctx.multipliers.insert(k.into(), step);
+            ctx.specifications.insert(k.into(), super::super::specification::Specification {
+                fetched_ms: 1_000, quantity_step: step, price_tick: 0.01,
+                min_quantity: step, max_quantity: 1_000_000.0, min_notional: 0.0,
+            });
+        };
+        approve(10.0);
+        assert!(kucoin_depth_grid_matches(&ctx, k, 10.0, 1_010));
+        ctx.specifications.remove(k);
+        assert!(!kucoin_depth_grid_matches(&ctx, k, 10.0, 1_050));
+        approve(100.0);
+        assert!(!kucoin_depth_grid_matches(&ctx, k, 10.0, 1_100));
+        assert!(kucoin_depth_grid_matches(&ctx, k, 100.0, 1_100));
+        assert!(!kucoin_depth_grid_matches(&ctx, k, 100.0, 601_001));
+    }
+
+    #[test]
     fn prewarm_skips_a_usable_pro_book_and_keeps_the_fallback_threshold() {
         let ctx = EngineContext::default();
         let k = "kucoin:SKIPUSDT";
@@ -3344,6 +3378,43 @@ mod transport_tests {
         b.request.client_id = "other-exit".into();
         b.request.is_buy = false;
         [a, b]
+    }
+
+    #[tokio::test]
+    async fn both_exit_intents_record_the_same_original_book_rejection() {
+        let ctx = EngineContext::default();
+        let history = exit_marks::Trackers::new(0).for_open_trade(42, 1).unwrap();
+        let sample = crate::state::L2Snapshot {
+            updated_ms: 900, received_ms: 900, kucoin_pro: false, kucoin_pro_sequence: 0,
+            bids: vec![(99.0, 10.0)], asks: vec![(100.0, 10.0)],
+        };
+        ctx.l2_books.insert("a".into(), sample.clone());
+        let quote = || crate::engine::scanner::exit_quotes(&ctx, "a", "b", true, 10.0, 10.0, 1_000);
+        let failed = quote();
+        // A later valid snapshot must not erase the reason for the L1 stop.
+        ctx.l2_books.insert("b".into(), sample);
+        assert!(quote().is_ok());
+        history.lock().unwrap().observe(1_000, failed, Some(-0.45), None);
+        let mut decision = serde_json::json!({"source": "L1", "reason": "HARD_STOP"});
+        exit_marks::attach_to_decision(Some(&history), &mut decision);
+        let j = journal().await;
+        dispatch_exit_batch(&j, &exit_orders(), Some(decision.to_string()), |_| async {
+            Ok(OrderObservation::rejected())
+        }).await.unwrap();
+        let (count, distinct, detail): (i64, i64, String) = j.db.call(|c| {
+            c.query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT detail), MIN(detail) FROM execution_events
+                 WHERE trade_id=42 AND event='SEND_STARTED'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).map_err(Into::into)
+        }).await.unwrap();
+        assert_eq!((count, distinct), (2, 1));
+        let saved: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(saved["source"], "L1");
+        assert_eq!(saved["exit_marks"]["l1_polls"], 1);
+        assert_eq!(saved["exit_marks"]["l2_rejections"]["missing_b"], 1);
+        assert_eq!(saved["exit_marks"]["l2_rejections"]["missing_a"], 0);
     }
 
     #[tokio::test]
