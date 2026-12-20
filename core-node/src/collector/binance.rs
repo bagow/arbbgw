@@ -109,6 +109,74 @@ fn dynamic_rotation_is_due(session_elapsed: Duration, last_rotation_elapsed: Dur
         && last_rotation_elapsed >= Duration::from_secs(MIN_DYNAMIC_ROTATION_STAGGER_SECS)
 }
 
+/// Staggering planned rotations alone cannot cover a peer that is reconnecting
+/// or receiving stale depth. Track the usable lifetime of frames on each socket
+/// independently of which socket won publication to the shared book.
+struct DynamicRotations<const N: usize> {
+    origin: Instant,
+    fresh_through_ms: [AtomicU64; N],
+    last_planned: tokio::sync::Mutex<Instant>,
+}
+
+impl<const N: usize> DynamicRotations<N> {
+    fn new(now: Instant) -> Self {
+        Self {
+            origin: now,
+            fresh_through_ms: std::array::from_fn(|_| AtomicU64::new(0)),
+            last_planned: tokio::sync::Mutex::new(now),
+        }
+    }
+
+    fn clock_ms(&self, now: Instant) -> u64 {
+        // Zero always denotes a disconnected or unproven session.
+        now.saturating_duration_since(self.origin).as_millis() as u64 + 1
+    }
+
+    fn observe(&self, lane: usize, received: Instant, symbol: &str, update: &DepthUpdate) {
+        // BTC is already on the probe socket before SUBSCRIBE. It cannot
+        // demonstrate that a replacement is delivering application depth.
+        if symbol.is_empty() || symbol.eq_ignore_ascii_case("BTCUSDT") {
+            return;
+        }
+        let lag = match update {
+            DepthUpdate::Accepted(lag) | DepthUpdate::Superseded(lag) => *lag,
+            _ => return,
+        };
+        let remaining = MAX_INITIAL_EVENT_LAG_MS - lag.clamp(0, MAX_INITIAL_EVENT_LAG_MS);
+        // Different symbols can arrive out of event-time order.
+        let through = self.clock_ms(received).saturating_add(remaining as u64);
+        self.fresh_through_ms[lane].fetch_max(through, Ordering::Release);
+    }
+
+    fn disconnected(&self, lane: usize) {
+        self.fresh_through_ms[lane].store(0, Ordering::Release);
+    }
+
+    fn claim_rotation(&self, lane: usize, session_start: Instant, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(session_start);
+        if elapsed < Duration::from_secs(DYNAMIC_DEPTH_SESSION_SECS) {
+            return false;
+        }
+        // A contended claim can wait for the next refresh tick.
+        let Ok(mut last) = self.last_planned.try_lock() else {
+            return false;
+        };
+        if !dynamic_rotation_is_due(elapsed, now.saturating_duration_since(*last)) {
+            return false;
+        }
+        let tick = self.clock_ms(now);
+        let fresh = |index: usize| self.fresh_through_ms[index].load(Ordering::Acquire) >= tick;
+        // Keep the sole healthy lane. Two silent lanes must still be able to
+        // recover in turn, at the same intervals as ordinary rotations.
+        if N > 1 && fresh(lane) && !(0..N).any(|other| other != lane && fresh(other)) {
+            return false;
+        }
+        self.disconnected(lane);
+        *last = now;
+        true
+    }
+}
+
 /// Publish an L2 top only if it cannot rewind an already newer discovery tick.
 /// Called with the venue price lock held by both WS and REST depth publishers.
 pub(crate) fn publish_depth_ticker(
@@ -433,11 +501,7 @@ pub async fn run(
             let discovery_for_depth = discovery_ready.clone();
             let settings_for_health = settings.clone();
             let settings_for_discovery = settings.clone();
-            let dynamic_last_rotation = std::sync::Arc::new(tokio::sync::Mutex::new(
-                std::time::Instant::now()
-                    .checked_sub(Duration::from_secs(MIN_DYNAMIC_ROTATION_STAGGER_SECS))
-                    .unwrap_or_else(std::time::Instant::now),
-            ));
+            let dynamic_rotations = std::sync::Arc::new(DynamicRotations::<2>::new(Instant::now()));
             children.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 tokio::join!(
@@ -452,7 +516,8 @@ pub async fn run(
                         prices_for_depth.clone(),
                         l2_wanted_for_dynamic.clone(),
                         signal_for_dynamic.clone(),
-                        dynamic_last_rotation.clone(),
+                        dynamic_rotations.clone(),
+                        0,
                     ),
                     async {
                         tokio::time::sleep(Duration::from_secs(SECOND_DYNAMIC_START_DELAY_SECS))
@@ -462,7 +527,8 @@ pub async fn run(
                             prices_for_depth.clone(),
                             l2_wanted_for_dynamic,
                             signal_for_dynamic,
-                            dynamic_last_rotation,
+                            dynamic_rotations,
+                            1,
                         )
                         .await;
                     },
@@ -1276,7 +1342,8 @@ async fn run_dynamic_l2_depth_stream(
     price_map: crate::state::PriceMap,
     l2_wanted: std::sync::Arc<dashmap::DashSet<String>>,
     signal: UpdateSignal,
-    last_planned_rotation: std::sync::Arc<tokio::sync::Mutex<std::time::Instant>>,
+    rotations: std::sync::Arc<DynamicRotations<2>>,
+    lane: usize,
 ) {
     let mut backoff = Duration::from_secs(1);
     // The 30 s reporting window spans planned 25 s rotations and reconnects.
@@ -1312,7 +1379,7 @@ async fn run_dynamic_l2_depth_stream(
             }
         };
 
-        info!("[binance_l2_dynamic] Connected");
+        info!("[binance_l2_dynamic] Connected lane={}", lane);
         let session_start = std::time::Instant::now();
         let mut refresh = tokio::time::interval(Duration::from_millis(DYNAMIC_DEPTH_REFRESH_MS));
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1345,16 +1412,12 @@ async fn run_dynamic_l2_depth_stream(
         loop {
             tokio::select! {
                 _ = refresh.tick() => {
-                    if session_start.elapsed() >= Duration::from_secs(DYNAMIC_DEPTH_SESSION_SECS) {
-                        let mut last_rotation = last_planned_rotation.lock().await;
-                        if dynamic_rotation_is_due(session_start.elapsed(), last_rotation.elapsed()) {
-                            *last_rotation = std::time::Instant::now();
-                            planned_rotation = true;
-                            info!("[binance_l2_dynamic] Proactive route rotation");
-                            break;
-                        }
-                    }
                     let now = std::time::Instant::now();
+                    if rotations.claim_rotation(lane, session_start, now) {
+                        planned_rotation = true;
+                        info!("[binance_l2_dynamic] Proactive route rotation lane={}", lane);
+                        break;
+                    }
                     let mut wanted: Vec<String> = l2_wanted
                         .iter()
                         .filter_map(|key| key.strip_prefix("binance:").map(str::to_owned))
@@ -1424,7 +1487,9 @@ async fn run_dynamic_l2_depth_stream(
                             warn!("[binance_l2_dynamic] Subscription rejected: {}", data);
                             break;
                         }
+                        let received_at = Instant::now();
                         let update = apply_depth_update(&data, &l2_books, &price_map, &signal);
+                        rotations.observe(lane, received_at, depth_symbol(&data), &update);
                         backlog.observe(&update);
                         match update {
                             DepthUpdate::Accepted(lag_ms) => {
@@ -1443,7 +1508,7 @@ async fn run_dynamic_l2_depth_stream(
                                     MAX_DYNAMIC_STALE_DURATION_MS,
                                 ) {
                                     backlog_detected = true;
-                                    warn!("[binance_l2_dynamic] Backlog detected: lag_ms={} stale_for_ms={}; reconnecting", lag_ms, stale_for_ms);
+                                    warn!("[binance_l2_dynamic] Backlog detected: lag_ms={} stale_for_ms={}; reconnecting lane={}", lag_ms, stale_for_ms, lane);
                                     break;
                                 }
                             }
@@ -1466,6 +1531,7 @@ async fn run_dynamic_l2_depth_stream(
             }
         }
 
+        rotations.disconnected(lane);
         // A redundant dynamic route may still be publishing the same symbols.
         // Leave the last snapshot in place; its exchange timestamp expires it
         // fail-closed after 750 ms if no healthy route replaces it.
@@ -1535,6 +1601,15 @@ fn dynamic_depth_backlog_detected(
     lag_ms > max_lag_ms || stale_for_ms >= max_stale_duration_ms
 }
 
+fn depth_symbol(data: &Value) -> &str {
+    let depth_data = data.get("data").unwrap_or(data);
+    data["stream"]
+        .as_str()
+        .and_then(|stream| stream.split('@').next())
+        .or_else(|| depth_data["s"].as_str())
+        .unwrap_or("")
+}
+
 fn apply_depth_update(
     data: &Value,
     l2_books: &L2OrderbookMap,
@@ -1545,12 +1620,7 @@ fn apply_depth_update(
         return DepthUpdate::Ignored;
     }
     let depth_data = data.get("data").unwrap_or(data);
-    let symbol = data["stream"]
-        .as_str()
-        .and_then(|stream| stream.split('@').next())
-        .or_else(|| depth_data["s"].as_str())
-        .unwrap_or("")
-        .to_uppercase();
+    let symbol = depth_symbol(data).to_uppercase();
     if symbol.is_empty() || !symbol.ends_with("USDT") {
         return DepthUpdate::Ignored;
     }
@@ -1958,6 +2028,116 @@ mod tests {
             Duration::from_secs(DYNAMIC_DEPTH_SESSION_SECS),
             Duration::from_secs(MIN_DYNAMIC_ROTATION_STAGGER_SECS),
         ));
+    }
+
+    #[test]
+    fn planned_rotation_keeps_live_depth_when_peer_is_already_backlogged() {
+        let start = Instant::now();
+        let rotations = DynamicRotations::<2>::new(start);
+        let due = start + Duration::from_secs(DYNAMIC_DEPTH_SESSION_SECS);
+        // 23:38:11.735 to 23:38:13.239. The peer is already stale but its
+        // three-second backlog detector has not yet requested a reconnect.
+        let stale_since = due - Duration::from_millis(1_504);
+        rotations.observe(
+            1,
+            stale_since - Duration::from_millis(100),
+            "ZKPUSDT",
+            &DepthUpdate::Accepted(650),
+        );
+        rotations.observe(1, stale_since, "ZKPUSDT", &DepthUpdate::Stale(900));
+        rotations.observe(1, due, "ZKPUSDT", &DepthUpdate::Stale(1_460));
+        rotations.observe(1, due, "ZKPUSDT", &DepthUpdate::Ignored);
+        rotations.observe(1, due, "ZKPUSDT", &DepthUpdate::Invalid);
+        rotations.observe(0, due, "ZKPUSDT", &DepthUpdate::Superseded(300));
+        assert!(!rotations.claim_rotation(0, start, due));
+
+        // The rejected claim did not consume the stagger interval.
+        let recovered = due + Duration::from_millis(50);
+        rotations.observe(1, recovered, "ZKPUSDT", &DepthUpdate::Superseded(400));
+        assert!(rotations.claim_rotation(0, start, recovered));
+        assert!(!rotations.claim_rotation(1, start, recovered));
+    }
+
+    #[test]
+    fn delayed_depth_only_protects_the_remaining_fresh_interval() {
+        let start = Instant::now();
+        let due = start + Duration::from_secs(DYNAMIC_DEPTH_SESSION_SECS);
+        for (lag, age, allowed) in [
+            (677, 73, true),
+            (677, 74, false),
+            (-100, 750, true),
+            (-100, 751, false),
+        ] {
+            let rotations = DynamicRotations::<2>::new(start);
+            rotations.observe(0, due, "ZKPUSDT", &DepthUpdate::Accepted(100));
+            rotations.observe(
+                1,
+                due - Duration::from_millis(age),
+                "ZKPUSDT",
+                &DepthUpdate::Accepted(lag),
+            );
+            assert_eq!(rotations.claim_rotation(0, start, due), allowed);
+        }
+    }
+
+    #[test]
+    fn disconnected_peer_cannot_justify_rotation_during_backoff() {
+        let start = Instant::now();
+        let due = start + Duration::from_secs(DYNAMIC_DEPTH_SESSION_SECS);
+        let rotations = DynamicRotations::<2>::new(start);
+        rotations.observe(0, due, "ZKPUSDT", &DepthUpdate::Accepted(200));
+        assert!(!rotations.claim_rotation(0, start, due));
+        rotations.observe(1, due, "ZKPUSDT", &DepthUpdate::Accepted(200));
+        rotations.disconnected(1);
+        assert!(!rotations.claim_rotation(0, start, due));
+        let later = due + Duration::from_secs(60);
+        rotations.observe(0, later, "ZKPUSDT", &DepthUpdate::Accepted(200));
+        assert!(!rotations.claim_rotation(0, start, later));
+        rotations.observe(1, later, "ZKPUSDT", &DepthUpdate::Accepted(200));
+        assert!(rotations.claim_rotation(0, start, later));
+    }
+
+    #[test]
+    fn probe_frames_do_not_certify_replacement_subscriptions() {
+        let start = Instant::now();
+        let due = start + Duration::from_secs(DYNAMIC_DEPTH_SESSION_SECS);
+        let rotations = DynamicRotations::<2>::new(start);
+        let live = serde_json::json!({"s":"ZKPUSDT"});
+        rotations.observe(0, due, depth_symbol(&live), &DepthUpdate::Accepted(150));
+        for frame in [
+            serde_json::json!({"s":"BTCUSDT"}),
+            serde_json::json!({"stream":"btcusdt@depth5@100ms","data":{}}),
+            serde_json::json!({"data":{"s":"BTCUSDT"}}),
+            serde_json::json!({"data":{}}),
+        ] {
+            rotations.observe(1, due, depth_symbol(&frame), &DepthUpdate::Accepted(150));
+            assert!(!rotations.claim_rotation(0, start, due));
+        }
+        let replacement = serde_json::json!({"stream":"zkpusdt@depth5@100ms","data":{}});
+        rotations.observe(
+            1,
+            due,
+            depth_symbol(&replacement),
+            &DepthUpdate::Superseded(200),
+        );
+        assert!(rotations.claim_rotation(0, start, due));
+    }
+
+    #[test]
+    fn silent_dynamic_sockets_restart_in_turn_and_single_lane_still_rotates() {
+        let start = Instant::now();
+        let due = start + Duration::from_secs(DYNAMIC_DEPTH_SESSION_SECS);
+        let next = due + Duration::from_secs(MIN_DYNAMIC_ROTATION_STAGGER_SECS);
+        let rotations = DynamicRotations::<2>::new(start);
+        assert!(!rotations.claim_rotation(0, start, due - Duration::from_millis(1)));
+        assert!(rotations.claim_rotation(0, start, due));
+        assert!(!rotations.claim_rotation(1, start, next - Duration::from_millis(1)));
+        assert!(rotations.claim_rotation(1, start, next));
+        assert!(!rotations.claim_rotation(0, due, next));
+
+        let single = DynamicRotations::<1>::new(start);
+        single.observe(0, due, "ZKPUSDT", &DepthUpdate::Accepted(150));
+        assert!(single.claim_rotation(0, start, due));
     }
 
     #[test]

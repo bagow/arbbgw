@@ -2335,6 +2335,32 @@ fn accounting_ready(
     }))
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BookCoverage {
+    books: usize,
+    fresh: usize,
+    wanted: usize,
+    fresh_wanted: usize,
+}
+
+fn book_coverage(ctx: &state::EngineContext, prefix: &str, now: i64) -> BookCoverage {
+    // Retained books can outnumber current subscriptions. Copy demand first
+    // so both counts use the same set and we never nest two DashMap guards.
+    let wanted: std::collections::HashSet<String> = ctx.l2_wanted.iter()
+        .filter(|key| key.starts_with(prefix))
+        .map(|key| key.as_str().to_owned())
+        .collect();
+    let mut coverage = BookCoverage { wanted: wanted.len(), ..Default::default() };
+    for book in ctx.l2_books.iter().filter(|book| book.key().starts_with(prefix)) {
+        coverage.books += 1;
+        if engine::scanner::execution_book_is_fresh(&book, now) {
+            coverage.fresh += 1;
+            coverage.fresh_wanted += usize::from(wanted.contains(book.key()));
+        }
+    }
+    coverage
+}
+
 async fn handle_health(
     axum::Extension(prices): axum::Extension<PriceMap>,
     State((journal, ctx)): State<(engine::journal::Journal, Arc<state::EngineContext>)>,
@@ -2383,19 +2409,7 @@ async fn handle_health(
         .iter()
         .map(|ex| {
             let prefix = format!("{ex}:");
-            let books = ctx
-                .l2_books
-                .iter()
-                .filter(|b| b.key().starts_with(&prefix))
-                .count();
-            let fresh = ctx
-                .l2_books
-                .iter()
-                .filter(|b| {
-                    b.key().starts_with(&prefix)
-                        && engine::scanner::execution_book_is_fresh(&b, now)
-                })
-                .count();
+            let coverage = book_coverage(&ctx, &prefix, now);
             let specs = ctx
                 .specifications
                 .iter()
@@ -2404,12 +2418,7 @@ async fn handle_health(
                         && engine::utils::local_timestamp_is_fresh(now, s.fetched_ms, 600_000)
                 })
                 .count();
-            let wanted_books = ctx
-                .l2_wanted
-                .iter()
-                .filter(|key| key.starts_with(&prefix))
-                .count();
-            if fresh > 0 && specs > 0 {
+            if coverage.fresh > 0 && specs > 0 {
                 market_ready_venues += 1;
             }
             let mut fresh_volumes = 0usize;
@@ -2437,7 +2446,8 @@ async fn handle_health(
                 .get(*ex)
                 .map(|stamp| now - *stamp);
             serde_json::json!({
-                "exchange": ex, "books": books, "fresh_books": fresh, "wanted_books": wanted_books,
+                "exchange": ex, "books": coverage.books, "fresh_books": coverage.fresh,
+                "wanted_books": coverage.wanted, "fresh_wanted_books": coverage.fresh_wanted,
                 "current_specs": specs, "balance_age_ms": balance_age_ms, "positions_age_ms": positions_age_ms,
                 "fresh_volumes": fresh_volumes, "expired_volumes": expired_volumes,
                 "volume_age_ms": volume_age_ms,
@@ -2533,6 +2543,40 @@ async fn handle_health(
 #[cfg(test)]
 mod diagnostic_l2_tests {
     use super::*;
+
+    #[test]
+    fn health_distinguishes_fresh_requested_books_from_other_cached_quotes() {
+        let ctx = state::EngineContext::default();
+        for key in ["binance:LIVE", "binance:OLD", "binance:ABSENT", "kucoin:LIVE"] {
+            ctx.l2_wanted.insert(key.into());
+        }
+        let live = state::L2Snapshot {
+            bids: vec![(1.0, 100.0)],
+            asks: vec![(1.01, 100.0)],
+            updated_ms: 2_000,
+            received_ms: 2_000,
+            ..Default::default()
+        };
+        for key in ["binance:LIVE", "binance:CACHED", "binance:RETAINED", "kucoin:LIVE"] {
+            ctx.l2_books.insert(key.into(), live.clone());
+        }
+        ctx.l2_books.insert("binance:OLD".into(), state::L2Snapshot {
+            received_ms: 1_249, ..live
+        });
+        assert_eq!(
+            book_coverage(&ctx, "binance:", 2_000),
+            BookCoverage { books: 4, fresh: 3, wanted: 3, fresh_wanted: 1 }
+        );
+        assert_eq!(
+            book_coverage(&ctx, "kucoin:", 2_751),
+            BookCoverage { books: 1, fresh: 0, wanted: 1, fresh_wanted: 0 }
+        );
+        ctx.l2_wanted.clear();
+        assert_eq!(
+            book_coverage(&ctx, "binance:", 2_000),
+            BookCoverage { books: 4, fresh: 3, wanted: 0, fresh_wanted: 0 }
+        );
+    }
 
     #[test]
     fn readiness_requires_an_active_profile_without_pending_accounting() {
