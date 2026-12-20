@@ -59,6 +59,7 @@ pub struct JournalOrder {
     pub request: OrderRequest,
     pub observation: OrderObservation,
 }
+type StoredOrder = (String, String, String, String, i64);
 /// Conservative bounds on when the exchange completed the observed quantity.
 /// A later fee-only observation must never move the fill across a settlement.
 #[derive(Clone, Copy, Debug)]
@@ -267,12 +268,6 @@ impl Journal {
             Ok(EntryReservation::Reserved(owner))
         }).await?)
     }
-    pub async fn entry_pending(&self, id: i64) -> anyhow::Result<bool> {
-        Ok(self.db.call(move |c| {
-            c.query_row("SELECT EXISTS(SELECT 1 FROM trades WHERE id=? AND status='ENTRY')",
-                [id], |r| r.get::<_, bool>(0)).map_err(Into::into)
-        }).await?)
-    }
     /// Advisory snapshot for candidate selection. Reservation still counts losses
     /// inside its transaction, across all profiles and including archived trades.
     pub async fn pair_loss_quarantines(
@@ -335,6 +330,41 @@ impl Journal {
             let mut s=c.prepare("SELECT leg,exchange,request,observation,updated_ms FROM execution_orders WHERE trade_id=? ORDER BY rowid")?;
             let rows=s.query_map([id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?)))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
         }).await?;
+        Self::decode_orders(id, rows)
+    }
+
+    /// Validate the supervisor snapshot in the same read as its orders.
+    /// LEFT JOIN preserves a current trade with no intents (Some(empty)).
+    pub(super) async fn supervisor_orders(
+        &self,
+        trade: &ManagedTrade,
+    ) -> anyhow::Result<Option<Vec<JournalOrder>>> {
+        let (id, state, reason) = (trade.id, trade.state.clone(), trade.reason.clone());
+        let rows = self
+            .db
+            .call(move |c| {
+                let mut statement = c.prepare(
+                    "SELECT o.leg,o.exchange,o.request,o.observation,o.updated_ms
+                 FROM trades t LEFT JOIN execution_orders o ON o.trade_id=t.id
+                 WHERE t.id=? AND t.status=? AND t.close_reason IS ?
+                   AND t.status NOT IN ('CLOSED','CANCELLED')
+                 ORDER BY o.rowid",
+                )?;
+                let mut rows = statement.query(params![id, state, reason])?;
+                let mut result: Option<Vec<StoredOrder>> = None;
+                while let Some(row) = rows.next()? {
+                    let orders = result.get_or_insert_with(Vec::new);
+                    if let Some(leg) = row.get::<_, Option<String>>(0)? {
+                        orders.push((leg, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?));
+                    }
+                }
+                Ok(result)
+            })
+            .await?;
+        rows.map(|rows| Self::decode_orders(id, rows)).transpose()
+    }
+
+    fn decode_orders(id: i64, rows: Vec<StoredOrder>) -> anyhow::Result<Vec<JournalOrder>> {
         rows.into_iter()
             .map(|(leg, exchange, r, o, updated_ms)| {
                 Ok(JournalOrder {
@@ -852,13 +882,13 @@ pub fn aggregate(orders: &[JournalOrder], leg: &str) -> LegTotals {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::engine::managed::claim;
     use crate::engine::orders::OrderState;
     use crate::state::EngineContext;
     use std::sync::Arc;
-    fn plan() -> Plan {
+    pub(in crate::engine) fn plan() -> Plan {
         Plan {
             funding_deadline_ms: None,
             funding_settlement_ms: None,
@@ -1073,7 +1103,7 @@ mod tests {
         let recovered = j.active().await.unwrap().remove(0);
         let restarted = Arc::new(EngineContext::default());
         let _supervisor = claim(&restarted, recovered.id).unwrap();
-        assert!(j.entry_pending(recovered.id).await.unwrap());
+        assert!(j.supervisor_orders(&recovered).await.unwrap().is_some());
         assert_eq!(recovered.plan.funding_deadline_ms, Some(1_900_000_000_000));
         assert_eq!(
             recovered.plan.funding_settlement_ms,
@@ -1580,8 +1610,7 @@ mod tests {
         // supervisor must recover this entry as unknown, without resending.
         drop(reservation);
         let _supervisor = claim(&ctx, row.id).unwrap();
-        assert!(j.entry_pending(row.id).await.unwrap());
-        let pending = j.orders(row.id).await.unwrap();
+        let pending = j.supervisor_orders(&row).await.unwrap().unwrap();
         assert_eq!(pending.len(), 2);
         assert!(pending.iter().all(|o| o.observation.state == OrderState::Unknown));
     }
@@ -1600,8 +1629,60 @@ mod tests {
         j.state(stale.id, "OPEN", "test").await.unwrap();
         drop(owner);
         let _supervisor = claim(&ctx, stale.id).unwrap();
-        assert!(!j.entry_pending(stale.id).await.unwrap());
+        assert!(j.supervisor_orders(&stale).await.unwrap().is_none());
         assert_eq!(j.active().await.unwrap()[0].state, "OPEN");
+    }
+
+    #[tokio::test]
+    async fn supervisor_skips_stale_state_and_reason_but_keeps_current_residuals() {
+        let j = setup().await;
+        let id = j.reserve(plan()).await.unwrap().unwrap();
+        let entry = j.active().await.unwrap().remove(0);
+        let empty = j.supervisor_orders(&entry).await.unwrap().unwrap();
+        assert!(empty.is_empty());
+        j.state(id, "OPEN", "").await.unwrap();
+        let open = j.active().await.unwrap().remove(0);
+        let mut a = order(id);
+        a.request.reduce_only = true;
+        let mut b = a.clone();
+        b.leg = "B".into();
+        b.request.client_id = "other-id".into();
+        j.state(id, "CLOSING", "TP").await.unwrap();
+        j.prepare_batch_for_send(&[b.clone(), a], None)
+            .await
+            .unwrap();
+        j.observe(&b, submission_fill()).await.unwrap();
+        assert!(j.supervisor_orders(&open).await.unwrap().is_none());
+        let closing = j.active().await.unwrap().remove(0);
+        let orders = j.supervisor_orders(&closing).await.unwrap().unwrap();
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[0].leg, "B");
+        assert_eq!(orders[0].observation, submission_fill());
+        assert_eq!(orders[1].leg, "A");
+        assert_eq!(orders[1].observation.state, OrderState::Unknown);
+
+        j.state(id, "CLOSING", "MANUAL_CLOSE").await.unwrap();
+        assert!(j.supervisor_orders(&closing).await.unwrap().is_none());
+        let manual = j.active().await.unwrap().remove(0);
+        j.state(id, "RECONCILING", "MANUAL_CLOSE").await.unwrap();
+        assert!(j.supervisor_orders(&manual).await.unwrap().is_none());
+        let current = j.active().await.unwrap().remove(0);
+        let orders = j.supervisor_orders(&current).await.unwrap().unwrap();
+        assert_eq!(orders.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_trade_is_never_an_empty_active_trade() {
+        let j = setup().await;
+        let id = j.reserve(plan()).await.unwrap().unwrap();
+        j.state(id, "CLOSING", "ENTRY_UNFILLED").await.unwrap();
+        let mut stale = j.active().await.unwrap().remove(0);
+        let empty = j.supervisor_orders(&stale).await.unwrap().unwrap();
+        assert!(empty.is_empty());
+        j.state(id, "CANCELLED", "ENTRY_UNFILLED").await.unwrap();
+        assert!(j.supervisor_orders(&stale).await.unwrap().is_none());
+        stale.state = "CANCELLED".into();
+        assert!(j.supervisor_orders(&stale).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1639,7 +1720,7 @@ mod tests {
         assert!(task.await.unwrap_err().is_panic());
         let pending = j.active().await.unwrap().remove(0);
         assert!(claim(&ctx, pending.id).is_some());
-        assert!(j.entry_pending(pending.id).await.unwrap());
+        assert!(j.supervisor_orders(&pending).await.unwrap().is_some());
     }
 
     #[tokio::test]

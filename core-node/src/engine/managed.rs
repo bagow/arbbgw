@@ -2161,13 +2161,11 @@ async fn manage(
     ctx: &Arc<EngineContext>,
     history: Option<exit_marks::Handle>,
 ) -> anyhow::Result<()> {
-    // active() may have read ENTRY just before the dispatcher published OPEN
-    // and released its guard. Only recover a genuinely interrupted entry.
-    // The next supervisor tick will process any newer state normally.
-    if t.state == "ENTRY" && !j.entry_pending(t.id).await? {
+    // active() can precede the previous owner's final write and guard release.
+    // Discard stale work before reconciliation or counting an exit a second time.
+    let Some(mut orders) = j.supervisor_orders(&t).await? else {
         return Ok(());
-    }
-    let mut orders = j.orders(t.id).await?;
+    };
     let had_pending = orders.iter().any(|o| !o.observation.state.terminal());
     for o in &orders {
         if !o.observation.state.terminal() {
@@ -2549,6 +2547,82 @@ mod transport_tests {
         assert!(wait().now_or_never().is_some());
         drop(claim(&ctx, 42).unwrap());
         assert!(wait().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_closing_snapshot_cannot_count_a_finished_hard_stop_twice() {
+        let j = journal().await;
+        let id = j
+            .reserve(crate::engine::journal::tests::plan())
+            .await
+            .unwrap()
+            .unwrap();
+        let ctx = Arc::new(EngineContext::default());
+        ctx.consecutive_failures.store(3, Ordering::Release);
+        let owner = claim(&ctx, id).unwrap();
+        j.state(id, "CLOSING", "HARD_STOP").await.unwrap();
+        let closing = j.active().await.unwrap().remove(0);
+        for reduce in [false, true] {
+            let pair = [
+                request(&closing, "A", 10.0, 1.0, reduce),
+                request(&closing, "B", 10.0, 1.1, reduce),
+            ];
+            j.prepare_batch_for_send(&pair, None).await.unwrap();
+            for o in &pair {
+                let fill = OrderObservation {
+                    order_id: Some(o.request.client_id.clone()),
+                    state: OrderState::Filled,
+                    filled_quantity: o.request.quantity,
+                    average_price: Some(o.request.limit_price),
+                    fee: Some(0.01),
+                };
+                j.observe(o, fill).await.unwrap();
+            }
+        }
+        // All receipts are already terminal. Neither pass needs a connector.
+        let keys = ExchangeKeys {
+            gate_key: String::new(),
+            gate_secret: String::new(),
+            kucoin_key: String::new(),
+            kucoin_secret: String::new(),
+            kucoin_passphrase: String::new(),
+            binance_key: String::new(),
+            binance_secret: String::new(),
+            bybit_key: String::new(),
+            bybit_secret: String::new(),
+            bitget_key: String::new(),
+            bitget_secret: String::new(),
+            bitget_passphrase: String::new(),
+            bingx_key: String::new(),
+            bingx_secret: String::new(),
+            bitmex_key: String::new(),
+            bitmex_secret: String::new(),
+            ascendex_key: String::new(),
+            ascendex_secret: String::new(),
+            xt_key: String::new(),
+            xt_secret: String::new(),
+            toobit_key: String::new(),
+            toobit_secret: String::new(),
+        };
+        let prices = PriceMap::default();
+        let http = Client::new();
+        let stale = j.active().await.unwrap().remove(0);
+        manage(closing, &j, &http, &keys, &prices, &ctx, None)
+            .await
+            .unwrap();
+        assert!(j.active().await.unwrap().is_empty());
+        assert_eq!(ctx.consecutive_failures.load(Ordering::Acquire), 4);
+        let deadline = *ctx.pair_cooldown.get("TESTUSDT").unwrap();
+        drop(owner);
+
+        let _supervisor = claim(&ctx, id).unwrap();
+        manage(stale, &j, &http, &keys, &prices, &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(ctx.consecutive_failures.load(Ordering::Acquire), 4);
+        assert!(!ctx.is_killed.load(Ordering::Acquire));
+        assert_eq!(*ctx.pair_cooldown.get("TESTUSDT").unwrap(), deadline);
+        assert_eq!(j.orders(id).await.unwrap().len(), 4);
     }
 
     #[tokio::test]
