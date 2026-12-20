@@ -1655,6 +1655,7 @@ async fn main() -> Result<()> {
                             );
                             rows.extend(engine::shadow::capture_diagnostics(
                                 &nominations,
+                                &observation_spreads,
                                 &t_e_ctx,
                                 now_ms as i64,
                                 ts.default_fee_rate,

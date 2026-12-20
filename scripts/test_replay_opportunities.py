@@ -886,6 +886,36 @@ class ReplayParityTests(unittest.TestCase):
                 self.assertEqual(trade["unresolved_reason"], "observation_gap")
                 self.assertEqual(trade["max_gap_ms"], 900)
 
+    def test_attached_discovery_uses_the_current_ticker_without_mutating_the_nomination(self):
+        rows = self._paper_samples()
+        for row in rows[:6]:
+            row["live_spread"] = dict(row["spread"], has_structural_spread=True)
+        original = copy.deepcopy(rows)
+        report = replay.summarize(rows, self.profile)
+        self.assertEqual(report["samples"], 8)
+        self.assertEqual(report["entry_check_samples"], 6)
+        self.assertEqual(report["reasons"], {"eligible": 6, "unstable_l1_nomination": 2})
+        self.assertEqual(len(report["confirmed_cycles"]), 1)
+        self.assertEqual(rows, original)
+
+    def test_only_a_matching_ticker_on_a_valid_nomination_can_supply_discovery(self):
+        row = self._paper_samples()[0]
+        self.assertIs(replay.discovery_view(row), row)
+        for field in ("pair", "exchangeA", "exchangeB", "direction"):
+            with self.subTest(field=field):
+                row["live_spread"] = dict(row["spread"], **{field: "other"})
+                self.assertIs(replay.discovery_view(row), row)
+        row["live_spread"] = dict(row["spread"], has_structural_spread=True)
+        for key, value in [("capture_reason", "outcome_followup"), ("nomination_ms", None),
+                           ("nomination_ms", row["recorded_ms"] + 1)]:
+            invalid = dict(row, **{key: value})
+            self.assertIs(replay.discovery_view(invalid), invalid)
+        row["capture_reason"] = "low_volume_l1_nomination"
+        view = replay.discovery_view(row)
+        self.assertEqual(view["capture_reason"], "discovery")
+        self.assertIsNone(view["nomination_ms"])
+        self.assertIs(view["book_a"], row["book_a"])
+
     def test_nomination_cannot_create_or_reset_ema_but_can_mark_an_exit(self):
         rows = self._paper_samples()
         for row in rows:

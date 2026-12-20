@@ -225,6 +225,13 @@ impl Followup {
     }
 }
 
+fn same_route(a: &SpreadRow, b: &SpreadRow) -> bool {
+    a.pair == b.pair
+        && a.exchange_a == b.exchange_a
+        && a.exchange_b == b.exchange_b
+        && a.direction == b.direction
+}
+
 /// Owned by the 100 ms sampler. Each discovery or diagnostic record already
 /// contains an exit mark.
 #[derive(Default)]
@@ -303,18 +310,13 @@ impl Recorder {
             .filter(requested)
             .chain(spreads.iter().filter(|row| !requested(row)))
         {
-            // Only the exact nomination replaces discovery. The opposite
-            // direction still has its own entry economics on these books.
-            if nominations.iter().any(|n| {
-                row.pair == n.row.pair
-                    && row.exchange_a == n.row.exchange_a
-                    && row.exchange_b == n.row.exchange_b
-                    && row.direction == n.row.direction
-            }) {
+            // The diagnostic record carries this exact live ticker and
+            // the frozen nomination on a single copy of the books.
+            if nominations.iter().any(|n| same_route(row, &n.row)) {
                 continue;
             }
             let Some((record, interesting)) =
-                capture_row(row, ctx, now, default_fee_rate, "discovery", None)
+                capture_row(row, ctx, now, default_fee_rate, "discovery", None, None)
             else {
                 continue;
             };
@@ -369,6 +371,7 @@ fn book_view(book: &L2Snapshot, now: i64, requested: bool) -> RecordedBook<'_> {
 
 pub fn capture_diagnostics(
     nominations: &[DiagnosticL2Nomination],
+    spreads: &[SpreadRow],
     ctx: &EngineContext,
     now: i64,
     default_fee_rate: f64,
@@ -383,6 +386,7 @@ pub fn capture_diagnostics(
                 default_fee_rate,
                 nomination.capture_reason,
                 Some(nomination.nominated_ms),
+                spreads.iter().find(|row| same_route(row, &nomination.row)),
             )
             .map(|(record, _)| record)
         })
@@ -397,6 +401,7 @@ fn capture_row(
     default_fee_rate: f64,
     capture_reason: &str,
     nomination_ms: Option<i64>,
+    live_spread: Option<&SpreadRow>,
 ) -> Option<(String, bool)> {
     if ![&row.exchange_a, &row.exchange_b].iter().all(|exchange| {
         super::exchanges::get_connector(exchange)
@@ -454,7 +459,7 @@ fn capture_row(
     // Demand is the scanner's requested set, not a subscription acknowledgement.
     // A non-requested book can still be streamed by the bounded warm-retention lane.
     // Include age explicitly: stale observations are evidence, never executable quotes.
-    let record = serde_json::json!({
+    let mut record = serde_json::json!({
         "recorded_ms":now,
         "build_sha":option_env!("BUILD_SHA"),
         "capture_reason":capture_reason,
@@ -467,9 +472,11 @@ fn capture_row(
         "fee_a":fee_a, "fee_b":fee_b,
         "fee_a_updated_ms":ctx.fee_updated_ms.get(&key_a).map(|value|*value),
         "fee_b_updated_ms":ctx.fee_updated_ms.get(&key_b).map(|value|*value)
-    })
-    .to_string();
-    Some((record, interesting))
+    });
+    if let Some(live) = live_spread {
+        record["live_spread"] = serde_json::json!(live);
+    }
+    Some((record.to_string(), interesting))
 }
 
 #[cfg(test)]
@@ -603,7 +610,7 @@ mod tests {
         let ctx = EngineContext::default();
         let mut candidate = requested_pair(&ctx, "TESTUSDT");
         let interesting = |row: &SpreadRow| {
-            capture_row(row, &ctx, 1_010, 0.0005, "discovery", None).unwrap().1
+            capture_row(row, &ctx, 1_010, 0.0005, "discovery", None, None).unwrap().1
         };
         candidate.spread = 0.3501;
         // The ticker clears the old 0.30% fee/slip estimate plus 0.05% EMA.
@@ -621,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_exact_nominated_route_leaves_discovery_and_requested_rows_stay_first() {
+    fn nomination_carries_only_the_matching_live_route_on_one_pair_of_books() {
         let ctx = EngineContext::default();
         let cached = row();
         install_books(&ctx, &cached.pair, 1_010);
@@ -636,10 +643,12 @@ mod tests {
             nominated_ms: 1_000,
             expires_ms: 16_000,
         }];
-        let rows = [cached, candidate, reverse, swapped];
+        let mut current = candidate.clone();
+        current.spread = 1.21;
+        let rows = [cached, current, reverse, swapped];
         let mut records = Recorder::default().capture(&rows, &nominations, &ctx, 1_010, 0.0005);
         assert_eq!(records.len(), 3);
-        records.extend(capture_diagnostics(&nominations, &ctx, 1_010, 0.0005));
+        records.extend(capture_diagnostics(&nominations, &rows, &ctx, 1_010, 0.0005));
         let parsed: Vec<serde_json::Value> = records.iter()
             .map(|s| serde_json::from_str(s).unwrap()).collect();
         assert_eq!(parsed.len(), 4);
@@ -648,6 +657,17 @@ mod tests {
         assert_eq!(parsed[2]["spread"]["pair"], "ZROUSDT");
         assert_eq!(parsed[3]["capture_reason"], "unstable_l1_nomination");
         assert_eq!(parsed[3]["spread"]["direction"], "binance>kucoin");
+        assert_eq!(parsed[3]["spread"]["spread"], candidate.spread);
+        assert_eq!(parsed[3]["live_spread"]["spread"], 1.21);
+        assert_eq!(parsed[3]["nomination_ms"], 1_000);
+        assert!(parsed[..3].iter().all(|record| record.get("live_spread").is_none()));
+
+        // Neither the reverse direction nor the swapped venue order may
+        // supply the current ticker after the exact route disappears.
+        let next = capture_diagnostics(&nominations, &rows[2..], &ctx, 1_110, 0.0005);
+        let retained: serde_json::Value = serde_json::from_str(&next[0]).unwrap();
+        assert!(retained.get("live_spread").is_none());
+        assert_eq!(retained["spread"], parsed[3]["spread"]);
     }
 
     #[test]
@@ -805,6 +825,7 @@ mod tests {
                 nominated_ms: 1_000,
                 expires_ms: 16_000,
             }],
+            &[],
             &ctx,
             1_010,
             0.0005,

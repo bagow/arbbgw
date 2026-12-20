@@ -68,6 +68,11 @@ def target_met(ledger):
             and math.isfinite(ledger["net_usdt"]) and ledger["net_usdt"] > 1e-8)
 
 
+def in_profile_window(sp, config):
+    return (config["min_entry_spread"] <= sp["spread"] <= config["max_entry_spread"]
+            and min(sp["volA"], sp["volB"]) >= config["min_volume_usd"])
+
+
 def trial_event(sample, config, *, confirmation_stage=False):
     """Test a fixed alternative on actual prices, without any real preflight."""
     sp = sample["spread"]
@@ -470,8 +475,7 @@ class DiscoveryL1:
             if not all(type(sp[k]) in (int, float) and math.isfinite(sp[k])
                        for k in ("spread", "volA", "volB", "structural_spread")):
                 raise ValueError("invalid discovery values")
-            if (not config["min_entry_spread"] <= sp["spread"] <= config["max_entry_spread"]
-                    or min(sp["volA"], sp["volB"]) < config["min_volume_usd"]):
+            if not in_profile_window(sp, config):
                 continue
             key = pair, direction
             if key not in selected or sp["spread"] > selected[key]["spread"]:
@@ -807,6 +811,10 @@ class Analysis:
         return event
 
     def sample(self, row, config):
+        # A retained nomination and the current ticker share one pair of
+        # books. Only no_persistence keeps the original nomination clock.
+        original = row
+        row = replay.discovery_view(original)
         now = row["recorded_ms"]
         sp = row["spread"]
         if self.last_profile != config or self.last_build != row.get("build_sha"):
@@ -838,6 +846,8 @@ class Analysis:
                     self.counters["batch_gaps_gt_750ms"] += 1
             self.last_capture_ms = now
         self.counters["sampled"] += 1
+        if row is not original:
+            self.counters["live_nomination"] += 1
         if self.forward.open or self.forward.pending:
             self.forward.mark(row)
         self.forward.history.observe(row, config)
@@ -859,15 +869,7 @@ class Analysis:
             self.counters["funding/" + why] += 1
             if "settlement_ms" in audit and row.get("nomination_ms") is None:
                 self.record_funding_check(sp, why, now, audit)
-        if (not config["min_entry_spread"] <= sp["spread"] <= config["max_entry_spread"]
-                or min(sp["volA"], sp["volB"]) < config["min_volume_usd"]):
-            if self.forward.pending:
-                if regular:
-                    self.forward.consider("profile", row, None, config)
-                    self.forward.consider("min_lot", row, None, config)
-                self.forward.consider("no_persistence", row, None, config)
-            return
-        if regular:
+        if regular and in_profile_window(sp, config):
             event, reason = (replay.evaluate_for_confirmation(row, config)
                              if funded is None else (None, "funding_priority"))
             clears_l1 = self.economics(row, config, profile_reason=reason)
@@ -894,12 +896,21 @@ class Analysis:
                 smaller = self.minimum_lot(row, config, reason)
             if smaller is not None or self.forward.pending:
                 self.forward.consider("min_lot", row, smaller, config)
-        # Keep the alternate model separate even when both accept the same sample.
-        event, reason = trial_event(row, config, confirmation_stage=True)
+        elif regular and self.forward.pending:
+            self.forward.consider("profile", row, None, config)
+            self.forward.consider("min_lot", row, None, config)
+
+        # A live spread or turnover can cross either boundary independently
+        # of the fixed values that qualified the original nomination.
+        if not in_profile_window(original["spread"], config):
+            if self.forward.pending:
+                self.forward.consider("no_persistence", original, None, config)
+            return
+        event, reason = trial_event(original, config, confirmation_stage=True)
         self.counters["paper/" + reason] += 1
-        if not regular:
+        if original.get("capture_reason") != "discovery":
             self.pairs[(name, "diagnostic_" + reason)] += 1
-        self.forward.consider("no_persistence", row, event, config)
+        self.forward.consider("no_persistence", original, event, config)
 
     def snapshot(self):
         # Keep the mixed ranking for existing readers. A busy diagnostic

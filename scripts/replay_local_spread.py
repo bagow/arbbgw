@@ -186,6 +186,7 @@ def replay_rows(rows, config, *, allow_unknown_funding=False, build=None):
     seen, observed, best = {}, {}, {}
     session = None
     for row in rows:
+        row = replay.discovery_view(row)
         sha, now = row.get("build_sha"), row["recorded_ms"]
         # A filtered-out build can separate two runs of the selected build.
         if session != sha or now < forward.last:

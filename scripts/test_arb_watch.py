@@ -968,6 +968,78 @@ class MonitorTests(unittest.TestCase):
                     self.assertEqual(trade["entry_ms"], 100_500)
                 self.assertEqual(a.counters["paper/ioc_hard_stop"], 3 if reject_last else 2)
 
+    def test_live_ticker_and_nomination_share_one_book_update(self):
+        a = watch.Analysis()
+        for row in self.samples[:6]:
+            live = dict(row["spread"], spread=1.2, has_structural_spread=True,
+                        sourceMsA=row["recorded_ms"], sourceMsB=row["recorded_ms"])
+            sample = dict(row, live_spread=live, funding_a=dict(next_ts=3_600_000, rate=0),
+                          funding_b=dict(next_ts=3_600_000, rate=0))
+            a.sample(sample, self.profile)
+            self.assertEqual(sample["nomination_ms"], 99_950)
+            self.assertEqual(sample["spread"]["spread"], 1.1)
+        for key in ("sampled", "batches", "live_nomination", "profile/eligible", "paper/eligible",
+                    "ema_next/eligible", "tight_next/eligible", "funding/funding_window"):
+            self.assertEqual(a.counters[key], 6, key)
+        self.assertEqual(a.pairs["TESTUSDT", "diagnostic_eligible"], 6)
+        self.assertEqual(a.snapshot()["profile_routes"][0]["peak_spread_pct"], 1.2)
+        for lane in ("profile", "no_persistence", "ema_next", "tight_next"):
+            self.assertEqual(a.forward.open[lane, "TESTUSDT"]["entry"]["recorded_ms"], 100_500)
+
+    def test_missing_or_mismatched_live_ticker_breaks_only_discovery_confirmation(self):
+        for change in (None, dict(pair="OTHERUSDT"), dict(exchangeA="other"),
+                       dict(exchangeB="other"), dict(direction="kucoin>binance")):
+            with self.subTest(change=change):
+                a = watch.Analysis()
+                for n, row in enumerate(self.samples[:6]):
+                    live = dict(row["spread"], has_structural_spread=True)
+                    if n == 3:
+                        live = None if change is None else dict(live, **change)
+                    a.sample(dict(row, live_spread=live), self.profile)
+                self.assertEqual(a.counters["profile/eligible"], 5)
+                self.assertEqual(a.counters["paper/eligible"], 6)
+                self.assertEqual(set(a.forward.open), {("no_persistence", "TESTUSDT")})
+
+    def test_new_nomination_restarts_only_its_own_confirmation(self):
+        a = watch.Analysis()
+        for n, row in enumerate(self.samples[:6]):
+            live = dict(row["spread"], has_structural_spread=True)
+            a.sample(dict(row, live_spread=live, nomination_ms=99_950 if n < 3 else 100_300),
+                     self.profile)
+        self.assertIn(("profile", "TESTUSDT"), a.forward.open)
+        self.assertNotIn(("no_persistence", "TESTUSDT"), a.forward.open)
+        pending = a.forward.pending["no_persistence", "TESTUSDT", "binance>kucoin", 100_300]
+        self.assertEqual([e["recorded_ms"] for e in pending], [100_300, 100_400, 100_500])
+
+    def test_live_and_frozen_tickers_have_independent_profile_windows(self):
+        for frozen_outside in (True, False):
+            with self.subTest(frozen_outside=frozen_outside):
+                a = watch.Analysis()
+                for row in self.samples[:6]:
+                    frozen = row["spread"]
+                    live = dict(frozen, has_structural_spread=True)
+                    if frozen_outside:
+                        frozen = dict(frozen, volB=400_000)
+                    else:
+                        live["spread"] = 0.1
+                    a.sample(dict(row, spread=frozen, live_spread=live), self.profile)
+                self.assertEqual(a.counters["profile/eligible"], 6 if frozen_outside else 0)
+                self.assertEqual(a.counters["paper/eligible"], 0 if frozen_outside else 6)
+                self.assertEqual(("profile", "TESTUSDT") in a.forward.open, frozen_outside)
+                self.assertEqual(("no_persistence", "TESTUSDT") in a.forward.open, not frozen_outside)
+
+    def test_mark_uses_current_ticker_for_l1_stop_on_a_retained_route(self):
+        fixture = fixtures.ReplayParityTests()
+        fixture.setUp()
+        rows = fixture._l1_exit_samples()
+        profile = dict(self.profile, **fixture.profile)
+        a = watch.Analysis()
+        frozen = dict(rows[0]["spread"], has_structural_spread=False)
+        for row in rows[:8]:
+            a.sample(dict(row, capture_reason="unstable_l1_nomination", nomination_ms=99_950,
+                          spread=frozen, live_spread=row["spread"]), profile)
+        self.assertEqual(a.forward.totals["profile"]["L1_HARD_STOP"], 1)
+
     def test_smaller_lot_needs_admissible_limits_on_confirmation(self):
         a = watch.Analysis()
         for ms in (0, 250):

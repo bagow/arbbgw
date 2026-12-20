@@ -1074,6 +1074,7 @@ def l1_exit_guard(entry, sample, hard_stop, position):
     The supervisor uses the ticker only for risk. A crossed stop tells us
     nothing about the price available for the full market close.
     """
+    sample = discovery_view(sample)
     route = entry["route"]
     if hard_stop <= 0 or books_for_route(sample, route) is None:
         return None
@@ -1250,7 +1251,26 @@ def new_replay_state():
     }
 
 
+def discovery_view(sample):
+    """Use a same-cycle ticker alongside a frozen nomination, never the nomination itself."""
+    live = sample.get("live_spread")
+    if not isinstance(live, dict) or sample.get("capture_reason") not in NOMINATION_REASONS:
+        return sample
+    original = sample.get("spread")
+    stamp = sample.get("nomination_ms")
+    now = sample.get("recorded_ms")
+    if (not isinstance(original, dict) or type(stamp) is not int or type(now) is not int
+            or not 0 < stamp <= now):
+        return sample
+    for field in ("pair", "exchangeA", "exchangeB", "direction"):
+        value = original.get(field)
+        if not isinstance(value, str) or not value or live.get(field) != value:
+            return sample
+    return dict(sample, spread=live, capture_reason="discovery", nomination_ms=None)
+
+
 def observe_sample(sample, profile, state):
+    sample = discovery_view(sample)
     capture = sample.get("capture_reason")
     legacy = capture is None and sample.get("nomination_ms") is None
     if capture != "discovery" and not legacy:
@@ -1354,7 +1374,7 @@ def summarize_evaluated(
         "effective_profile": profile,
         "fee_overrides": profile.get("fee_overrides") or {},
         "limitations": [
-            "Entry checks cover discovery and unlabelled legacy rows without a nomination. Other capture types appear in reasons and can supply exit books.",
+            "Entry checks cover discovery, matching live tickers attached to nominations, and unlabelled legacy rows without a nomination. A retained ticker alone cannot authorize an entry.",
             "Rejection counts include unrequested cached books. Use the demand-aware shadow audit for feed quality.",
             "Recorded snapshots cannot prove fills, queue position, or prices between samples.",
             "Older books without received_ms use exchange event times for skew. Their local freshness cannot be established.",
@@ -1619,7 +1639,7 @@ def main():
                     "The nominated structural/volume gate and fee-timestamp gate are intentionally bypassed for diagnosis.",
                     "Paper trades assume full VWAP fills at the first confirmed opportunity with the frozen nomination baseline.",
                     "Private readiness and funding blackout are unverified. Missing quotes can hide earlier exits.",
-                    "Saved nominations and followups cannot verify an L1 stop without a contemporaneous discovery ticker.",
+                    "A saved nomination needs its matching live ticker to verify an L1 stop. Followups have no ticker.",
                     "Observation gaps over 750 ms end the exit scan with UNRESOLVED and null PnL.",
                     "Each nomination is independent. These estimates are excluded from realized PnL.",
                 ],

@@ -118,6 +118,15 @@ class LocalSpreadTests(unittest.TestCase):
             value["book_a"]["asks"] = [[100.01, .01]]
         self.assertNotIn("binance>kucoin", self.replay(old + [row])["best_by_direction"])
 
+    def test_live_ticker_in_a_nomination_matches_discovery_without_duplicate_books(self):
+        rows = past() + excursion()
+        expected = self.replay(rows)
+        for row in rows:
+            if row["capture_reason"] == "discovery":
+                row.update(capture_reason="unstable_l1_nomination", nomination_ms=90_000,
+                           live_spread=dict(row["spread"]))
+        self.assertEqual(self.replay(rows), expected)
+
     def test_duplicate_opposite_nomination_and_followups_do_not_open_positions(self):
         rows = past() + excursion()
         doubled = self.replay([x for row in rows for x in (row, row)])
