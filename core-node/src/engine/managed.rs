@@ -2099,6 +2099,57 @@ pub fn supervise(
         }
     });
 }
+
+// Subtracting two large decimal fills as f64 can make a genuine last lot
+// look off-grid. Prove each receipt independently before subtracting in wire
+// units. Never round the difference or a smaller position from the account.
+fn exact_exit_residual(orders: &[JournalOrder], leg: &str, step: f64) -> Option<f64> {
+    const SCALE: f64 = 100_000_000.0;
+    const MAX_UNITS: u64 = (1_u64 << 53) - 1;
+    let grid = (step * SCALE).round() as u64;
+    if grid == 0 || grid > MAX_UNITS || grid as f64 / SCALE != step {
+        return None;
+    }
+    let (mut opened, mut closed) = (0_u64, 0_u64);
+    for o in orders.iter().filter(|o| o.leg == leg) {
+        let q = o.observation.filled_quantity;
+        if !o.observation.state.terminal() || o.request.multiplier != step {
+            return None;
+        }
+        let count = (q / step).round() as u64;
+        let units = count.checked_mul(grid)?;
+        // Binance reports decimal base quantities. Contract venues can
+        // produce a different last bit by multiplying the count by step.
+        let from_contracts =
+            matches!(o.exchange.as_str(), "kucoin" | "gate") && count as f64 * step == q;
+        if units > MAX_UNITS || (units as f64 / SCALE != q && !from_contracts) {
+            return None;
+        }
+        if o.request.reduce_only {
+            closed = closed.checked_add(units)?;
+        } else {
+            opened = opened.checked_add(units)?;
+        }
+    }
+    let remaining = opened.checked_sub(closed)?;
+    (closed > 0 && remaining > 0 && opened <= MAX_UNITS).then_some(remaining as f64 / SCALE)
+}
+
+fn exit_quantity(
+    orders: &[JournalOrder],
+    leg: &str,
+    step: f64,
+    owned: f64,
+    observed: Option<f64>,
+) -> f64 {
+    let owned = if owned > 1e-9 && !super::orders::contract_count_is_integral(owned / step) {
+        exact_exit_residual(orders, leg, step).unwrap_or(owned)
+    } else {
+        owned
+    };
+    observed.map(|actual| actual.min(owned)).unwrap_or(owned)
+}
+
 // This guard only applies after all previous order outcomes are terminal.
 // It must never delay the first attempt, a partial fill or the other leg.
 fn last_rejected_exit(orders: &[JournalOrder], leg: &str) -> Option<i64> {
@@ -2404,12 +2455,13 @@ async fn manage(
     let mut waiting = false;
     for (leg, qty, px) in legs {
         let a_leg = leg == "A";
+        let step = if a_leg { s.mult_a } else { s.mult_b };
         let observed = if now_ms() - t.created_ms >= 10_000 {
             super::account_monitor::observed_remaining(
                 ctx,
                 if a_leg { &s.exchange_a } else { &s.exchange_b },
                 &s.pair,
-                if a_leg { s.mult_a } else { s.mult_b },
+                step,
                 if a_leg { !s.is_a_higher } else { s.is_a_higher },
                 t.created_ms + 10_000,
             )
@@ -2417,7 +2469,7 @@ async fn manage(
             None
         };
         let owned = qty;
-        let qty = observed.map(|actual| actual.min(owned)).unwrap_or(owned);
+        let qty = exit_quantity(&orders, leg, step, owned, observed);
         if qty <= 1e-9 {
             // A zero account snapshot cannot replace a missing ledger fill.
             waiting |= owned > 1e-9;
@@ -3607,6 +3659,114 @@ mod transport_tests {
         let pending = j.orders(42).await.unwrap();
         assert_eq!(pending.len(), 2);
         assert!(pending.iter().all(|o| !o.observation.state.terminal()));
+    }
+
+    fn partial_exit_fills(step: f64, open: f64, close: f64) -> [JournalOrder; 2] {
+        let mut a = order();
+        a.request.multiplier = step;
+        a.request.quantity = open;
+        a.observation = OrderObservation {
+            order_id: Some("first".into()),
+            state: OrderState::Filled,
+            filled_quantity: open,
+            average_price: Some(1.0),
+            fee: None,
+        };
+        let mut b = a.clone();
+        b.request.client_id = "partial-exit".into();
+        b.request.reduce_only = true;
+        b.request.is_buy = false;
+        b.observation.order_id = Some("second".into());
+        b.observation.state = OrderState::Cancelled;
+        b.observation.filled_quantity = close;
+        [a, b]
+    }
+
+    #[tokio::test]
+    async fn partial_exit_does_not_block_the_last_lot_or_the_peer_exit() {
+        for (step, opened, closed) in [(0.01, 138.40, 138.39), (0.001, 16.002, 16.001)] {
+            let fills = partial_exit_fills(step, opened, closed);
+            let owned = aggregate(&fills, "A").remaining();
+            let mut batch = exit_orders();
+            batch[0].request.is_buy = false;
+            batch[0].request.multiplier = step;
+            batch[0].request.quantity = owned;
+            assert!(batch[0].request.validate().is_err());
+            let qty = exit_quantity(&fills, "A", step, owned, None);
+            assert_eq!(qty, step);
+            batch[0].request.quantity = qty;
+            let j = journal().await;
+            let fake = LostAck {
+                submits: std::sync::atomic::AtomicU32::new(0),
+            };
+            dispatch_exit_batch(&j, &batch, None, |o| dispatch_using(&j, o, &fake))
+                .await
+                .unwrap();
+            assert_eq!(fake.submits.load(Ordering::Relaxed), 2);
+            let stored = j.orders(42).await.unwrap();
+            assert_eq!(stored.len(), 2);
+            assert_eq!(stored[0].request.quantity, step);
+            assert!(stored.iter().all(|o| o.request.reduce_only));
+        }
+    }
+
+    #[test]
+    fn exact_residual_preserves_account_caps_and_rejects_unproven_fills() {
+        let mut fills = partial_exit_fills(0.01, 138.40, 138.39);
+        let owned = aggregate(&fills, "A").remaining();
+        for cap in [0.0, 0.009] {
+            assert_eq!(exit_quantity(&fills, "A", 0.01, owned, Some(cap)), cap);
+        }
+        assert_eq!(exit_quantity(&fills, "A", 0.01, owned, Some(1.0)), 0.01);
+        fills[1].request.multiplier = 0.1;
+        assert_eq!(exact_exit_residual(&fills, "A", 0.01), None);
+        fills[1].request.multiplier = 0.01;
+        fills[1].observation.state = OrderState::PartiallyFilled;
+        assert_eq!(exact_exit_residual(&fills, "A", 0.01), None);
+        fills[1].observation.state = OrderState::Cancelled;
+        for q in [138.389, 138.41, f64::NAN, f64::MAX] {
+            fills[1].observation.filled_quantity = q;
+            assert_eq!(exact_exit_residual(&fills, "A", 0.01), None);
+        }
+        let fills = partial_exit_fills(0.01, 138.40, 138.389);
+        let owned = aggregate(&fills, "A").remaining();
+        assert_eq!(exit_quantity(&fills, "A", 0.01, owned, None), owned);
+        assert!(!crate::engine::orders::contract_count_is_integral(owned / 0.01));
+    }
+
+    #[test]
+    fn smaller_account_balance_still_caps_an_exact_multi_fill_residual() {
+        let [a, b] = partial_exit_fills(0.01, 137.80, 68.96);
+        let mut c = b.clone();
+        c.request.client_id = "another-exit".into();
+        c.observation.order_id = Some("third".into());
+        c.request.quantity = 68.84;
+        c.observation.filled_quantity = 68.82;
+        let fills = [a, b, c];
+        let owned = aggregate(&fills, "A").remaining();
+        assert!(!crate::engine::orders::contract_count_is_integral(owned / 0.01));
+        let close = |cap| exit_quantity(&fills, "A", 0.01, owned, cap);
+        assert_eq!(close(None), 0.02);
+        assert_eq!(close(Some(0.01)), 0.01);
+        assert_eq!(close(Some(0.0)), 0.0);
+        let [mut req, _] = exit_orders();
+        req.request.multiplier = 0.01;
+        req.request.quantity = close(Some(0.015));
+        assert!(req.request.validate().is_err());
+    }
+
+    #[test]
+    fn exact_residual_accepts_contract_products_and_sums_several_exits() {
+        let [mut a, mut b] = partial_exit_fills(0.1, 40962.0 * 0.1, 40958.0 * 0.1);
+        a.exchange = "kucoin".into();
+        b.exchange = "kucoin".into();
+        let mut c = b.clone();
+        c.request.client_id = "another-exit".into();
+        c.observation.order_id = Some("third".into());
+        c.observation.filled_quantity = 3.0 * 0.1;
+        assert_ne!(c.observation.filled_quantity, 0.3);
+        let [_, other] = exit_orders();
+        assert_eq!(exact_exit_residual(&[a, b, c, other], "A", 0.1), Some(0.1));
     }
 
     #[tokio::test]
