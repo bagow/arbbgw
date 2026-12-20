@@ -13,6 +13,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 // ─── Exchange keys ────────────────────────────────────────────────────────────
 
+#[cfg_attr(test, derive(Default))]
 #[derive(Clone)]
 pub struct ExchangeKeys {
     pub gate_key: String,

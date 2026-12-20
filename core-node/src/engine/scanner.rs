@@ -566,17 +566,68 @@ fn scan_grids(
     }).then_some([a, b])
 }
 
+fn price_matches(row: &SpreadRow, profile: &TradingSettings) -> bool {
+    profile.is_active
+        && !profile.disabled_exchanges.contains(&row.exchange_a)
+        && !profile.disabled_exchanges.contains(&row.exchange_b)
+        && row.spread >= profile.min_entry_spread
+        && row.spread <= profile.max_entry_spread
+        && row.vol_a >= profile.min_volume_millions * 1_000_000.0
+        && row.vol_b >= profile.min_volume_millions * 1_000_000.0
+}
+
+fn stable_direction(row: &SpreadRow) -> bool {
+    super::scanner_common::directional_structural_regime_is_stable(
+        row.structural_verified,
+        row.has_structural_spread,
+        row.structural_min,
+        row.structural_max,
+    )
+}
+
+// Shared between the actual profile check and the diagnostic estimate
+// while depth is missing. Never reuse a pending estimate on the entry path.
+fn ema_entry_reserve(
+    row: &SpreadRow,
+    profile: &TradingSettings,
+    ts: &TechnicalSettings,
+    l1_break_even_pct: f64,
+) -> Option<f64> {
+    if !stable_direction(row) || !l1_break_even_pct.is_finite() {
+        return None;
+    }
+    let reserve = super::scanner_common::configured_structural_reserve(
+        profile.min_structural_deviation,
+        row.structural_verified,
+        row.structural_spread,
+    )?;
+    let deviation = row.spread - reserve - l1_break_even_pct;
+    ((profile.min_structural_deviation <= 0.0 || deviation >= profile.min_structural_deviation)
+        && deviation > 0.0
+        && (ts.k_sigma <= 0.0
+            || row.spread_sigma_pct <= 0.0
+            || deviation >= ts.k_sigma * row.spread_sigma_pct))
+        .then_some(reserve)
+}
+
+#[derive(Default)]
+struct GridSkips {
+    total: u64,
+    price: u64,
+}
+
 fn scannable_routes<'a>(
     spreads: &'a [SpreadRow],
     profiles: &'a [TradingSettings],
     ctx: &'a EngineContext,
     ts: &'a TechnicalSettings,
     now: i64,
-    skipped: &'a mut u64,
+    skipped: &'a mut GridSkips,
 ) -> impl Iterator<Item = (&'a SpreadRow, [ScanLeg; 2])> + 'a {
     spreads.iter().filter_map(move |row| {
         let Some(grids) = scan_grids(row, profiles, ctx, ts, now) else {
-            *skipped += 1;
+            skipped.total += 1;
+            skipped.price += u64::from(profiles.iter().any(|p| price_matches(row, p)));
             return None;
         };
         Some((row, grids))
@@ -623,14 +674,28 @@ pub fn generate_signals(
     }
 
     let mut considered = 0usize;
-    let mut specification_skips = 0u64;
+    let mut skipped = GridSkips::default();
     let mut specification_rejections = 0u64;
     let mut profile_window_rows = 0u64;
+    // Partition the price window once per row before multi-profile evaluation.
+    // The existing pending counters also include funding-only watches.
+    let mut window_access = 0u64;
+    let mut window_cooldown = 0u64;
+    let mut window_health = 0u64;
+    let mut window_ticker = 0u64;
+    let mut window_unrequested = 0u64;
+    let mut window_pending_history = 0u64;
+    let mut window_pending_regime = 0u64;
+    let mut window_pending_cost = 0u64;
+    let mut window_pending_ema = 0u64;
+    let mut window_listing = 0u64;
+    let mut window_cost = 0u64;
+    let mut window_evaluated = 0u64;
     let mut funding_watch_rows = 0u64;
     for (row, [
         ScanLeg { key: key_a, spec: spec_a, step: mult_a, tick: tick_a },
         ScanLeg { key: key_b, spec: spec_b, step: mult_b, tick: tick_b },
-    ]) in scannable_routes(spreads, profiles, e_ctx, ts, now, &mut specification_skips) {
+    ]) in scannable_routes(spreads, profiles, e_ctx, ts, now, &mut skipped) {
         considered += 1;
         // Funnel counters are accumulated in this single main pass instead of
         // re-scanning the whole spread list with duplicated predicates.
@@ -646,17 +711,9 @@ pub fn generate_signals(
         if funding_watch {
             funding_watch_rows += 1;
         }
-        if profiles.iter().any(|profile| {
-            profile.is_active
-                && !profile.disabled_exchanges.contains(&row.exchange_a)
-                && !profile.disabled_exchanges.contains(&row.exchange_b)
-                && row.spread >= profile.min_entry_spread
-                && row.spread <= profile.max_entry_spread
-                && row.vol_a >= profile.min_volume_millions * 1_000_000.0
-                && row.vol_b >= profile.min_volume_millions * 1_000_000.0
-        }) {
-            profile_window_rows += 1;
-        }
+        let price_profile = profiles.iter().find(|p| price_matches(row, p));
+        let price_row = u64::from(price_profile.is_some());
+        profile_window_rows += price_row;
         if log_diag {
             tracing::debug!(
                 "[scanner] TRACE {} ({} vs {}) spread={:.4}% verified={} dir={}",
@@ -664,8 +721,15 @@ pub fn generate_signals(
                 row.structural_verified, row.direction
             );
         }
-        if [&row.exchange_a,&row.exchange_b].iter().any(|ex|!crate::engine::exchanges::get_connector(ex).map(|c|c.supports_managed_orders()).unwrap_or(false)){continue;}
+        if [&row.exchange_a, &row.exchange_b].iter().any(|ex| {
+            !crate::engine::exchanges::get_connector(ex)
+                .is_some_and(|c| c.supports_managed_orders())
+        }) {
+            window_access += price_row;
+            continue;
+        }
         if !keys.supports(&row.exchange_a) || !keys.supports(&row.exchange_b) {
+            window_access += price_row;
             if log_diag {
                 tracing::debug!("[scanner] TRACE {} → SKIP: keys not supported ({} or {})", row.pair, row.exchange_a, row.exchange_b);
             }
@@ -677,6 +741,7 @@ pub fn generate_signals(
         if cooldown_active(cd_a, now, ts.exchange_cooldown_ms)
             || cooldown_active(cd_b, now, ts.exchange_cooldown_ms)
         {
+            window_cooldown += price_row;
             if log_diag {
                 tracing::debug!("[scanner] TRACE {} → SKIP: exchange cooldown", row.pair);
             }
@@ -688,6 +753,7 @@ pub fn generate_signals(
         // quarantine once the deadline expires.
         let cd_pair = pair_cd.get(&row.pair).map(|v| *v).unwrap_or(0);
         if crate::engine::utils::blocked_until_active(cd_pair, now) {
+            window_cooldown += price_row;
             if log_diag {
                 tracing::debug!("[scanner] TRACE {} → SKIP: pair cooldown", row.pair);
             }
@@ -696,6 +762,7 @@ pub fn generate_signals(
 
         // ── HEALTH & RISK GUARD ──
         if !crate::engine::risk_manager::verify_trade_health(&row.exchange_a, &row.exchange_b, e_ctx) {
+            window_health += price_row;
             if log_diag {
                 tracing::debug!("[scanner] TRACE {} → SKIP: health check failed ({} or {})", row.pair, row.exchange_a, row.exchange_b);
             }
@@ -714,15 +781,18 @@ pub fn generate_signals(
                 && ((row.spread >= p.min_entry_spread && row.spread <= p.max_entry_spread)
                     || (funding_watch && row.spread.abs() <= p.max_entry_spread))
         });
-        let matching_profile = profiles.iter().find(|profile| {
-            profile.is_active
-                && !profile.disabled_exchanges.contains(&row.exchange_a)
-                && !profile.disabled_exchanges.contains(&row.exchange_b)
-                && ((row.spread >= profile.min_entry_spread
-                    && row.spread <= profile.max_entry_spread)
-                    || (funding_watch && row.spread.abs() <= profile.max_entry_spread))
-                && row.vol_a >= profile.min_volume_millions * 1_000_000.0
-                && row.vol_b >= profile.min_volume_millions * 1_000_000.0
+        let matching_profile = price_profile.or_else(|| {
+            if !funding_watch {
+                return None;
+            }
+            profiles.iter().find(|profile| {
+                profile.is_active
+                    && !profile.disabled_exchanges.contains(&row.exchange_a)
+                    && !profile.disabled_exchanges.contains(&row.exchange_b)
+                    && row.spread.abs() <= profile.max_entry_spread
+                    && row.vol_a >= profile.min_volume_millions * 1_000_000.0
+                    && row.vol_b >= profile.min_volume_millions * 1_000_000.0
+            })
         });
         let worth_diag = log_diag && in_profile_window;
 
@@ -740,6 +810,7 @@ pub fn generate_signals(
                 let intra_a = (ask_a - bid_a) / bid_a.max(1e-12) * 100.0;
                 let intra_b = (ask_b - bid_b) / bid_b.max(1e-12) * 100.0;
                 if intra_a > ts.intra_spread_max_pct || intra_b > ts.intra_spread_max_pct {
+                    window_ticker += price_row;
                     if worth_diag {
                         tracing::debug!("[scanner] REJECT {} spread={:.4}% -> intra_spread too wide ({:.2}%/{:.2}% > max {:.2}%)", row.pair, row.spread, intra_a, intra_b, ts.intra_spread_max_pct);
                     }
@@ -747,6 +818,7 @@ pub fn generate_signals(
                 }
             }
             _ => {
+                window_ticker += price_row;
                 if worth_diag {
                     tracing::debug!(
                         "[scanner] REJECT {} spread={:.4}% -> no price data for {}/{}",
@@ -772,11 +844,35 @@ pub fn generate_signals(
             if let Some(profile) = matching_profile {
                 let wanted_a = e_ctx.l2_wanted.contains(&key_a);
                 let wanted_b = e_ctx.l2_wanted.contains(&key_b);
-                // Only count and log as pending if this route was actually requested / wanted by collectors
+                if price_profile.is_some() {
+                    if !wanted_a && !wanted_b {
+                        window_unrequested += 1;
+                    } else if !row.structural_verified {
+                        window_pending_history += 1;
+                    } else if !stable_direction(row) {
+                        window_pending_regime += 1;
+                    } else {
+                        let fee = |exchange| {
+                            get_exchange_fee(exchange, &row.pair, ts.default_fee_rate, e_ctx)
+                        };
+                        let cost = super::scanner_common::directional_ioc_break_even_pct(
+                            fee(&row.exchange_a), fee(&row.exchange_b), is_a_higher, row.spread,
+                        );
+                        if profiles.iter().any(|p| {
+                            price_matches(row, p) && ema_entry_reserve(row, p, ts, cost).is_some()
+                        }) {
+                            window_pending_ema += 1;
+                        } else {
+                            window_pending_cost += 1;
+                        }
+                    }
+                }
+                // A funding-only wait must not suppress a brief price excursion.
+                let source = if price_profile.is_some() { "price" } else { "funding" };
                 if wanted_a || wanted_b {
                     profile_l2_pending_rows += 1;
                     let route = format!(
-                        "{}:{}:{}:{}",
+                        "{source}:{}:{}:{}:{}",
                         profile.id, row.pair, row.exchange_a, row.exchange_b,
                     );
                     if should_log_l2_pending(&route, now) {
@@ -789,7 +885,7 @@ pub fn generate_signals(
                             .get(&key_b)
                             .map(|book| now.saturating_sub(book.updated_ms));
                         tracing::info!(
-                            "[scanner] PROFILE_L2_PENDING pair={} direction={} profile={} l1={:.4}% vol_a=${:.0} vol_b=${:.0} structural={:.4}% verified={} persistent={} age_a_ms={:?} age_b_ms={:?} wanted_a={} wanted_b={}",
+                            "[scanner] PROFILE_L2_PENDING pair={} direction={} profile={} l1={:.4}% vol_a=${:.0} vol_b=${:.0} structural={:.4}% verified={} persistent={} age_a_ms={:?} age_b_ms={:?} wanted_a={} wanted_b={} source={source}",
                             row.pair,
                             row.direction,
                             profile.id,
@@ -824,6 +920,7 @@ pub fn generate_signals(
                 let intra_a = (ask_a - bid_a) / bid_a.max(1e-12) * 100.0;
                 let intra_b = (ask_b - bid_b) / bid_b.max(1e-12) * 100.0;
                 if intra_a > ts.intra_spread_max_pct || intra_b > ts.intra_spread_max_pct {
+                    window_ticker += price_row;
                     if worth_diag {
                         tracing::debug!("[scanner] REJECT {} spread={:.4}% -> intra_spread too wide ({:.2}%/{:.2}% > max {:.2}%)", row.pair, row.spread, intra_a, intra_b, ts.intra_spread_max_pct);
                     }
@@ -831,6 +928,7 @@ pub fn generate_signals(
                 }
             }
             _ => {
+                window_ticker += price_row;
                 if worth_diag {
                     tracing::debug!(
                         "[scanner] REJECT {} spread={:.4}% -> no price data for {}/{}",
@@ -850,6 +948,7 @@ pub fn generate_signals(
         );
 
         if final_oldest_elapsed < min_age_secs {
+            window_listing += price_row;
             if worth_diag {
                 tracing::debug!(
                     "[scanner] REJECT {} ({} vs {}) spread={:.4}% -> listing too young",
@@ -869,8 +968,11 @@ pub fn generate_signals(
         };
         let l1_break_even_pct = costs_at(row.spread);
         if !l1_break_even_pct.is_finite() {
+            window_cost += price_row;
             continue;
         }
+
+        window_evaluated += price_row;
 
         // ── PROFILE EVALUATION ──
         for profile in profiles {
@@ -906,35 +1008,8 @@ pub fn generate_signals(
             };
 
             let ema_structural_reserve = ema_window
-                .then(|| {
-                    crate::engine::scanner_common::directional_structural_regime_is_stable(
-                        row.structural_verified,
-                        row.has_structural_spread,
-                        row.structural_min,
-                        row.structural_max,
-                    )
-                    .then(|| {
-                        crate::engine::scanner_common::configured_structural_reserve(
-                            profile.min_structural_deviation,
-                            row.structural_verified,
-                            row.structural_spread,
-                        )
-                    })
-                    .flatten()
-                })
-                .flatten()
-                .filter(|reserve| {
-                    let structural_deviation = row.spread - *reserve - l1_break_even_pct;
-                    (profile.min_structural_deviation <= 0.0
-                        || structural_deviation >= profile.min_structural_deviation)
-                        && structural_deviation > 0.0
-                        // Optional z-score floor: the excursion must be large
-                        // relative to the premium's own dispersion, not just
-                        // above its mean. k_sigma = 0 disables it.
-                        && (ts.k_sigma <= 0.0
-                            || row.spread_sigma_pct <= 0.0
-                            || structural_deviation >= ts.k_sigma * row.spread_sigma_pct)
-                });
+                .then(|| ema_entry_reserve(row, profile, ts, l1_break_even_pct))
+                .flatten();
             if capture_context.is_none() && ema_structural_reserve.is_none() {
                 structural_rejections += 1;
                 if let Some(p) = &diag_prefix {
@@ -1266,6 +1341,12 @@ pub fn generate_signals(
                 || key.ends_with("_observations_total")
                 || key.ends_with("_total")
         });
+    // filter_map(...).take(limit) consumes exactly these two groups. Look
+    // only at the unvisited suffix, without touching any more venue state.
+    let specification_skips = skipped.total;
+    let skipped_by_limit = spreads[considered + specification_skips as usize..].iter()
+        .filter(|row| profiles.iter().any(|p| price_matches(row, p)))
+        .count() as u64;
     let cycle_metrics = [
         ("updated_ms", now.max(0) as u64),
         ("spreads_available", spreads.len() as u64),
@@ -1305,7 +1386,21 @@ pub fn generate_signals(
         e_ctx.scanner_status.insert(key.to_string(), value);
     }
     for (key, value) in [
-        ("profile_window_rows", profile_window_rows as u64),
+        ("profile_window_rows", profile_window_rows),
+        ("spread_skipped_grid", skipped.price),
+        ("spread_skipped_limit", skipped_by_limit),
+        ("spread_window_access", window_access),
+        ("spread_window_cooldown", window_cooldown),
+        ("spread_window_health", window_health),
+        ("spread_window_ticker", window_ticker),
+        ("spread_window_unrequested", window_unrequested),
+        ("spread_window_pending_history", window_pending_history),
+        ("spread_window_pending_regime", window_pending_regime),
+        ("spread_window_pending_cost", window_pending_cost),
+        ("spread_window_pending_ema", window_pending_ema),
+        ("spread_window_listing", window_listing),
+        ("spread_window_cost", window_cost),
+        ("spread_window_evaluated", window_evaluated),
         ("funding_watch_rows", funding_watch_rows as u64),
         ("funding_capture_signals", funding_capture_signals as u64),
         ("profile_l2_pending_rows", profile_l2_pending_rows),
@@ -1559,6 +1654,124 @@ mod l2_gate_tests {
     }
 
     #[test]
+    fn price_window_explains_waits_once_across_profiles_and_separates_funding() {
+        use crate::engine::specification::Specification;
+        let ctx = EngineContext::default();
+        let prices = PriceMap::default();
+        let keys = ExchangeKeys {
+            binance_key: "test".into(),
+            kucoin_key: "test".into(),
+            ..Default::default()
+        };
+        let now = now_ms();
+        let mut row = test_route(now);
+        row.pair = "WINDOWUSDT".into();
+        row.spread = 1.0819;
+        row.structural_verified = true;
+        row.has_structural_spread = true;
+        row.structural_spread = 0.9394;
+        let profile = TradingSettings {
+            is_active: true,
+            trade_volume: 6.0,
+            min_entry_spread: 1.0,
+            max_entry_spread: 5.0,
+            min_volume_millions: 0.5,
+            min_structural_deviation: 0.35,
+            disabled_exchanges: vec![],
+            ..Default::default()
+        };
+        let mut other = profile.clone();
+        other.id = "other".into();
+        let profiles = [profile, other];
+        let ts = TechnicalSettings {
+            default_fee_rate: 0.0005,
+            max_spreads_per_cycle: 6,
+            vol_tolerance_pct: 15.0,
+            binance_min_notional: 5.05,
+            ..Default::default()
+        };
+        for venue in ["binance", "kucoin"] {
+            let key = format!("{venue}:{}", row.pair);
+            ctx.multipliers.insert(key.clone(), 0.001);
+            ctx.tick_sizes.insert(key.clone(), 0.01);
+            ctx.specifications.insert(key.clone(), Specification {
+                fetched_ms: now, quantity_step: 0.001, price_tick: 0.01,
+                min_quantity: 0.001, max_quantity: 10.0, min_notional: 5.0,
+            });
+            ctx.balances_updated_ms.insert(venue.into(), now);
+            ctx.positions_updated_ms.insert(venue.into(), now);
+            ctx.l2_wanted.insert(key);
+            prices.entry(venue.into()).or_default().insert(
+                row.pair.clone(),
+                crate::state::TickerData { bid: 100.0, ask: 100.01, ..Default::default() },
+            );
+        }
+        let rows = [
+            SpreadRow { pair: "MISSING".into(), ..row.clone() },
+            SpreadRow { spread: 0.1, ..row.clone() }, // funding watch only
+            SpreadRow { structural_verified: false, ..row.clone() },
+            SpreadRow { has_structural_spread: false, ..row.clone() },
+            row.clone(), // cost floor
+            SpreadRow { spread: 2.0, ..row.clone() },
+            SpreadRow { vol_b: 1.0, ..row.clone() }, // too little turnover
+            row,
+        ];
+        let count = |key: &str| ctx.scanner_status
+            .get(&format!("{key}_observations_total")).map_or(0, |v| *v);
+        for n in 1..=2 {
+            assert!(generate_signals(&rows, &prices, &profiles, &keys, &ctx, &ts).is_empty());
+            assert_eq!(count("profile_window_rows"), 4 * n);
+            assert_eq!(count("profile_l2_pending_rows"), 5 * n);
+            for name in [
+                "spread_skipped_grid",
+                "spread_skipped_limit",
+                "spread_window_pending_history",
+                "spread_window_pending_regime",
+                "spread_window_pending_cost",
+                "spread_window_pending_ema",
+            ] {
+                assert_eq!(count(name), n, "{name}");
+            }
+            let sum: u64 = ctx.scanner_status.iter()
+                .filter(|item| item.key().starts_with("spread_window_"))
+                .map(|item| *item.value()).sum();
+            assert_eq!(sum, 4 * n);
+        }
+        let off = TechnicalSettings { max_spreads_per_cycle: 0, ..ts };
+        assert!(generate_signals(&rows, &prices, &profiles, &keys, &ctx, &off).is_empty());
+        assert_eq!(count("spread_skipped_limit"), 8);
+        assert_eq!(count("spread_skipped_grid"), 2);
+        assert_eq!(count("profile_window_rows"), 8);
+    }
+
+    #[test]
+    fn pending_price_estimate_uses_the_same_ema_and_sigma_floor() {
+        let mut row = test_route(10_000);
+        row.structural_verified = true;
+        row.has_structural_spread = true;
+        row.structural_spread = 0.9394;
+        row.spread = 1.0819;
+        let p = TradingSettings { min_structural_deviation: 0.35, ..Default::default() };
+        let mut ts = TechnicalSettings::default();
+        let estimate = |row: &SpreadRow, ts: &TechnicalSettings| {
+            let costs = super::super::scanner_common::directional_ioc_break_even_pct(
+                0.0005, 0.0006, true, row.spread,
+            );
+            ema_entry_reserve(row, &p, ts, costs)
+        };
+        assert_eq!(estimate(&row, &ts), None);
+        row.spread = 1.60;
+        assert_eq!(estimate(&row, &ts), Some(0.9394));
+        ts.k_sigma = 2.0;
+        row.spread_sigma_pct = 0.2;
+        assert_eq!(estimate(&row, &ts), None);
+        row.spread_sigma_pct = 0.1;
+        assert_eq!(estimate(&row, &ts), Some(0.9394));
+        row.has_structural_spread = false;
+        assert_eq!(estimate(&row, &ts), None);
+    }
+
+    #[test]
     fn missing_expired_or_unaffordable_instruments_do_not_consume_the_scan_limit() {
         use crate::engine::specification::Specification;
         let ctx = EngineContext::default();
@@ -1590,14 +1803,14 @@ mod l2_gate_tests {
             }
         }
         let profiles = [profile];
-        let mut skipped = 0;
+        let mut skipped = GridSkips::default();
         let names = scannable_routes(&rows, &profiles, &ctx, &ts, now, &mut skipped)
             .map(|(r, _)| r.pair.clone()).collect::<Vec<_>>();
         assert_eq!(names, vec!["FIRST"]);
-        assert_eq!(skipped, 4);
+        assert_eq!(skipped.total, 4);
         ts.max_spreads_per_cycle = 0;
         assert_eq!(scannable_routes(&rows, &profiles, &ctx, &ts, now, &mut skipped).count(), 0);
-        assert_eq!(skipped, 4);
+        assert_eq!(skipped.total, 4);
     }
 
     #[test]
