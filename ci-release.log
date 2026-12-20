@@ -1,0 +1,20 @@
+[1m[92m   Compiling[0m shared v0.1.0 (/home/runner/work/arbbgw/arbbgw/shared)
+[1m[92m   Compiling[0m core-node v0.1.0 (/home/runner/work/arbbgw/arbbgw/core-node)
+[1m[92m   Compiling[0m vps-api v0.1.0 (/home/runner/work/arbbgw/arbbgw/vps-api)
+[1m[33mwarning[0m[1m: unused dependency `flate2`[0m
+  [1m[94m--> [0mcore-node/Cargo.toml:40:1
+   [1m[94m|[0m
+[1m[94m40[0m [1m[94m|[0m flate2 = "1"
+   [1m[94m|[0m [1m[33m^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `cargo::unused_dependencies` is set to `warn` by default
+[1m[96mhelp[0m: consider removing the dependency on `flate2`
+[1m[33mwarning[0m[1m: unused dependency `governor`[0m
+  [1m[94m--> [0mcore-node/Cargo.toml:36:1
+   [1m[94m|[0m
+[1m[94m36[0m [1m[94m|[0m governor = "0.6"
+   [1m[94m|[0m [1m[33m^^^^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+[1m[96mhelp[0m: consider removing the dependency on `governor`
+[1m[33mwarning[0m: `core-node` (manifest) generated 2 warnings
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 1m 12s
