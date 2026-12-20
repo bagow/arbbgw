@@ -57,6 +57,9 @@ struct EntryConfirmation {
     initial_buy_book_ms: i64,
     last_sell_book_ms: i64,
     last_buy_book_ms: i64,
+    // If the previous full window ended before private preparation finished,
+    // keep the start and most recent spread for one bounded overlap.
+    deferred_window: Option<(i64, f64)>,
 }
 
 // The same profile ID can acquire stricter admission rules during a live
@@ -65,11 +68,15 @@ struct PendingConfirmation {
     state: EntryConfirmation,
     profile: TradingSettings,
     technical: TechnicalSettings,
+    ema_fees: Option<[f64; 2]>,
 }
 
 impl PendingConfirmation {
-    fn matching(&self, profile: &TradingSettings, technical: &TechnicalSettings) -> Option<EntryConfirmation> {
-        (&self.profile == profile && &self.technical == technical).then_some(self.state)
+    fn matching(
+        &self, profile: &TradingSettings, technical: &TechnicalSettings, ema_fees: Option<[f64; 2]>,
+    ) -> Option<EntryConfirmation> {
+        (&self.profile == profile && &self.technical == technical && self.ema_fees == ema_fees)
+            .then_some(self.state)
     }
 }
 
@@ -92,6 +99,7 @@ fn advance_entry_confirmation(
         initial_buy_book_ms: buy_book_ms,
         last_sell_book_ms: sell_book_ms,
         last_buy_book_ms: buy_book_ms,
+        deferred_window: None,
     };
     let Some(mut state) = previous else {
         return (reset(), false);
@@ -123,6 +131,75 @@ fn advance_entry_confirmation(
         state,
         elapsed >= ENTRY_CONFIRMATION_MS && both_books_advanced,
     )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConfirmationAction {
+    Wait,
+    Deferred,
+    Emit { started_ms: i64, after_preflight: bool },
+}
+
+/// The caller has just re-priced this route and checked continuity. Never
+/// buffer a signal or submit it on a cache callback. A missed window starts
+/// the next ordinary 500 ms observation immediately. For at most one gap,
+/// the completed window can also qualify a new quote after BOTH venues
+/// publish past the deferral, provided the spread never widened since.
+fn confirmation_action(
+    state: &mut EntryConfirmation,
+    full_window: bool,
+    spread: f64,
+    oldest_book_ms: i64,
+    prepared: impl FnOnce() -> bool,
+) -> ConfirmationAction {
+    if full_window {
+        if prepared() {
+            return ConfirmationAction::Emit {
+                started_ms: state.first_seen_ms, after_preflight: false,
+            };
+        }
+        state.deferred_window = Some((state.first_seen_ms, spread));
+        state.first_seen_ms = state.last_seen_ms;
+        state.initial_spread = spread;
+        state.initial_sell_book_ms = state.last_sell_book_ms;
+        state.initial_buy_book_ms = state.last_buy_book_ms;
+        return ConfirmationAction::Deferred;
+    }
+
+    if let Some((started_ms, previous_spread)) = state.deferred_window {
+        if state.last_seen_ms.saturating_sub(state.first_seen_ms) > MAX_CONFIRMATION_GAP_MS
+            || spread > previous_spread
+        {
+            state.deferred_window = None;
+            return ConfirmationAction::Wait;
+        }
+        state.deferred_window = Some((started_ms, spread));
+        if oldest_book_ms > state.first_seen_ms
+            && state.last_sell_book_ms <= state.last_seen_ms
+            && state.last_buy_book_ms <= state.last_seen_ms
+            && state.last_sell_book_ms > state.initial_sell_book_ms
+            && state.last_buy_book_ms > state.initial_buy_book_ms
+            && prepared()
+        {
+            return ConfirmationAction::Emit { started_ms, after_preflight: true };
+        }
+    }
+    ConfirmationAction::Wait
+}
+
+// A/B may change order across scans. Compare fees in the same sell/buy
+// order as the market timestamps for this direction.
+fn ordered_fees(short_a: bool, a: f64, b: f64) -> [f64; 2] {
+    if short_a { [a, b] } else { [b, a] }
+}
+
+fn priced_fees_match(ctx: &EngineContext, signal: &TradeSignal, expected: [f64; 2]) -> bool {
+    let fee = |exchange| {
+        let key = super::utils::exchange_pair_key(exchange, &signal.pair);
+        ctx.fee_rates.get(&key).map(|value| *value)
+    };
+    fee(&signal.exchange_a).zip(fee(&signal.exchange_b))
+        .is_some_and(|(a, b)| ordered_fees(signal.is_a_higher, a, b) == expected)
 }
 
 fn confirmation_route(signal: &TradeSignal) -> String {
@@ -524,6 +601,8 @@ pub fn generate_signals(
     let mut depth_rejections = 0u64;
     let mut expired_during_scan = 0u64;
     let mut confirmation_rule_resets = 0u64;
+    let mut confirmation_preflight_deferrals = 0u64;
+    let mut signals_after_preflight = 0u64;
     let mut l2_budget_rejections = 0u64;
     let mut funding_basis_rejections = 0u64;
     let mut funding_unwind_rejections = 0u64;
@@ -1053,7 +1132,8 @@ pub fn generate_signals(
             let edge = net_edge(
                 funding_capture, execution_budget, executable_spread, structural_reserve, break_even_pct,
             );
-            ranked.push((edge, observed_ms, sell_ms, buy_ms, profile, TradeSignal {
+            let ema_fees = (!funding_capture).then_some(ordered_fees(is_a_higher, fee_a, fee_b));
+            ranked.push((edge, observed_ms, sell_ms, buy_ms, oldest_ms, profile, ema_fees, TradeSignal {
                 profile_id: profile.id.clone(),
                 pair: row.pair.clone(),
                 exchange_a: row.exchange_a.clone(),
@@ -1099,13 +1179,13 @@ pub fn generate_signals(
     // Confirm each admissible direction independently. Alternating ranks
     // must not continually reset both clocks on a multi-venue pair.
     let mut signals = Vec::new();
-    for (_, observed_ms, sell_book_ms, buy_book_ms, profile, signal) in ranked {
+    for (_, observed_ms, sell_book_ms, buy_book_ms, oldest_ms, profile, ema_fees, signal) in ranked {
         let route_key = confirmation_route(&signal);
         if !observed_confirmation_keys.insert(route_key.clone()) {
             continue;
         }
         let previous = confirmations.get(&route_key).and_then(|pending| {
-            let state = pending.matching(profile, ts);
+            let state = pending.matching(profile, ts, ema_fees);
             if state.is_none() {
                 confirmation_rule_resets += 1;
             }
@@ -1119,7 +1199,7 @@ pub fn generate_signals(
         } else {
             signal.spread
         };
-        let (next, ready) = advance_entry_confirmation(
+        let (mut next, full_window) = advance_entry_confirmation(
             previous,
             observed_ms,
             confirmation_value,
@@ -1127,8 +1207,19 @@ pub fn generate_signals(
             buy_book_ms,
             signal.target_qty_a,
         );
-        if ready {
+        // Funding has a separate settlement clock. Keep its confirmation
+        // and mandatory managed checks unchanged.
+        let action = confirmation_action(&mut next, full_window, confirmation_value, oldest_ms, || {
+            signal.funding_capture || super::managed::entry_prepared(e_ctx, &signal, profile)
+        });
+        if let ConfirmationAction::Emit { started_ms, after_preflight } = action {
             confirmations.remove(&route_key);
+            // A refresh may have finished between pricing and readiness.
+            // Start over if its actual rates differ from the priced rates.
+            if ema_fees.is_some_and(|fees| !priced_fees_match(e_ctx, &signal, fees)) {
+                confirmation_rule_resets += 1;
+                continue;
+            }
             if !emitted_pairs.insert((signal.profile_id.clone(), signal.pair.clone())) {
                 continue;
             }
@@ -1143,15 +1234,18 @@ pub fn generate_signals(
                     signal.exchange_b,
                     signal.spread,
                     signal.break_even_pct,
-                    observed_ms.saturating_sub(next.first_seen_ms),
+                    observed_ms.saturating_sub(started_ms),
                 );
             }
+            signals_after_preflight += u64::from(after_preflight);
             signals.push(signal);
         } else {
+            confirmation_preflight_deferrals += u64::from(action == ConfirmationAction::Deferred);
             confirmations.insert(route_key, PendingConfirmation {
                 state: next,
                 profile: profile.clone(),
                 technical: ts.clone(),
+                ema_fees,
             });
             signals_awaiting_confirmation += 1;
         }
@@ -1193,6 +1287,8 @@ pub fn generate_signals(
         ("depth_rejections", depth_rejections),
         ("expired_during_scan", expired_during_scan),
         ("confirmation_rule_resets", confirmation_rule_resets),
+        ("confirmation_preflight_deferrals", confirmation_preflight_deferrals),
+        ("signals_after_preflight", signals_after_preflight),
         ("l2_budget_rejections", l2_budget_rejections),
         ("ema_budget_rejections", ema_budget_rejections),
         ("funding_basis_rejections", funding_basis_rejections),
@@ -1219,6 +1315,8 @@ pub fn generate_signals(
         ("depth_rejections", depth_rejections),
         ("expired_during_scan", expired_during_scan),
         ("confirmation_rule_resets", confirmation_rule_resets),
+        ("confirmation_preflight_deferrals", confirmation_preflight_deferrals),
+        ("signals_after_preflight", signals_after_preflight),
         ("l2_budget_rejections", l2_budget_rejections),
         ("ema_budget_rejections", ema_budget_rejections),
         ("funding_basis_rejections", funding_basis_rejections),
@@ -1566,12 +1664,15 @@ mod l2_gate_tests {
             state,
             profile: profile.clone(),
             technical: technical.clone(),
+            ema_fees: Some([0.0005, 0.0006]),
         };
-        let observed = prior.matching(&profile, &technical);
+        let observed = prior.matching(&profile, &technical, prior.ema_fees);
+        assert!(prior.matching(&profile, &technical, Some([0.0005, 0.0007])).is_none());
+        assert!(prior.matching(&profile, &technical, None).is_none());
         assert!(advance_entry_confirmation(observed, 1_500, 1.6, 1_490, 1_495, 120.0).1);
 
         profile.min_depth_percent = 500.0;
-        let observed = prior.matching(&profile, &technical);
+        let observed = prior.matching(&profile, &technical, prior.ema_fees);
         let (reset, ready) =
             advance_entry_confirmation(observed, 1_500, 1.6, 1_490, 1_495, 120.0);
         assert!(!ready);
@@ -1581,7 +1682,134 @@ mod l2_gate_tests {
         assert!(advance_entry_confirmation(Some(middle), 2_000, 1.6, 1_990, 1_995, 120.0).1);
 
         technical.vol_tolerance_pct += 1.0;
-        assert!(prior.matching(&prior.profile, &technical).is_none());
+        assert!(prior.matching(&prior.profile, &technical, prior.ema_fees).is_none());
+    }
+
+    #[test]
+    fn preflight_fees_survive_venue_reordering_but_not_a_mid_scan_change() {
+        let ctx = EngineContext::default();
+        let mut signal = crate::engine::journal::tests::plan().signal;
+        signal.exchange_a = "kucoin".into();
+        signal.exchange_b = "binance".into();
+        signal.is_a_higher = false;
+        let expected = ordered_fees(true, 0.0005, 0.0006);
+        for (venue, fee) in [("kucoin", 0.0006), ("binance", 0.0005)] {
+            ctx.fee_rates.insert(crate::engine::utils::exchange_pair_key(venue, &signal.pair), fee);
+        }
+        assert!(priced_fees_match(&ctx, &signal, expected));
+        let key = crate::engine::utils::exchange_pair_key("kucoin", &signal.pair);
+        ctx.fee_rates.insert(key.clone(), 0.0007);
+        assert!(!priced_fees_match(&ctx, &signal, expected));
+        ctx.fee_rates.remove(&key);
+        assert!(!priced_fees_match(&ctx, &signal, expected));
+    }
+
+    fn deferred_observation() -> EntryConfirmation {
+        let (start, _) = advance_entry_confirmation(None, 1_000, 1.8, 990, 995, 120.0);
+        let (mid, _) = advance_entry_confirmation(Some(start), 1_250, 1.7, 1_210, 1_230, 120.0);
+        let (mut current, full) =
+            advance_entry_confirmation(Some(mid), 1_500, 1.6, 1_490, 1_495, 120.0);
+        assert!(full);
+        assert_eq!(
+            confirmation_action(&mut current, full, 1.6, 1_480, || false),
+            ConfirmationAction::Deferred,
+        );
+        assert_eq!(current.first_seen_ms, 1_500);
+        current
+    }
+
+    #[test]
+    fn preflight_completion_requires_new_quotes_from_both_venues() {
+        let mut state = deferred_observation();
+        for (now, sell, buy, oldest, prepared) in [
+            (1_550, 1_490, 1_495, 1_480, true), // cache alone
+            (1_580, 1_570, 1_495, 1_495, true), // only sell advanced
+            (1_600, 1_570, 1_500, 1_500, true), // at boundary
+            (1_605, 1_570, 1_580, 1_565, false), // preflight not done
+            (1_610, 1_590, 1_600, 1_490, true), // old receipt
+            (1_620, 1_610, 1_630, 1_605, true), // future quote
+        ] {
+            let (mut next, full) =
+                advance_entry_confirmation(Some(state), now, 1.6, sell, buy, 120.0);
+            assert_eq!(
+                confirmation_action(&mut next, full, 1.6, oldest, || prepared),
+                ConfirmationAction::Wait,
+            );
+            state = next;
+        }
+        let (mut next, full) =
+            advance_entry_confirmation(Some(state), 1_650, 1.55, 1_640, 1_645, 120.0);
+        assert_eq!(
+            confirmation_action(&mut next, full, 1.55, 1_630, || true),
+            ConfirmationAction::Emit { started_ms: 1_000, after_preflight: true },
+        );
+    }
+
+    #[test]
+    fn preflight_overlap_ends_after_one_gap_and_keeps_the_next_full_window() {
+        let mut state = deferred_observation();
+        for now in [1_600, 1_750] {
+            let (mut next, full) =
+                advance_entry_confirmation(Some(state), now, 1.6, now - 10, now - 5, 120.0);
+            assert_eq!(
+                confirmation_action(&mut next, full, 1.6, now - 10, || false),
+                ConfirmationAction::Wait,
+            );
+            state = next;
+        }
+        let mut boundary = state;
+        assert_eq!(
+            confirmation_action(&mut boundary, false, 1.6, 1_740, || true),
+            ConfirmationAction::Emit { started_ms: 1_000, after_preflight: true },
+        );
+        let (mut late, full) =
+            advance_entry_confirmation(Some(state), 1_751, 1.6, 1_746, 1_748, 120.0);
+        assert_eq!(
+            confirmation_action(&mut late, full, 1.6, 1_746, || true),
+            ConfirmationAction::Wait,
+        );
+        let (mut normal, full) =
+            advance_entry_confirmation(Some(late), 2_000, 1.6, 1_990, 1_995, 120.0);
+        assert_eq!(
+            confirmation_action(&mut normal, full, 1.6, 1_990, || true),
+            ConfirmationAction::Emit { started_ms: 1_500, after_preflight: false },
+        );
+    }
+
+    #[test]
+    fn preflight_overlap_never_survives_widening_a_lot_change_or_broken_continuity() {
+        for (now, spread, sell, buy, quantity) in [
+            (1_600, 1.61, 1_550, 1_560, 120.0),
+            (1_600, 1.60, 1_550, 1_560, 110.0),
+            (1_600, 1.60, 1_489, 1_560, 120.0),
+            (1_600, 1.60, 1_550, 1_494, 120.0),
+            (1_499, 1.60, 1_490, 1_495, 120.0),
+            (1_751, 1.60, 1_730, 1_740, 120.0),
+        ] {
+            let (mut next, full) = advance_entry_confirmation(
+                Some(deferred_observation()), now, spread, sell, buy, quantity,
+            );
+            assert_eq!(
+                confirmation_action(&mut next, full, spread, sell.min(buy), || true),
+                ConfirmationAction::Wait,
+            );
+            assert!(next.deferred_window.is_none());
+        }
+    }
+
+    #[test]
+    fn rebound_below_the_deferred_spread_still_cancels_the_overlap() {
+        let mut state = deferred_observation();
+        for (now, spread, prepared) in [(1_550, 1.4, false), (1_600, 1.5, true), (1_650, 1.3, true)] {
+            let (mut next, full) =
+                advance_entry_confirmation(Some(state), now, spread, now - 10, now - 5, 120.0);
+            assert_eq!(
+                confirmation_action(&mut next, full, spread, now - 10, || prepared),
+                ConfirmationAction::Wait,
+            );
+            state = next;
+        }
+        assert!(state.deferred_window.is_none());
     }
 
     #[test]

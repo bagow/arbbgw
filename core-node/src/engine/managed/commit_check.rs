@@ -1,7 +1,7 @@
 //! Final, local check on the SQLite worker before ENTRY becomes durable.
 //! No I/O, order updates, awaiting or changes to the previously fitted prices.
 use super::{
-    candidate_is_prepared, check_entry_tickers, entry_budget, entry_spread_is_widening,
+    check_entry_tickers, entry_budget, entry_prepared, entry_spread_is_widening,
     order_ws_ready, EntrySizeRules, EntryTickerError,
 };
 use crate::engine::{funding_guard, scanner, scanner_common, utils};
@@ -36,16 +36,7 @@ pub(super) fn validate(
     }: Prepared,
 ) -> Result<(i64, String), &'static str> {
     let now = utils::now_ms();
-    if ctx.is_killed.load(Ordering::Acquire)
-        || !candidate_is_prepared(
-            &s.exchange_a,
-            &s.exchange_b,
-            &s.pair,
-            profile.leverage as f64,
-            super::entry_fee_coverage_ms(profile.max_holding_time_ms),
-            ctx,
-        )
-    {
+    if ctx.is_killed.load(Ordering::Acquire) || !entry_prepared(ctx, s, profile) {
         return Err("rejected_commit_preflight");
     }
     for (exchange, fee) in [(&s.exchange_a, fees.0), (&s.exchange_b, fees.1)] {

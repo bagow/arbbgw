@@ -539,6 +539,23 @@ fn candidate_is_prepared(
     })
 }
 
+/// The scanner reads the same local prerequisites as the order path.
+/// A positive result is only current at this read. Recheck before reservation.
+pub(super) fn entry_prepared(
+    ctx: &EngineContext,
+    signal: &TradeSignal,
+    profile: &TradingSettings,
+) -> bool {
+    candidate_is_prepared(
+        &signal.exchange_a,
+        &signal.exchange_b,
+        &signal.pair,
+        profile.leverage as f64,
+        entry_fee_coverage_ms(profile.max_holding_time_ms),
+        ctx,
+    )
+}
+
 fn cached_pair_is_flat(ctx: &EngineContext, exchange: &str, pair: &str) -> bool {
     ctx.positions.get(exchange).is_some_and(|positions| {
         positions
@@ -1525,14 +1542,7 @@ async fn enter(
         // account snapshots are refreshed independently. Any missing or stale
         // prerequisite fails closed instead of turning a fleeting edge into a
         // seconds-long REST transaction.
-        if !candidate_is_prepared(
-            &s.exchange_a,
-            &s.exchange_b,
-            &s.pair,
-            p.leverage as f64,
-            entry_fee_coverage_ms(p.max_holding_time_ms),
-            ctx,
-        ) {
+        if !entry_prepared(ctx, &s, &p) {
             record_entry_decision(ctx, "rejected_candidate_not_prepared");
             continue;
         }
@@ -2817,6 +2827,89 @@ mod transport_tests {
             assert!(!ready(coverage));
             ctx.fee_updated_ms.insert(key, now);
             assert!(ready(coverage));
+        }
+    }
+
+    fn scanner_preflight_without_open_orders() -> (EngineContext, Plan) {
+        let ctx = EngineContext::default();
+        let mut plan = crate::engine::journal::tests::plan();
+        plan.signal.exchange_a = "kucoin".into();
+        plan.signal.direction = "binance>kucoin".into();
+        plan.settings.leverage = 3;
+        plan.settings.max_holding_time_ms = 600_000;
+        let pair = &plan.signal.pair;
+        let now = now_ms();
+        for (ex, rate) in [("binance", 0.0005), ("kucoin", 0.0006)] {
+            let key = super::super::utils::exchange_pair_key(ex, pair);
+            ctx.fee_rates.insert(key.clone(), rate);
+            ctx.fee_updated_ms.insert(key.clone(), now);
+            ctx.funding_rates.insert(
+                key,
+                crate::state::FundingInfo {
+                    rate: 0.0,
+                    next_ts: now + 3_600_000,
+                    fetched_at: now,
+                },
+            );
+            ctx.leverage_set
+                .insert(leverage_cache_key(ex, pair, 3.0), true);
+        }
+        (ctx, plan)
+    }
+
+    #[test]
+    fn scanner_preflight_requires_two_current_open_order_verdicts() {
+        let (ctx, plan) = scanner_preflight_without_open_orders();
+        let ready = || entry_prepared(&ctx, &plan.signal, &plan.settings);
+        let a = open_orders_cache_key(&plan.signal.exchange_a, &plan.signal.pair);
+        let b = open_orders_cache_key(&plan.signal.exchange_b, &plan.signal.pair);
+        assert!(!ready());
+        ctx.open_orders_clear_ms.insert(a.clone(), now_ms());
+        assert!(!ready());
+        ctx.open_orders_clear_ms.insert(b.clone(), now_ms());
+        assert!(ready());
+        for key in [a, b] {
+            ctx.open_orders_clear_ms
+                .insert(key.clone(), now_ms() - OPEN_ORDERS_CLEAR_TTL_MS - 1);
+            assert!(!ready());
+            ctx.open_orders_clear_ms.insert(key, now_ms());
+            assert!(ready());
+        }
+        let mut other = plan.settings.clone();
+        other.leverage += 1;
+        assert!(!entry_prepared(&ctx, &plan.signal, &other));
+    }
+
+    #[test]
+    fn scanner_preflight_requires_valid_fees_covering_the_requested_hold_on_both_legs() {
+        let (ctx, plan) = scanner_preflight_without_open_orders();
+        let ready = || entry_prepared(&ctx, &plan.signal, &plan.settings);
+        let mut shorter = plan.settings.clone();
+        shorter.max_holding_time_ms = 60_000;
+        for ex in ["binance", "kucoin"] {
+            ctx.open_orders_clear_ms
+                .insert(open_orders_cache_key(ex, &plan.signal.pair), now_ms());
+        }
+        assert!(ready());
+        for ex in ["binance", "kucoin"] {
+            let key = super::super::utils::exchange_pair_key(ex, &plan.signal.pair);
+            let (_, fee) = ctx.fee_rates.remove(&key).unwrap();
+            assert!(!ready());
+            for invalid in [f64::NAN, -0.0001, 0.0101] {
+                ctx.fee_rates.insert(key.clone(), invalid);
+                assert!(!ready());
+            }
+            ctx.fee_rates.insert(key.clone(), fee);
+            assert!(ready());
+            ctx.fee_updated_ms.remove(&key);
+            assert!(!ready());
+            // Enough for the shorter hold, but not for a ten-minute hold plus exit.
+            ctx.fee_updated_ms
+                .insert(key.clone(), now_ms() - FEE_TTL_MS + 605_000);
+            assert!(entry_prepared(&ctx, &plan.signal, &shorter));
+            assert!(!ready());
+            ctx.fee_updated_ms.insert(key, now_ms());
+            assert!(ready());
         }
     }
 
