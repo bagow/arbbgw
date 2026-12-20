@@ -270,32 +270,82 @@ pub(crate) fn execution_books_are_fresh(
     key_b: &str,
     now: i64,
 ) -> bool {
-    execution_books_are_fresh_from(|key| ctx.l2_books.get(key), key_a, key_b, now)
+    execution_books_check(ctx, key_a, key_b, now).reason.is_none()
 }
 
-fn execution_books_are_fresh_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
+/// Last sample read on each leg by the freshness gate. Each tuple contains
+/// exchange age, local receipt age and the validated KuCoin Pro flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExecutionBooksCheck {
+    pub(crate) at_ms: i64,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) a: Option<(i64, i64, bool)>,
+    pub(crate) b: Option<(i64, i64, bool)>,
+    pub(crate) receipt_skew_ms: Option<u64>,
+}
+
+pub(crate) fn execution_books_check(
+    ctx: &EngineContext,
+    key_a: &str,
+    key_b: &str,
+    now: i64,
+) -> ExecutionBooksCheck {
+    execution_books_check_from(|key| ctx.l2_books.get(key), key_a, key_b, now)
+}
+
+fn execution_books_check_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
     mut read: impl FnMut(&str) -> Option<B>,
     key_a: &str,
     key_b: &str,
     now: i64,
-) -> bool {
-    // Copy only the generation so the two venue guards never overlap.
-    let mut fresh = |key: &str| {
-        let book = read(key)?;
-        execution_book_is_fresh(&book, now).then_some((
-            book.updated_ms, book.received_ms, book.kucoin_pro, book.kucoin_pro_sequence,
-        ))
+) -> ExecutionBooksCheck {
+    let (mut a, mut b) = (None, None);
+    // Keep only scalar values, even on a failed or missing recheck. Drop
+    // each book guard before reading the other venue.
+    let mut fresh = |key: &str, first: bool| -> Result<_, &'static str> {
+        let book = read(key);
+        let sample = book.as_ref().map(|s| (s.updated_ms, s.received_ms, s.kucoin_pro));
+        if first { a = sample; } else { b = sample; }
+        let reason = |issue| match issue {
+            BookRejection::Missing => if first { "missing_a" } else { "missing_b" },
+            BookRejection::ExchangeAge => if first { "exchange_age_a" } else { "exchange_age_b" },
+            BookRejection::ReceiptAge => if first { "receipt_age_a" } else { "receipt_age_b" },
+            BookRejection::Invalid => if first { "invalid_a" } else { "invalid_b" },
+            BookRejection::Depth => if first { "depth_a" } else { "depth_b" },
+        };
+        let book = book.ok_or_else(|| reason(BookRejection::Missing))?;
+        check_execution_book(&book, now).map_err(reason)?;
+        Ok((book.updated_ms, book.received_ms, book.kucoin_pro, book.kucoin_pro_sequence))
     };
-    let Some((a, b)) = fresh(key_a).zip(fresh(key_b)) else { return false; };
-    if a.1.abs_diff(b.1) <= MAX_EXECUTION_BOOK_SKEW_MS as u64 {
-        return true;
+    let mut check = || {
+        // The original zip sampled both legs even when A failed.
+        let (first, second) = (fresh(key_a, true), fresh(key_b, false));
+        let (first, second) = (first?, second?);
+        if first.1.abs_diff(second.1) <= MAX_EXECUTION_BOOK_SKEW_MS as u64 {
+            return Ok(());
+        }
+        // Retry only if A changed, and require its replacement to stay
+        // current across B. A second skew short-circuits the final read.
+        let next_a = fresh(key_a, true)?;
+        if next_a == first { return Err("skew"); }
+        let next_b = fresh(key_b, false)?;
+        if next_a.1.abs_diff(next_b.1) > MAX_EXECUTION_BOOK_SKEW_MS as u64 {
+            return Err("skew");
+        }
+        if fresh(key_a, true)? != next_a { return Err("changed_a"); }
+        Ok(())
+    };
+    let reason = check().err();
+    let ages = |(updated, received, pro)| {
+        (now.saturating_sub(updated), now.saturating_sub(received), pro)
+    };
+    ExecutionBooksCheck {
+        at_ms: now,
+        reason,
+        a: a.map(ages),
+        b: b.map(ages),
+        receipt_skew_ms: a.zip(b).map(|(a, b)| a.1.abs_diff(b.1)),
     }
-    // A and B may both have advanced between reads. Retry only if A
-    // changed, and require that its replacement stayed current across B.
-    let Some(next_a) = fresh(key_a).filter(|new| *new != a) else { return false; };
-    let Some(next_b) = fresh(key_b) else { return false; };
-    next_a.1.abs_diff(next_b.1) <= MAX_EXECUTION_BOOK_SKEW_MS as u64
-        && fresh(key_a) == Some(next_a)
 }
 
 /// Sample both exit sides and the receipt timestamps together. A position
@@ -541,6 +591,33 @@ struct ScanLeg {
     tick: f64,
 }
 
+pub(crate) fn l1_entry_prices(row: &SpreadRow) -> [f64; 2] {
+    if super::scanner_common::direction_starts_at(&row.direction, &row.exchange_a) {
+        [row.bid_a, row.ask_b]
+    } else {
+        [row.ask_a, row.bid_b]
+    }
+}
+
+/// Prewarm and scanning must agree on the physical lot. The exchange minimum
+/// can only rule it out here if even the top of the allowed band falls short.
+/// The real VWAP and IOC prices are checked independently downstream.
+pub(crate) fn discovery_quantity(
+    [a, b]: [f64; 2],
+    profile: &TradingSettings,
+    grids: [(&super::specification::Specification, f64, f64); 2],
+    ts: &TechnicalSettings,
+    now: i64,
+) -> Option<f64> {
+    let lot = super::scanner_common::compute_lot_size(
+        profile.trade_volume, a, b, grids[0].1, grids[1].1, ts.vol_tolerance_pct,
+    )?;
+    let upper = super::scanner_common::max_entry_notional(profile.trade_volume, ts.vol_tolerance_pct);
+    (upper >= ts.binance_min_notional && grids.iter().all(|(spec, step, tick)| {
+        spec.permits_lot(now, lot.phys_qty, upper, *step, *tick)
+    })).then_some(lot.phys_qty)
+}
+
 /// Filter known impossible instruments before spending the scanner's limited
 /// per-cycle slots. Venue minima still have to pass at the actual VWAP and
 /// again at the final IOC limits. Do not infer VWAP from a ticker price.
@@ -614,6 +691,7 @@ fn ema_entry_reserve(
 struct GridSkips {
     total: u64,
     price: u64,
+    price_lot: u64,
 }
 
 fn scannable_routes<'a>(
@@ -630,6 +708,31 @@ fn scannable_routes<'a>(
             skipped.price += u64::from(profiles.iter().any(|p| price_matches(row, p)));
             return None;
         };
+        // A price excursion without a common lot cannot generate a signal,
+        // even with perfect L2. Check all enabled profiles on these venues:
+        // a different profile may use the same row for a funding capture.
+        if profiles.iter().any(|p| price_matches(row, p)) {
+            let prices = l1_entry_prices(row);
+            let legs = grids.each_ref().map(|g| (&g.spec, g.step, g.tick));
+            let feasible = profiles.iter().any(|p| {
+                p.is_active
+                    && !p.disabled_exchanges.contains(&row.exchange_a)
+                    && !p.disabled_exchanges.contains(&row.exchange_b)
+                    && discovery_quantity(prices, p, legs, ts, now).is_some()
+            });
+            if !feasible {
+                skipped.price_lot += 1;
+                let route = format!("lot:{}:{}:{}", row.pair, row.exchange_a, row.exchange_b);
+                if should_log_l2_pending(&route, now) {
+                    tracing::info!(
+                        "[scanner] PROFILE_LOT_SKIP pair={} direction={} l1={:.4}% entry_a={} entry_b={} step_a={} step_b={} at_ms={}",
+                        row.pair, row.direction, row.spread, prices[0], prices[1],
+                        grids[0].step, grids[1].step, now,
+                    );
+                }
+                return None;
+            }
+        }
         Some((row, grids))
     }).take(ts.max_spreads_per_cycle.max(0) as usize)
 }
@@ -771,8 +874,7 @@ pub fn generate_signals(
 
         let is_a_higher =
             crate::engine::scanner_common::direction_starts_at(&row.direction, &row.exchange_a);
-        let entry_a = if is_a_higher { row.bid_a } else { row.ask_a };
-        let entry_b = if is_a_higher { row.ask_b } else { row.bid_b };
+        let [entry_a, entry_b] = l1_entry_prices(row);
 
         // Check if this spread is worth diagnosing (ordinary EMA window or a
         // material funding route which needs executable books before payment).
@@ -837,7 +939,8 @@ pub fn generate_signals(
         // signal until both venues have a fresh executable-depth snapshot. In
         // particular, this gives Binance's demand-driven L2 subscription one
         // update cycle to replace an internally stale all-market book ticker.
-        if !execution_books_are_fresh(e_ctx, &key_a, &key_b, now) {
+        let checked = execution_books_check(e_ctx, &key_a, &key_b, now);
+        if let Some(reason) = checked.reason {
             if in_profile_window {
                 l2_pending_rows += 1;
             }
@@ -876,16 +979,8 @@ pub fn generate_signals(
                         profile.id, row.pair, row.exchange_a, row.exchange_b,
                     );
                     if should_log_l2_pending(&route, now) {
-                        let age_a = e_ctx
-                            .l2_books
-                            .get(&key_a)
-                            .map(|book| now.saturating_sub(book.updated_ms));
-                        let age_b = e_ctx
-                            .l2_books
-                            .get(&key_b)
-                            .map(|book| now.saturating_sub(book.updated_ms));
                         tracing::info!(
-                            "[scanner] PROFILE_L2_PENDING pair={} direction={} profile={} l1={:.4}% vol_a=${:.0} vol_b=${:.0} structural={:.4}% verified={} persistent={} age_a_ms={:?} age_b_ms={:?} wanted_a={} wanted_b={} source={source}",
+                            "[scanner] PROFILE_L2_PENDING pair={} direction={} profile={} l1={:.4}% vol_a=${:.0} vol_b=${:.0} structural={:.4}% verified={} persistent={} age_a_ms={:?} age_b_ms={:?} wanted_a={} wanted_b={} source={source} reason={reason} at_ms={} receipt_age_a_ms={:?} receipt_age_b_ms={:?} receipt_skew_ms={:?} pro_a={:?} pro_b={:?}",
                             row.pair,
                             row.direction,
                             profile.id,
@@ -895,10 +990,16 @@ pub fn generate_signals(
                             row.structural_spread,
                             row.structural_verified,
                             row.has_structural_spread,
-                            age_a,
-                            age_b,
+                            checked.a.map(|a| a.0),
+                            checked.b.map(|b| b.0),
                             wanted_a,
                             wanted_b,
+                            checked.at_ms,
+                            checked.a.map(|a| a.1),
+                            checked.b.map(|b| b.1),
+                            checked.receipt_skew_ms,
+                            checked.a.map(|a| a.2),
+                            checked.b.map(|b| b.2),
                         );
                     }
                 }
@@ -1341,10 +1442,11 @@ pub fn generate_signals(
                 || key.ends_with("_observations_total")
                 || key.ends_with("_total")
         });
-    // filter_map(...).take(limit) consumes exactly these two groups. Look
+    // filter_map(...).take(limit) consumes exactly these three groups. Look
     // only at the unvisited suffix, without touching any more venue state.
     let specification_skips = skipped.total;
-    let skipped_by_limit = spreads[considered + specification_skips as usize..].iter()
+    let visited = considered + specification_skips as usize + skipped.price_lot as usize;
+    let skipped_by_limit = spreads[visited..].iter()
         .filter(|row| profiles.iter().any(|p| price_matches(row, p)))
         .count() as u64;
     let cycle_metrics = [
@@ -1388,6 +1490,7 @@ pub fn generate_signals(
     for (key, value) in [
         ("profile_window_rows", profile_window_rows),
         ("spread_skipped_grid", skipped.price),
+        ("spread_skipped_lot", skipped.price_lot),
         ("spread_skipped_limit", skipped_by_limit),
         ("spread_window_access", window_access),
         ("spread_window_cooldown", window_cooldown),
@@ -1708,6 +1811,8 @@ mod l2_gate_tests {
         }
         let rows = [
             SpreadRow { pair: "MISSING".into(), ..row.clone() },
+            // Same grid, but two steps cost under $5 and three exceed $6.90.
+            SpreadRow { bid_a: 2371.0, ask_a: 2372.0, bid_b: 2346.0, ask_b: 2347.0, ..row.clone() },
             SpreadRow { spread: 0.1, ..row.clone() }, // funding watch only
             SpreadRow { structural_verified: false, ..row.clone() },
             SpreadRow { has_structural_spread: false, ..row.clone() },
@@ -1724,6 +1829,7 @@ mod l2_gate_tests {
             assert_eq!(count("profile_l2_pending_rows"), 5 * n);
             for name in [
                 "spread_skipped_grid",
+                "spread_skipped_lot",
                 "spread_skipped_limit",
                 "spread_window_pending_history",
                 "spread_window_pending_regime",
@@ -1739,9 +1845,58 @@ mod l2_gate_tests {
         }
         let off = TechnicalSettings { max_spreads_per_cycle: 0, ..ts };
         assert!(generate_signals(&rows, &prices, &profiles, &keys, &ctx, &off).is_empty());
-        assert_eq!(count("spread_skipped_limit"), 8);
+        assert_eq!(count("spread_skipped_limit"), 9);
+        assert_eq!(count("spread_skipped_lot"), 2);
         assert_eq!(count("spread_skipped_grid"), 2);
         assert_eq!(count("profile_window_rows"), 8);
+    }
+
+    #[test]
+    fn impossible_lot_frees_the_last_scan_slot_unless_another_profile_can_use_it() {
+        use crate::engine::specification::Specification;
+        let ctx = EngineContext::default();
+        let now = 900_000;
+        let p = TradingSettings {
+            is_active: true, trade_volume: 6.0, min_entry_spread: 1.0,
+            max_entry_spread: 5.0, min_volume_millions: 0.5, ..Default::default()
+        };
+        let ts = TechnicalSettings {
+            max_spreads_per_cycle: 1, vol_tolerance_pct: 15.0, binance_min_notional: 5.05,
+            ..Default::default()
+        };
+        let first = SpreadRow {
+            pair: "FOLKSUSDT".into(), bid_a: 2.371, ask_a: 2.372, bid_b: 2.346, ask_b: 2.347,
+            spread: 1.02258, ..test_route(now)
+        };
+        let second = SpreadRow {
+            pair: "NEXTUSDT".into(), bid_a: 1.995, ask_a: 1.996, bid_b: 2.017, ask_b: 2.018,
+            direction: "kucoin>binance".into(), spread: 1.0521, ..test_route(now)
+        };
+        let rows = [first, second];
+        for row in &rows {
+            for (venue, step) in [("binance", 0.1), ("kucoin", 1.0)] {
+                let key = format!("{venue}:{}", row.pair);
+                ctx.multipliers.insert(key.clone(), step);
+                ctx.tick_sizes.insert(key.clone(), 0.001);
+                ctx.specifications.insert(key, Specification {
+                    fetched_ms: now, quantity_step: step, price_tick: 0.001,
+                    min_quantity: step, max_quantity: 10.0, min_notional: 5.0,
+                });
+            }
+        }
+        let selected = |profiles: &[TradingSettings]| {
+            let mut skipped = GridSkips::default();
+            let names = scannable_routes(&rows, profiles, &ctx, &ts, now, &mut skipped)
+                .map(|(r, _)| r.pair.clone()).collect::<Vec<_>>();
+            assert_eq!(skipped.total, 0);
+            (names, skipped.price_lot)
+        };
+        assert_eq!(l1_entry_prices(&rows[1]), [1.996, 2.017]);
+        assert_eq!(selected(std::slice::from_ref(&p)), (vec!["NEXTUSDT".to_owned()], 1));
+        let mut other = TradingSettings { trade_volume: 7.0, min_entry_spread: 1.5, ..p.clone() };
+        assert_eq!(selected(&[p.clone(), other.clone()]), (vec!["FOLKSUSDT".to_owned()], 0));
+        other.disabled_exchanges = vec!["kucoin".into()];
+        assert_eq!(selected(&[p, other]), (vec!["NEXTUSDT".to_owned()], 1));
     }
 
     #[test]
@@ -2192,14 +2347,68 @@ mod l2_gate_tests {
     }
 
     #[test]
+    fn pending_reports_both_original_reads_and_the_first_rejection() {
+        let valid = L2Snapshot { received_ms: 10_001, kucoin_pro: true, ..book(9_330) };
+        let stale = book(9_249);
+        let late = L2Snapshot { received_ms: 9_249, ..book(9_999) };
+        let invalid = L2Snapshot { bids: vec![], ..book(9_800) };
+        for (a, b, reason, expected_a, expected_b, skew) in [
+            (None, Some(&late), "missing_a", None, Some((1, 751, false)), None),
+            (Some(&valid), None, "missing_b", Some((670, -1, true)), None, None),
+            (Some(&stale), Some(&late), "exchange_age_a",
+             Some((751, 751, false)), Some((1, 751, false)), Some(0)),
+            (Some(&valid), Some(&late), "receipt_age_b",
+             Some((670, -1, true)), Some((1, 751, false)), Some(752)),
+            (Some(&invalid), Some(&valid), "invalid_a",
+             Some((200, 200, false)), Some((670, -1, true)), Some(201)),
+        ] {
+            let mut reads = String::new();
+            let read = |key: &str| {
+                reads.push_str(key);
+                if key == "a" { a } else { b }
+            };
+            let check = execution_books_check_from(read, "a", "b", 10_000);
+            assert_eq!(reads, "ab");
+            assert_eq!(check, ExecutionBooksCheck {
+                at_ms: 10_000, reason: Some(reason),
+                a: expected_a, b: expected_b, receipt_skew_ms: skew,
+            });
+        }
+    }
+
+    #[test]
+    fn pending_clears_the_sample_if_a_retry_read_is_missing() {
+        for (missing_at, expected_reads, reason, a, b) in [
+            (3, "aba", "missing_a", None, Some((99, 99, false))),
+            (4, "abab", "missing_b", Some((100, 100, false)), None),
+            (5, "ababa", "missing_a", None, Some((98, 98, false))),
+        ] {
+            let mut reads = String::new();
+            let read = |key: &str| {
+                reads.push_str(key);
+                if reads.len() == missing_at { return None; }
+                Some(Box::new(book([9_400, 9_901, 9_900, 9_902][reads.len() - 1])))
+            };
+            let checked = execution_books_check_from(read, "a", "b", 10_000);
+            assert_eq!(reads, expected_reads);
+            assert_eq!(checked, ExecutionBooksCheck {
+                at_ms: 10_000, reason: Some(reason), a, b, receipt_skew_ms: None,
+            });
+        }
+    }
+
+    #[test]
     fn skew_check_reads_again_only_when_the_first_book_changed() {
-        for (skew, expected, reads) in [(400, true, 2), (401, false, 3)] {
+        for (skew, expected, reads) in [(400, None, 2), (401, Some("skew"), 3)] {
             let mut calls = 0;
             let read = |key: &str| {
                 calls += 1;
-                Some(Box::new(book(if key == "a" { 10_000 - skew } else { 10_000 })))
+                let received_ms = if key == "a" { 10_000 - skew } else { 10_000 };
+                Some(Box::new(L2Snapshot { received_ms, ..book(9_900) }))
             };
-            assert_eq!(execution_books_are_fresh_from(read, "a", "b", 10_000), expected);
+            let check = execution_books_check_from(read, "a", "b", 10_000);
+            assert_eq!(check.reason, expected);
+            assert_eq!(check.receipt_skew_ms, Some(skew as u64));
             assert_eq!(calls, reads);
         }
     }
@@ -2212,9 +2421,9 @@ mod l2_gate_tests {
             ..book(ms)
         };
         for (retry_ms, last_seq, expected) in [
-            (9_900, 2, true),  // Both venues advanced after the first read.
-            (9_900, 3, false), // A changed again within the same millisecond.
-            (9_501, 2, false), // Only the old B would pass the 400 ms limit.
+            (9_900, 2, None),              // Both venues advanced after the first read.
+            (9_900, 3, Some("changed_a")), // A changed again within the same millisecond.
+            (9_501, 2, Some("skew")),      // Only the old B would pass the 400 ms limit.
         ] {
             let mut samples = [
                 ("a", pro(9_400, 1)),
@@ -2228,7 +2437,11 @@ mod l2_gate_tests {
                 assert_eq!(key, expected_key);
                 Some(Box::new(snapshot))
             };
-            assert_eq!(execution_books_are_fresh_from(read, "a", "b", 10_000), expected);
+            let check = execution_books_check_from(read, "a", "b", 10_000);
+            assert_eq!(check.reason, expected);
+            assert_eq!(check.a, Some((10_000 - retry_ms, 10_000 - retry_ms, true)));
+            assert_eq!(check.b, Some((98, 98, false)));
+            assert_eq!(check.receipt_skew_ms, Some(retry_ms.abs_diff(9_902)));
             assert_eq!(samples.len(), usize::from(retry_ms == 9_501));
         }
     }

@@ -91,14 +91,6 @@ fn l1_break_even_pct(row: &shared::SpreadRow, fee_a: f64, fee_b: f64) -> f64 {
     engine::scanner_common::directional_ioc_break_even_pct(fee_a, fee_b, short_a, row.spread)
 }
 
-fn l1_entry_prices(row: &shared::SpreadRow) -> [f64; 2] {
-    if engine::scanner_common::direction_starts_at(&row.direction, &row.exchange_a) {
-        [row.bid_a, row.ask_b]
-    } else {
-        [row.ask_a, row.bid_b]
-    }
-}
-
 /// Reject discovery routes whose common contract grid cannot produce both
 /// legs inside the profile's notional tolerance. This mirrors the scanner's
 /// lot and volume checks before an impossible route consumes scarce L2 slots.
@@ -109,7 +101,7 @@ fn l1_profile_lot(
     multiplier_b: f64,
     volume_tolerance_pct: f64,
 ) -> Option<engine::scanner_common::LotSize> {
-    let [entry_a, entry_b] = l1_entry_prices(row);
+    let [entry_a, entry_b] = engine::scanner::l1_entry_prices(row);
     engine::scanner_common::compute_lot_size(
         profile.trade_volume,
         entry_a,
@@ -150,7 +142,7 @@ fn prewarm_quantity(
     ts: &settings::TechnicalSettings,
     now: i64,
 ) -> Option<f64> {
-    prewarm_quantity_at(l1_entry_prices(row), profile, grids, ts, now)
+    prewarm_quantity_at(engine::scanner::l1_entry_prices(row), profile, grids, ts, now)
 }
 
 fn prewarm_quantity_at(
@@ -160,15 +152,9 @@ fn prewarm_quantity_at(
     ts: &settings::TechnicalSettings,
     now: i64,
 ) -> Option<f64> {
-    let lot = engine::scanner_common::compute_lot_size(
-        profile.trade_volume, a, b, grids[0].1, grids[1].1, ts.vol_tolerance_pct,
-    )?;
-    // Quantity is fixed at discovery, but VWAP and IOC prices can differ.
-    // Reject a notional floor only if no price in the allowed band can meet it.
-    let upper = engine::scanner_common::max_entry_notional(profile.trade_volume, ts.vol_tolerance_pct);
-    (upper >= ts.binance_min_notional && grids.iter().all(|(spec, step, tick)| {
-        spec.permits_lot(now, lot.phys_qty, upper, *step, *tick)
-    })).then_some(lot.phys_qty)
+    engine::scanner::discovery_quantity(
+        [a, b], profile, grids.each_ref().map(|(spec, step, tick)| (spec, *step, *tick)), ts, now,
+    )
 }
 
 /// A retained public lease can outlive its instrument specification. Mandatory
@@ -732,31 +718,22 @@ impl DepthWaitLog {
 fn log_depth_wait(
     row: &shared::SpreadRow,
     priority: u8,
-    paired: bool,
+    check: engine::scanner::ExecutionBooksCheck,
     ctx: &state::EngineContext,
-    now: i64,
 ) {
     static LOG: std::sync::OnceLock<std::sync::Mutex<DepthWaitLog>> = std::sync::OnceLock::new();
     let Ok(mut log) = LOG.get_or_init(Default::default).try_lock() else { return; };
-    if !log.admit(&row.pair, &row.direction, priority, now) {
+    if !log.admit(&row.pair, &row.direction, priority, check.at_ms) {
         return;
     }
     drop(log);
-    // These are diagnostic samples after the failed check. The book may
-    // have changed. Do not reuse them for pricing or confirmation.
-    let details = |venue: &str| {
-        let key = format!("{venue}:{}", row.pair);
-        let wanted = ctx.l2_wanted.contains(&key);
-        let ages = ctx.l2_books.get(&key).map(|book| {
-            (now.saturating_sub(book.updated_ms), now.saturating_sub(book.received_ms), book.kucoin_pro)
-        });
-        (wanted, ages)
-    };
+    let wanted = |venue: &str| ctx.l2_wanted.contains(&format!("{venue}:{}", row.pair));
     info!(
         pair = %row.pair, direction = %row.direction, spread_pct = row.spread,
-        funding = priority == 3, waiting_pro = paired, at_ms = now,
+        funding = priority == 3, waiting_pro = check.reason.is_none(), at_ms = check.at_ms,
         exchange_a = %row.exchange_a, exchange_b = %row.exchange_b,
-        a = ?details(&row.exchange_a), b = ?details(&row.exchange_b),
+        a = ?(wanted(&row.exchange_a), check.a), b = ?(wanted(&row.exchange_b), check.b),
+        reason = check.reason.unwrap_or("pro_required"), receipt_skew_ms = ?check.receipt_skew_ms,
         "Full L1 budget waiting for depth"
     );
 }
@@ -829,17 +806,17 @@ fn prioritize_candidate_preflight(
         if priority >= 2 {
             // Count observations, not entries. These are the books available
             // before a prewarm request, independently of shadow retention.
-            let paired = engine::scanner::execution_books_are_fresh(
+            let check = engine::scanner::execution_books_check(
                 ctx, &format!("{}:{}", row.exchange_a, row.pair),
                 &format!("{}:{}", row.exchange_b, row.pair), now,
             );
-            let metric = if !paired {
-                log_depth_wait(row, priority, false, ctx, now);
+            let metric = if check.reason.is_some() {
+                log_depth_wait(row, priority, check, ctx);
                 "candidate_full_l1_waiting_books_total"
             } else if (row.exchange_a == "kucoin" || row.exchange_b == "kucoin")
                 && !collector::kucoin::pro_depth_is_fresh(&ctx.l2_books, &row.pair, now)
             {
-                log_depth_wait(row, priority, true, ctx, now);
+                log_depth_wait(row, priority, check, ctx);
                 "candidate_full_l1_waiting_pro_total"
             } else {
                 "candidate_full_l1_fresh_books_total"
