@@ -139,6 +139,21 @@ For EMA replay, `scanner_samples` counts observations that can advance the confi
 
 To model a rejected nomination, add `--diagnose-nominations-since-ms <unix_ms>` to the replay command. Each nomination has at most one `paper_trade`, starting at the first qualifying confirmation. The simulation assumes full VWAP fills, the original EMA baseline and the sampled fees. It bypasses the rejected stability or volume check, fee age and private readiness. It cannot verify funding blackouts or reconstruct price moves between observations. Check `max_gap_ms` before interpreting a result. An unresolved exit has null PnL. The simulation reads the shadow database and never sends orders.
 
+### Test a return to the recent spread
+
+Use a saved copy of the public book archive and a matching observer profile. Running a long scan on the trading host's active SQLite file can delay checkpoints.
+
+```bash
+python3 -B scripts/replay_local_spread.py /path/to/copy/shadow-books.db \
+  --profile-json /path/to/status.json
+```
+
+This offline experiment evaluates both directions, including negative opening spreads. It replaces the EMA and the absolute entry floor with a comparison against past closing costs for the same quantity. It requires at least 12 observations spanning 30 seconds in the window from 60 to 5 seconds before the decision. It uses the worst level needed on each leg, includes all four fees and expresses the result as a percentage of the larger entry notional. The history contains at most five price levels per side. Missing size cannot establish a closing price.
+
+Only discovery rows can start a signal. A candidate needs a median return that covers the take-profit target with a floor of 0.05%. Confirmation takes at least 500 ms and requires an improvement in the price of closing the hedge. The entry and any positive exit must fit their limits on both next quotes within 250 ms. Losses are estimates at the observed worst closing prices. Missing observations can leave outcomes unresolved. The archive covers selected routes, so missing symbols and gaps limit the conclusions.
+
+Use `--build <full-sha>` to select an engine build. By default the replay requires fresh fee records and known settlement schedules. The optional `--estimated-fees 0.0005 0.0006` substitutes example Binance and KuCoin taker rates. `--allow-unknown-funding` approximates missing schedules using the next hourly boundary and preserves known blackouts. The output separates historical estimates, signals and simulated outcomes. This script has no access to the order path.
+
 ### Continuous read-only evaluation
 
 Use the last trade ID before observation as a fixed baseline. Run the observer under a separate process with read-only access to the three SQLite databases, no network access and a private writable output directory. Use a fresh directory per baseline and profile.
