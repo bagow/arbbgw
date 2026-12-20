@@ -555,6 +555,20 @@ fn rank_public_probes(probes: &mut [FundingProbe<'_>]) {
     });
 }
 
+// Ordinary probes and expired-rate rechecks share one start per second.
+// A temporarily missing grid remains eligible unless Binance explicitly
+// identifies this symbol as a different contract type.
+fn retain_supported_public_probes(
+    probes: &mut Vec<FundingProbe<'_>>,
+    ctx: &state::EngineContext,
+    now: i64,
+) {
+    probes.retain(|probe| {
+        let (pair, a, b) = probe.route;
+        (a != "binance" && b != "binance") || !ctx.binance_tradifi(pair, now)
+    });
+}
+
 fn funding_watch(
     row: &shared::SpreadRow,
     profiles: &[settings::TradingSettings],
@@ -835,12 +849,29 @@ fn prioritize_candidate_preflight(
     }
 }
 
-/// Keep the dynamic socket below its subscription cap even when all 24
-/// preflight routes are active. Open positions get their slots first.
-fn public_warm_slots(wanted: &std::collections::HashSet<String>) -> usize {
+fn both_books_requested(wanted: &std::collections::HashSet<String>, row: &shared::SpreadRow) -> bool {
+    wanted.contains(&format!("{}:{}", row.exchange_a, row.pair))
+        && wanted.contains(&format!("{}:{}", row.exchange_b, row.pair))
+}
+
+/// Open positions, retained diagnostics and preflights are already in wanted.
+/// Leave room for NEW diagnostics after ranking the public subscriptions.
+fn public_warm_slots(
+    ctx: &state::EngineContext,
+    wanted: &std::collections::HashSet<String>,
+    now: i64,
+) -> usize {
     let used = wanted.iter().filter(|key| key.starts_with("binance:")).count();
-    collector::binance::MAX_DYNAMIC_DEPTH_SYMBOLS
-        .saturating_sub(used + DIAGNOSTIC_L2_PAIR_LIMIT)
+    let remaining = collector::binance::MAX_DYNAMIC_DEPTH_SYMBOLS.saturating_sub(used);
+    if remaining >= PUBLIC_L2_WARM_PAIR_LIMIT + DIAGNOSTIC_L2_PAIR_LIMIT {
+        return PUBLIC_L2_WARM_PAIR_LIMIT;
+    }
+    // Count nominations, not symbols. Opposite directions may share one
+    // subscription, but each still occupies one of the two diagnostic slots.
+    let accounted = ctx.diagnostic_l2_rows.iter()
+        .filter(|entry| entry.expires_ms > now && both_books_requested(wanted, &entry.row))
+        .count();
+    remaining.saturating_sub(DIAGNOSTIC_L2_PAIR_LIMIT.saturating_sub(accounted))
         .min(PUBLIC_L2_WARM_PAIR_LIMIT)
 }
 
@@ -1087,10 +1118,7 @@ fn refresh_public_warm_routes(
     now: i64,
 ) {
     let leases = &ctx.public_l2_warm_rows;
-    let covered = |row: &shared::SpreadRow| {
-        wanted.contains(&format!("{}:{}", row.exchange_a, row.pair))
-            && wanted.contains(&format!("{}:{}", row.exchange_b, row.pair))
-    };
+    let covered = |row: &shared::SpreadRow| both_books_requested(wanted, row);
     let eligible = |row: &shared::SpreadRow| {
         !covered(row) && pair_block(ctx, deadlines, &row.pair, now).is_none()
     };
@@ -1109,7 +1137,7 @@ fn refresh_public_warm_routes(
         }
         keep
     });
-    let mut limit = (public_warm_slots(wanted) + overlap).min(PUBLIC_L2_WARM_PAIR_LIMIT);
+    let mut limit = (public_warm_slots(ctx, wanted, now) + overlap).min(PUBLIC_L2_WARM_PAIR_LIMIT);
     // Bound actual nominations, including leases retained through a transient
     // absence. Check before eviction so a rejected watch cannot empty a slot.
     let room_for = |priority| {
@@ -1591,6 +1619,7 @@ async fn main() -> Result<()> {
                             });
                         }
                     }
+                    retain_supported_public_probes(&mut probes, &t_e_ctx, watch_ms);
                     for probe in &probes {
                         if t_probes.schedule(probe.route, &t_http, &t_e_ctx, watch_ms, probe.recheck) {
                             // Count actual ordinary starts separately from speculative
@@ -2692,6 +2721,82 @@ mod diagnostic_l2_tests {
     }
 
     #[test]
+    fn tradifi_fallback_does_not_consume_the_slot_before_a_viable_recheck() {
+        let ctx = state::EngineContext::default();
+        let now = 2_000_000;
+        let ts = settings::TechnicalSettings {
+            vol_tolerance_pct: 15.0, binance_min_notional: 5.05, ..Default::default()
+        };
+        let profiles = [settings::TradingSettings {
+            trade_volume: 6.0, max_holding_time_ms: 600_000, ..profile()
+        }];
+        let live = shared::SpreadRow {
+            ask_b: 9.99, bid_b: 9.98, spread: 0.1001, funding_a: 0.0024, ..unstable_row()
+        };
+        let unsupported = shared::SpreadRow { pair: "BBXUSDT".into(), ..live.clone() };
+        ctx.binance_tradifi_ms.insert(unsupported.pair.clone(), now);
+        for (venue, next) in [("kucoin", 120_000), ("binance", 480_000)] {
+            let key = format!("{venue}:{}", live.pair);
+            ctx.specifications.insert(key.clone(), engine::specification::Specification {
+                fetched_ms: now, quantity_step: 0.1, price_tick: 0.01,
+                min_quantity: 0.1, max_quantity: 1_000.0, min_notional: 5.0,
+            });
+            ctx.multipliers.insert(key.clone(), 0.1);
+            ctx.tick_sizes.insert(key.clone(), 0.01);
+            ctx.funding_rates.insert(key, state::FundingInfo {
+                rate: 0.0, next_ts: now + next, fetched_at: now - 30_001,
+            });
+        }
+        let mut probes: Vec<_> = [&live, &unsupported].into_iter().map(|row| {
+            let watch = funding_watch(row, &profiles, &ctx, 0.0005, now);
+            assert!(watch.probe);
+            public_probe(row, watch, &profiles, &ctx, &ts, now)
+        }).collect();
+        rank_public_probes(&mut probes);
+        // Before filtering, the ordinary fallback outranks even a usable recheck.
+        assert_eq!(probes[0].route.0, unsupported.pair.as_str());
+        assert!(!probes[0].lot_ready && !probes[0].recheck);
+        assert!(probes[1].lot_ready && probes[1].recheck);
+        retain_supported_public_probes(&mut probes, &ctx, now);
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].route.0, live.pair.as_str());
+        assert!(probes[0].lot_ready && probes[0].recheck);
+    }
+
+    #[test]
+    fn public_probe_exclusion_requires_a_current_unambiguous_binance_marker() {
+        let ctx = state::EngineContext::default();
+        let now = 2_000_000;
+        let pair = "BBXUSDT";
+        let ordinary = FundingProbe {
+            route: (pair, "kucoin", "binance"), score: 0.1, recheck: false, lot_ready: false,
+        };
+        let expired = FundingProbe {
+            route: (pair, "binance", "kucoin"), score: f64::NEG_INFINITY, recheck: true, ..ordinary
+        };
+        let other_pair = FundingProbe { route: ("MOVRUSDT", "binance", "kucoin"), ..expired };
+        let other_venues = FundingProbe { route: (pair, "kucoin", "gate"), ..ordinary };
+        let kept = |at| {
+            let mut queue = vec![ordinary, expired, other_pair, other_venues];
+            retain_supported_public_probes(&mut queue, &ctx, at);
+            queue.into_iter().map(|p| p.route).collect::<Vec<_>>()
+        };
+        let all = vec![ordinary.route, expired.route, other_pair.route, other_venues.route];
+        assert_eq!(kept(now), all); // Missing specification alone.
+        ctx.binance_tradifi_ms.insert(pair.into(), now);
+        assert_eq!(kept(now + 600_000), vec![other_pair.route, other_venues.route]);
+        assert_eq!(kept(now + 600_001), all);
+        // A newly published crypto specification takes precedence during a type change.
+        ctx.specifications.insert("binance:BBXUSDT".into(), engine::specification::Specification {
+            fetched_ms: now, quantity_step: 1.0, price_tick: 0.01,
+            min_quantity: 1.0, max_quantity: 1_000.0, min_notional: 5.0,
+        });
+        assert_eq!(kept(now), all);
+        ctx.binance_tradifi_ms.remove(pair);
+        assert_eq!(kept(now + 600_001), all); // Stale grid without a marker.
+    }
+
+    #[test]
     fn funding_ranking_accounts_for_both_notionals_in_either_venue_order() {
         let ctx = state::EngineContext::default();
         let now = engine::utils::now_ms();
@@ -3183,15 +3288,63 @@ mod diagnostic_l2_tests {
 
     #[test]
     fn public_warm_tail_leaves_capacity_for_owned_and_diagnostic_books() {
+        let ctx = state::EngineContext::default();
+        let now = 1_000;
         let mut wanted = std::collections::HashSet::new();
-        assert_eq!(public_warm_slots(&wanted), 16);
+        assert_eq!(public_warm_slots(&ctx, &wanted, now), 16);
         for n in 0..25 {
             wanted.insert(format!("binance:{n}"));
             wanted.insert(format!("kucoin:{n}"));
         }
-        assert_eq!(public_warm_slots(&wanted), 13);
+        assert_eq!(public_warm_slots(&ctx, &wanted, now), 13);
         wanted.extend((25..41).map(|n| format!("binance:{n}")));
-        assert_eq!(public_warm_slots(&wanted), 0);
+        assert_eq!(public_warm_slots(&ctx, &wanted, now), 0);
+    }
+
+    #[test]
+    fn retained_diagnostics_do_not_consume_a_second_public_slot_under_pressure() {
+        let ctx = state::EngineContext::default();
+        let mut wanted = std::collections::HashSet::new();
+        for n in 0..24 {
+            for venue in ["binance", "kucoin"] {
+                wanted.insert(format!("{venue}:P{n}"));
+            }
+        }
+        let add = |pair: &str, expires_ms| {
+            assert!(retain_diagnostic(&ctx, pair.to_string(), state::DiagnosticL2Nomination {
+                row: shared::SpreadRow { pair: pair.into(), ..unstable_row() },
+                capture_reason: "unstable_l1_nomination",
+                nominated_ms: 900,
+                expires_ms,
+            }));
+        };
+        assert_eq!(public_warm_slots(&ctx, &wanted, 1_000), 14);
+        add("P22", 1_500);
+        assert_eq!(public_warm_slots(&ctx, &wanted, 1_000), 15);
+        add("P23", 2_000);
+        assert_eq!(public_warm_slots(&ctx, &wanted, 1_000), 16);
+        // Missing the other leg cannot release a slot. Nor can an expired
+        // nomination still in the map between two shadow sampling passes.
+        wanted.remove("kucoin:P22");
+        assert_eq!(public_warm_slots(&ctx, &wanted, 1_000), 15);
+        wanted.insert("kucoin:P22".to_string());
+        assert_eq!(public_warm_slots(&ctx, &wanted, 1_500), 15);
+        assert_eq!(public_warm_slots(&ctx, &wanted, 2_000), 14);
+
+        let rows: Vec<_> = (0..16).map(|i| shared::SpreadRow {
+            pair: format!("W{i}"), ..unstable_row()
+        }).collect();
+        let ranked: Vec<_> = rows.iter().map(|row| (row, 1.0, WarmPriority::Ordinary)).collect();
+        let base = wanted.clone();
+        for (now, slots) in [(1_000, 16), (1_500, 15), (2_000, 14)] {
+            let mut selected = base.clone();
+            refresh_public_warm_routes(
+                &ctx, &LossDeadlines::new(), &mut selected, &[profile()], &[], &ranked, &[], now,
+            );
+            assert!(base.is_subset(&selected));
+            assert_eq!(selected.len(), base.len() + 2 * slots);
+            assert_eq!(ctx.public_l2_warm_rows.len(), slots);
+        }
     }
 
     #[test]
@@ -3390,7 +3543,7 @@ mod diagnostic_l2_tests {
             base.insert(format!("binance:OWNED{i}"));
             base.insert(format!("kucoin:OWNED{i}"));
         }
-        assert_eq!(public_warm_slots(&base), 2);
+        assert_eq!(public_warm_slots(&ctx, &base, 1_000), 2);
         let route = |name: &str| shared::SpreadRow { pair: name.into(), ..unstable_row() };
         let (first, second, better, best) = (route("A"), route("B"), route("C"), route("D"));
         let select = |now, rows: &[WarmRoute<'_>]| {
@@ -3668,7 +3821,7 @@ mod diagnostic_l2_tests {
         );
         let select = |now, rows: &[WarmRoute<'_>]| {
             let mut wanted = (0..37).map(|i| format!("binance:OWNED{i}")).collect();
-            assert_eq!(public_warm_slots(&wanted), 1);
+            assert_eq!(public_warm_slots(&ctx, &wanted, now), 1);
             refresh_public_warm_routes(
                 &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], rows, &[], now,
             );
@@ -3700,7 +3853,7 @@ mod diagnostic_l2_tests {
                 wanted.insert(format!("binance:OWNED{i}"));
                 wanted.insert(format!("kucoin:OWNED{i}"));
             }
-            assert_eq!(public_warm_slots(&wanted), 1);
+            assert_eq!(public_warm_slots(&ctx, &wanted, now), 1);
             rank_public_warm_routes(&mut rows);
             refresh_public_warm_routes(
                 &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, &[], now,
