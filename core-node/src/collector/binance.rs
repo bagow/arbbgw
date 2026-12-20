@@ -115,6 +115,9 @@ fn dynamic_rotation_is_due(session_elapsed: Duration, last_rotation_elapsed: Dur
 struct DynamicRotations<const N: usize> {
     origin: Instant,
     fresh_through_ms: [AtomicU64; N],
+    // A cached book can remain usable during the start of a backlog. Only
+    // timely candidate frames since the last stale one can cover a rotation.
+    handoff_through_ms: [AtomicU64; N],
     last_planned: tokio::sync::Mutex<Instant>,
 }
 
@@ -123,6 +126,7 @@ impl<const N: usize> DynamicRotations<N> {
         Self {
             origin: now,
             fresh_through_ms: std::array::from_fn(|_| AtomicU64::new(0)),
+            handoff_through_ms: std::array::from_fn(|_| AtomicU64::new(0)),
             last_planned: tokio::sync::Mutex::new(now),
         }
     }
@@ -133,6 +137,12 @@ impl<const N: usize> DynamicRotations<N> {
     }
 
     fn observe(&self, lane: usize, received: Instant, symbol: &str, update: &DepthUpdate) {
+        // A late frame on this socket can precede the reconnect threshold
+        // by seconds. Do not let another lane disconnect on that evidence.
+        if matches!(update, DepthUpdate::Stale(_)) {
+            self.handoff_through_ms[lane].store(0, Ordering::Release);
+            return;
+        }
         // BTC is already on the probe socket before SUBSCRIBE. It cannot
         // demonstrate that a replacement is delivering application depth.
         if symbol.is_empty() || symbol.eq_ignore_ascii_case("BTCUSDT") {
@@ -146,9 +156,11 @@ impl<const N: usize> DynamicRotations<N> {
         // Different symbols can arrive out of event-time order.
         let through = self.clock_ms(received).saturating_add(remaining as u64);
         self.fresh_through_ms[lane].fetch_max(through, Ordering::Release);
+        self.handoff_through_ms[lane].fetch_max(through, Ordering::Release);
     }
 
     fn disconnected(&self, lane: usize) {
+        self.handoff_through_ms[lane].store(0, Ordering::Release);
         self.fresh_through_ms[lane].store(0, Ordering::Release);
     }
 
@@ -165,10 +177,14 @@ impl<const N: usize> DynamicRotations<N> {
             return false;
         }
         let tick = self.clock_ms(now);
-        let fresh = |index: usize| self.fresh_through_ms[index].load(Ordering::Acquire) >= tick;
+        let can_take_over = |other: usize| {
+            other != lane && self.handoff_through_ms[other].load(Ordering::Acquire) >= tick
+        };
         // Keep the sole healthy lane. Two silent lanes must still be able to
         // recover in turn, at the same intervals as ordinary rotations.
-        if N > 1 && fresh(lane) && !(0..N).any(|other| other != lane && fresh(other)) {
+        if N > 1 && self.fresh_through_ms[lane].load(Ordering::Acquire) >= tick
+            && !(0..N).any(can_take_over)
+        {
             return false;
         }
         self.disconnected(lane);
@@ -2056,6 +2072,45 @@ mod tests {
         rotations.observe(1, recovered, "ZKPUSDT", &DepthUpdate::Superseded(400));
         assert!(rotations.claim_rotation(0, start, recovered));
         assert!(!rotations.claim_rotation(1, start, recovered));
+    }
+
+    #[test]
+    fn recent_book_before_backlog_cannot_cover_a_planned_rotation() {
+        let start = Instant::now();
+        let due = start + Duration::from_secs(DYNAMIC_DEPTH_SESSION_SECS);
+        for symbol in ["CTRUSDT", "BTCUSDT"] {
+            let rotations = DynamicRotations::<2>::new(start);
+            // The peer started receiving late frames 309 ms before rotation.
+            // Its earlier good frame still has 200 ms of usable life.
+            rotations.observe(1, due - Duration::from_millis(400), "CTRUSDT", &DepthUpdate::Accepted(150));
+            rotations.observe(1, due - Duration::from_millis(309), symbol, &DepthUpdate::Stale(900));
+            rotations.observe(1, due, "BTCUSDT", &DepthUpdate::Accepted(120));
+            rotations.observe(0, due, "DOSUSDT", &DepthUpdate::Accepted(200));
+            assert!(!rotations.claim_rotation(0, start, due));
+            // An almost-expired recovery does not regain the earlier deadline.
+            rotations.observe(1, due, "CTRUSDT", &DepthUpdate::Superseded(740));
+            let later = due + Duration::from_millis(11);
+            assert!(!rotations.claim_rotation(0, start, later));
+            rotations.observe(1, later, "CTRUSDT", &DepthUpdate::Superseded(160));
+            assert!(rotations.claim_rotation(0, start, later));
+            assert!(!rotations.claim_rotation(1, start, later));
+        }
+    }
+
+    #[test]
+    fn stale_frames_preserve_own_book_until_expiry_then_allow_recovery() {
+        let start = Instant::now();
+        let due = start + Duration::from_secs(DYNAMIC_DEPTH_SESSION_SECS);
+        let rotations = DynamicRotations::<2>::new(start);
+        for lane in 0..2 {
+            rotations.observe(lane, due, "DOSUSDT", &DepthUpdate::Accepted(600));
+            rotations.observe(lane, due, "CTRUSDT", &DepthUpdate::Stale(751));
+        }
+        for lane in 0..2 {
+            assert!(!rotations.claim_rotation(lane, start, due + Duration::from_millis(150)));
+        }
+        assert!(rotations.claim_rotation(0, start, due + Duration::from_millis(151)));
+        assert!(!rotations.claim_rotation(1, start, due + Duration::from_millis(151)));
     }
 
     #[test]
