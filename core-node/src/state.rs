@@ -178,6 +178,9 @@ pub struct DiagnosticL2Nomination {
 #[derive(Clone)]
 pub struct EngineContext {
     pub specifications: Arc<DashMap<String, crate::engine::specification::Specification>>,
+    /// Binance pair → exchangeInfo request time for explicit TRADIFI_PERPETUAL rows.
+    /// Used only for history scheduling and diagnostics.
+    pub(crate) binance_tradifi_ms: Arc<DashMap<String, i64>>,
     pub multipliers: Arc<DashMap<String, f64>>,
     pub launch_times: Arc<DashMap<String, i64>>,
     pub tick_sizes: Arc<DashMap<String, f64>>,
@@ -239,6 +242,18 @@ pub struct EngineContext {
     pub profiles_db: Option<tokio_rusqlite::Connection>,
 }
 
+impl EngineContext {
+    pub fn binance_tradifi(&self, pair: &str, now: i64) -> bool {
+        let fresh = self.binance_tradifi_ms.get(pair).is_some_and(|stamp| {
+            crate::engine::utils::local_timestamp_is_fresh(now, *stamp, 600_000)
+        });
+        // A refresh can briefly expose both versions. Keep the route in that case.
+        fresh && !self.specifications.contains_key(
+            &crate::engine::utils::exchange_pair_key("binance", pair),
+        )
+    }
+}
+
 impl Default for EngineContext {
     fn default() -> Self {
         Self {
@@ -254,6 +269,7 @@ impl Default for EngineContext {
             exchange_cooldown: Arc::new(DashMap::new()),
             pair_cooldown: Arc::new(DashMap::new()),
             specifications: Arc::new(DashMap::new()),
+            binance_tradifi_ms: Arc::new(DashMap::new()),
             funding_rates: Arc::new(DashMap::new()),
             balance_low: Arc::new(DashMap::new()),
             margin_balances: Arc::new(DashMap::new()),

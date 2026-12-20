@@ -810,8 +810,8 @@ enum WarmPriority {
 
 type WarmRoute<'a> = (&'a shared::SpreadRow, f64, WarmPriority);
 
-/// Only for public EMA subscriptions. Fees can be estimates. Reconsider this
-/// hint on every scan and leave the actual L2 and private checks independent.
+/// Ranking hint only. Fees can be estimates. Reconsider this on every
+/// scan and leave the actual L2 and private checks independent.
 fn ema_warm_priority(
     profile: &settings::TradingSettings,
     short_a: bool,
@@ -852,6 +852,44 @@ fn ema_warm_priority(
     }
 }
 
+/// One shared request interval per venue makes order matter even below
+/// the slot limit. Break ties only after the subscription set is fixed.
+fn rank_ema_preflight_ties(
+    candidates: &mut [(&shared::SpreadRow, &settings::TradingSettings, u8)],
+    active_profiles: usize,
+    ctx: &state::EngineContext,
+    ts: &settings::TechnicalSettings,
+    now: i64,
+) {
+    // Another profile may have a different lot or stop. Marginal funding
+    // watches can also share an EMA tier and must retain their place.
+    if active_profiles != 1 || candidates.len() < 2 {
+        return;
+    }
+    let ema_only = |row: &shared::SpreadRow| {
+        row.spread > engine::scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT
+    };
+    for peers in candidates.chunk_by_mut(|(a, _, left), (b, _, right)| {
+        left == right && matches!(*left, 1 | 2) && ema_only(a) && ema_only(b)
+    }) {
+        if peers.len() < 2 {
+            continue;
+        }
+        // Freeze each estimate once. The stable sort preserves the existing
+        // price order within both groups, including the fallback candidates.
+        peers.sort_by_cached_key(|(row, profile, _)| {
+            let Some(grids) = prewarm_grids(row, ctx, now) else { return false };
+            let Some(qty) = prewarm_quantity(row, profile, &grids, ts, now) else { return false };
+            let fee = |venue| engine::utils::get_exchange_fee(venue, &row.pair, ts.default_fee_rate, ctx);
+            ema_warm_priority(
+                profile, engine::scanner_common::direction_starts_at(&row.direction, &row.exchange_a),
+                qty, ts.vol_tolerance_pct, [grids[0].2, grids[1].2],
+                [fee(&row.exchange_a), fee(&row.exchange_b)],
+            ) == WarmPriority::TickCost
+        });
+    }
+}
+
 fn stable_warm_route(row: &shared::SpreadRow) -> bool {
     engine::scanner_common::directional_structural_regime_is_stable(
         row.structural_verified, row.has_structural_spread, row.structural_min, row.structural_max,
@@ -885,17 +923,29 @@ fn public_crossing_priority(
     }
 }
 
+/// Return true when the tail is a missing route with at least one
+/// direction still possible. Its lease can survive a temporary L1 gap.
 fn rank_held_public_warm_routes(
     held: &mut [(usize, String)],
-    mut both_blocked: impl FnMut(&str) -> bool,
-) {
+    mut can_release: impl FnMut(&str) -> bool,
+) -> bool {
     held.sort_unstable();
     let missing = held.partition_point(|(rank, _)| *rank != usize::MAX);
-    if held.len() - missing > 1 {
-        // Eviction takes the tail. Among absent routes, release those with
-        // a current veto in both directions first. Sample each veto once and
-        // keep the original key order inside each group.
-        held[missing..].sort_by_cached_key(|(_, key)| both_blocked(key));
+    let absent = &mut held[missing..];
+    match absent.len() {
+        0 => false,
+        1 => !can_release(&absent[0].1),
+        _ => {
+            // Eviction takes the tail. Sample each decision once, preserving
+            // the original key order among equal outcomes.
+            let mut any_releasable = false;
+            absent.sort_by_cached_key(|(_, key)| {
+                let release = can_release(key);
+                any_releasable |= release;
+                release
+            });
+            !any_releasable
+        }
     }
 }
 
@@ -975,6 +1025,7 @@ fn refresh_public_warm_routes(
     deadlines: &LossDeadlines,
     wanted: &mut std::collections::HashSet<String>,
     profiles: &[settings::TradingSettings],
+    observed: &[shared::SpreadRow],
     ranked: &[WarmRoute<'_>],
     now: i64,
 ) {
@@ -1016,9 +1067,14 @@ fn refresh_public_warm_routes(
             }).unwrap_or(usize::MAX);
             (rank, lease.key().clone())
         }).collect();
-        rank_held_public_warm_routes(&mut held, |key| {
-            leases.get(key).map(|lease| public_crossing_key(&lease.row))
-                .is_some_and(|route| spreads::crossings::both_directions_blocked(&route, now))
+        let keep_missing = rank_held_public_warm_routes(&mut held, |key| {
+            let Some(lease) = leases.get(key) else { return true };
+            let route = &lease.row;
+            // A visible row that failed the current volume, lot or spread
+            // checks is ineligible, not a transient gap in the feed.
+            observed.iter().any(|row| row.pair == route.pair
+                && row.exchange_a == route.exchange_a && row.exchange_b == route.exchange_b)
+                || spreads::crossings::both_directions_blocked(&public_crossing_key(route), now)
         });
         for (_, key) in held.iter().skip(limit - overlap) {
             leases.remove(key);
@@ -1029,7 +1085,23 @@ fn refresh_public_warm_routes(
             let stable_count = held.iter().filter(|(rank, _)| {
                 ranked.get(*rank).is_some_and(|(row, _, _)| stable_warm_route(row))
             }).count();
+            let mut deferred = false;
             let challenger = ranked.iter().take(*worst).find(|(row, score, priority)| {
+                if leases.contains_key(&format!("{}:{}:{}", row.exchange_a, row.exchange_b, row.pair))
+                    || !eligible(row)
+                {
+                    return false;
+                }
+                // A stale ticker alone is no reason to replace an unblocked
+                // route with a fallback. Still admit the first stable route
+                // and all ordinary or time-sensitive challengers. Expiry,
+                // forced reductions and mandatory depth remain independent.
+                if keep_missing && *priority < WarmPriority::Ordinary
+                    && !(stable_count == 0 && stable_warm_route(row))
+                {
+                    deferred = true;
+                    return false;
+                }
                 ranked.get(*worst).is_none_or(|(current, old, previous)| {
                     let funding = *priority == WarmPriority::Funding;
                     let funded = *previous == WarmPriority::Funding;
@@ -1043,12 +1115,13 @@ fn refresh_public_warm_routes(
                     *priority > *previous
                         || (stable_count == 0 && !funded && stable_warm_route(row))
                         || *score > *old + PUBLIC_L2_REPLACEMENT_MARGIN_PCT
-                }) && !leases.contains_key(&format!("{}:{}:{}", row.exchange_a, row.exchange_b, row.pair))
-                    && eligible(row)
+                })
             });
             if let Some((row, _, _)) = challenger {
                 leases.remove(key);
                 retain_public_warm_route(ctx, row, now);
+            } else if deferred {
+                *ctx.scanner_status.entry("public_l2_gap_preserved_total".into()).or_insert(0) += 1;
             }
         }
     }
@@ -1548,12 +1621,21 @@ async fn main() -> Result<()> {
                         // briefly, so a single L1 wobble cannot churn subscriptions.
                         let mut preflights = Vec::new();
                         let mut unavailable_grids = 0u64;
+                        let mut tradifi_grids = 0u64;
                         let mut fee_probes = Vec::new();
                         let mut binance_depth_prewarm_scheduled = false;
                         let mut kucoin_depth_prewarm_scheduled = false;
                         for &(row, watch, priority) in &ranked {
                             let Some(grids) = prewarm_grids(row, &t_e_ctx, now_ms as i64) else {
                                 unavailable_grids += 1;
+                                // This happens before the profile's volume and
+                                // lot checks. Unsupported symbols in this count
+                                // do not indicate lost trading opportunities.
+                                if (row.exchange_a == "binance" || row.exchange_b == "binance")
+                                    && t_e_ctx.binance_tradifi(&row.pair, now_ms as i64)
+                                {
+                                    tradifi_grids += 1;
+                                }
                                 continue;
                             };
                             if pair_in_cooldown(&t_e_ctx, &row.pair, now_ms as i64) {
@@ -1593,13 +1675,29 @@ async fn main() -> Result<()> {
                             *t_e_ctx.scanner_status.entry("candidate_preflight_grid_unavailable_total".into())
                                 .or_insert(0) += unavailable_grids;
                         }
+                        if tradifi_grids > 0 {
+                            *t_e_ctx.scanner_status.entry("candidate_preflight_grid_tradifi_total".into())
+                                .or_insert(0) += tradifi_grids;
+                        }
                         prioritize_candidate_preflight(&mut preflights, &t_e_ctx, &ts);
                         for &(row, _, _) in &preflights {
                             wanted.insert(format!("{}:{}", row.exchange_a, row.pair));
                             wanted.insert(format!("{}:{}", row.exchange_b, row.pair));
                         }
                         let active_profiles = real_profiles.iter().filter(|p| p.is_active).take(2).count();
-                        for &(row, _, priority) in &preflights {
+                        // Public refreshes can use estimated fees, but keep the
+                        // original queue for authenticated checks and fee renewal.
+                        let mut books = std::borrow::Cow::Borrowed(preflights.as_slice());
+                        if active_profiles == 1 && preflights.len() > 1 {
+                            rank_ema_preflight_ties(
+                                books.to_mut(), active_profiles, &t_e_ctx, &ts, now_ms as i64,
+                            );
+                            if !std::ptr::eq(books[0].0, preflights[0].0) {
+                                *t_e_ctx.scanner_status.entry("candidate_preflight_tick_reorders_total".into())
+                                    .or_insert(0) += 1;
+                            }
+                        }
+                        for &(row, _, priority) in books.iter() {
                             if !binance_depth_prewarm_scheduled
                                 && (row.exchange_a == "binance" || row.exchange_b == "binance")
                             {
@@ -1729,7 +1827,8 @@ async fn main() -> Result<()> {
                         rank_public_warm_routes(&mut public_warm_rows);
                         prune_invalid_public_grids(&t_e_ctx, &real_profiles, &ts, now_ms as i64);
                         refresh_public_warm_routes(
-                            &t_e_ctx, &deadlines, &mut wanted, &real_profiles, &public_warm_rows, now_ms as i64,
+                            &t_e_ctx, &deadlines, &mut wanted, &real_profiles,
+                            &observation_spreads, &public_warm_rows, now_ms as i64,
                         );
                         let public_l2_warm_pairs = t_e_ctx.public_l2_warm_rows.len();
 
@@ -2798,7 +2897,7 @@ mod diagnostic_l2_tests {
         let mut wanted = std::collections::HashSet::new();
         // A cooling pair may still be in a ranking computed before the close.
         refresh_public_warm_routes(
-            &ctx, &deadlines, &mut wanted, &[profile()], &[(&held, 2.0, WarmPriority::Ordinary), (&next, 1.0, WarmPriority::Ordinary)], 1_999,
+            &ctx, &deadlines, &mut wanted, &[profile()], &[], &[(&held, 2.0, WarmPriority::Ordinary), (&next, 1.0, WarmPriority::Ordinary)], 1_999,
         );
         assert_eq!(ctx.public_l2_warm_rows.len(), 1);
         assert!(wanted.contains("binance:NEXTUSDT") && wanted.contains("kucoin:NEXTUSDT"));
@@ -2807,11 +2906,11 @@ mod diagnostic_l2_tests {
         let mut mandatory = std::collections::HashSet::from([
             "binance:MOVRUSDT".to_string(), "kucoin:MOVRUSDT".to_string(),
         ]);
-        refresh_public_warm_routes(&ctx, &deadlines, &mut mandatory, &[profile()], &[], 1_999);
+        refresh_public_warm_routes(&ctx, &deadlines, &mut mandatory, &[profile()], &[], &[], 1_999);
         assert!(mandatory.contains("binance:MOVRUSDT") && mandatory.contains("kucoin:MOVRUSDT"));
         let mut released = std::collections::HashSet::new();
         refresh_public_warm_routes(
-            &ctx, &deadlines, &mut released, &[profile()], &[(&held, 2.0, WarmPriority::Ordinary)], 2_000,
+            &ctx, &deadlines, &mut released, &[profile()], &[], &[(&held, 2.0, WarmPriority::Ordinary)], 2_000,
         );
         assert!(released.contains("binance:MOVRUSDT") && released.contains("kucoin:MOVRUSDT"));
     }
@@ -2828,13 +2927,13 @@ mod diagnostic_l2_tests {
         assert!(!pair_quarantined(&deadlines, &held.pair, 2000));
         assert!(!pair_quarantined(&deadlines, &next.pair, 1999));
         let mut wanted = std::collections::HashSet::new();
-        refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[(&next, 1.0, WarmPriority::Ordinary)], 1999);
+        refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[], &[(&next, 1.0, WarmPriority::Ordinary)], 1999);
         assert!(wanted.contains("binance:NEXTUSDT"));
         assert!(!wanted.contains("binance:MOVRUSDT"));
         // Already-owned books are supplied separately by the supervisor.
         wanted.insert("binance:MOVRUSDT".into());
         wanted.insert("kucoin:MOVRUSDT".into());
-        refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[], 1999);
+        refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[], &[], 1999);
         assert!(wanted.contains("binance:MOVRUSDT") && wanted.contains("kucoin:MOVRUSDT"));
     }
 
@@ -3052,7 +3151,7 @@ mod diagnostic_l2_tests {
         let (first, second, better, best) = (route("A"), route("B"), route("C"), route("D"));
         let select = |now, rows: &[WarmRoute<'_>]| {
             let mut wanted = base.clone();
-            refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], rows, now);
+            refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], rows, now);
             assert!(base.is_subset(&wanted));
             assert_eq!(wanted.len(), base.len() + 4);
             wanted
@@ -3069,7 +3168,7 @@ mod diagnostic_l2_tests {
         // not displace C when the remaining budget shrinks to one slot.
         let mut wanted = base.clone();
         wanted.extend(["binance:D".to_string(), "kucoin:D".to_string()]);
-        refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &strong[1..], 21_002);
+        refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &strong[1..], 21_002);
         assert_eq!(ctx.public_l2_warm_rows.len(), 2);
         assert_eq!(wanted.len(), base.len() + 4);
         assert!(wanted.contains("binance:D") && wanted.contains("kucoin:C"));
@@ -3090,7 +3189,7 @@ mod diagnostic_l2_tests {
                 wanted.extend(["binance:P0USDT".to_string(), "kucoin:P0USDT".to_string()]);
             }
             refresh_public_warm_routes(
-                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()],
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[],
                 if mandatory { &ranked[1..] } else { &ranked }, now,
             );
             wanted
@@ -3136,11 +3235,11 @@ mod diagnostic_l2_tests {
             .collect();
         held.push((3, "LIVE".into()));
         let mut checked = std::collections::HashSet::new();
-        rank_held_public_warm_routes(&mut held, |key| {
+        assert!(!rank_held_public_warm_routes(&mut held, |key| {
             assert_ne!(key, "LIVE");
             assert!(checked.insert(key.to_owned()));
             matches!(key, "GRAM" | "ALLO")
-        });
+        }));
         assert_eq!(checked.len(), 4);
         // Removal starts at the end. Equal vetoes retain the usual key order.
         assert_eq!(
@@ -3152,11 +3251,50 @@ mod diagnostic_l2_tests {
     #[test]
     fn held_public_leases_preserve_live_ranks_and_single_missing_route() {
         let mut held = [(usize::MAX, "A".into()), (5, "B".into()), (2, "Z".into())];
-        rank_held_public_warm_routes(&mut held, |_| unreachable!());
+        assert!(rank_held_public_warm_routes(&mut held, |key| {
+            assert_eq!(key, "A");
+            false
+        }));
+        assert!(!rank_held_public_warm_routes(&mut held, |_| true));
+        assert!(!rank_held_public_warm_routes(&mut held[..2], |_| unreachable!()));
         assert_eq!(held.map(|(rank, _)| rank), [2, 5, usize::MAX]);
         let mut tied = [(usize::MAX, "Z".into()), (usize::MAX, "A".into())];
-        rank_held_public_warm_routes(&mut tied, |_| false);
+        assert!(rank_held_public_warm_routes(&mut tied, |_| false));
         assert_eq!(tied.last().unwrap().1, "Z");
+    }
+
+    #[test]
+    fn temporary_l1_gap_preserves_unblocked_depth_only_against_fallbacks() {
+        use WarmPriority::*;
+        let held = shared::SpreadRow { pair: "GAPTESTUSDT".into(), ..unstable_row() };
+        let other = shared::SpreadRow { pair: "FALLBACKTESTUSDT".into(), ..unstable_row() };
+        let stable = shared::SpreadRow { has_structural_spread: true, ..other.clone() };
+        let thin = shared::SpreadRow { vol_a: 0.0, ..held.clone() };
+        for (next, priority, visible, replace) in [
+            (&other, Crossed, false, false), (&other, TickCost, false, false),
+            (&other, Ordinary, false, true), (&other, Funding, false, true),
+            (&stable, TickCost, false, true), (&other, Crossed, true, true),
+        ] {
+            let quotes = if visible { std::slice::from_ref(&thin) } else { &[] };
+            let ctx = state::EngineContext::default();
+            let select = |now, rows: &[WarmRoute<'_>]| {
+                let mut wanted = (0..37).map(|i| format!("binance:OWNED{i}")).collect();
+                refresh_public_warm_routes(
+                    &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], quotes, rows, now,
+                );
+                assert_eq!(wanted.len(), 39);
+                wanted
+            };
+            let first = select(1_000, &[(&held, 0.1, Ordinary)]);
+            let challenger = [(next, 1.0, priority)];
+            assert_eq!(select(10_999, &challenger), first);
+            let after_gap = select(11_000, &challenger);
+            assert_eq!(after_gap.contains("kucoin:FALLBACKTESTUSDT"), replace);
+            assert_eq!(after_gap.contains("binance:GAPTESTUSDT"), !replace);
+            assert_eq!(ctx.scanner_status.contains_key("public_l2_gap_preserved_total"), !replace);
+            // No extension of the original lease when the gap persists.
+            assert!(select(61_000, &challenger).contains("kucoin:FALLBACKTESTUSDT"));
+        }
     }
 
     #[test]
@@ -3177,7 +3315,7 @@ mod diagnostic_l2_tests {
             let mut wanted = (0..37).map(|i| format!("binance:OWNED{i}")).collect();
             assert_eq!(public_warm_slots(&wanted), 1);
             refresh_public_warm_routes(
-                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], rows, now,
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], rows, now,
             );
             wanted
         };
@@ -3210,7 +3348,7 @@ mod diagnostic_l2_tests {
             assert_eq!(public_warm_slots(&wanted), 1);
             rank_public_warm_routes(&mut rows);
             refresh_public_warm_routes(
-                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &rows, now,
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, now,
             );
             assert_eq!(wanted.len(), 76);
             wanted
@@ -3243,7 +3381,7 @@ mod diagnostic_l2_tests {
             }
             rank_public_warm_routes(&mut rows);
             refresh_public_warm_routes(
-                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &rows, now,
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, now,
             );
             assert!(wanted.contains("kucoin:F"));
             assert_eq!(wanted.len(), 76);
@@ -3387,6 +3525,64 @@ mod diagnostic_l2_tests {
     }
 
     #[test]
+    fn preflight_tick_cost_only_breaks_ties_between_pure_ema_routes() {
+        let ctx = state::EngineContext::default();
+        let now = engine::utils::now_ms();
+        let ts = settings::TechnicalSettings {
+            vol_tolerance_pct: 15.0, default_fee_rate: 0.0005, binance_min_notional: 5.05,
+            ..Default::default()
+        };
+        let p = settings::TradingSettings {
+            trade_volume: 6.0, min_entry_spread: 1.0, max_entry_spread: 5.0,
+            hard_stop_percent: 0.4, slippage_percent: 0.05, ..profile()
+        };
+        let market = |pair: &str, step: f64, tick: f64| {
+            for (ex, step, tick) in [("kucoin", step, 0.00001), ("binance", 1.0, tick)] {
+                let key = format!("{ex}:{pair}");
+                ctx.specifications.insert(key.clone(), engine::specification::Specification {
+                    fetched_ms: now, quantity_step: step, price_tick: tick,
+                    min_quantity: step, max_quantity: 1_000_000.0, min_notional: 0.0,
+                });
+                ctx.multipliers.insert(key.clone(), step);
+                ctx.tick_sizes.insert(key, tick);
+            }
+        };
+        // A 270-coin lot needs more than the stop buffer even at one
+        // tick per exit. The smaller Binance tick keeps 400 CTR viable.
+        let slx = shared::SpreadRow {
+            pair: "SLXUSDT".into(), bid_a: 0.02214, ask_a: 0.02216,
+            bid_b: 0.02165, ask_b: 0.02167, spread: 2.1689, ..unstable_row()
+        };
+        let ctr = shared::SpreadRow {
+            pair: "CTRUSDT".into(), bid_a: 0.01681, ask_a: 0.01682,
+            bid_b: 0.01717, ask_b: 0.01718, spread: 2.0809,
+            direction: "binance>kucoin".into(), ..unstable_row()
+        };
+        market(&slx.pair, 10.0, 0.00001);
+        market(&ctr.pair, 100.0, 0.000001);
+        let rank = |tiers: [u8; 2], profiles| {
+            let mut queue = [(&slx, &p, tiers[0]), (&ctr, &p, tiers[1])];
+            rank_ema_preflight_ties(&mut queue, profiles, &ctx, &ts, now);
+            queue.map(|(row, _, tier)| (row.pair.as_str(), tier))
+        };
+        for tier in [1, 2] {
+            assert_eq!(rank([tier; 2], 1), [("CTRUSDT", tier), ("SLXUSDT", tier)]);
+            assert_eq!(rank([tier; 2], 2), [("SLXUSDT", tier), ("CTRUSDT", tier)]);
+        }
+        for [first, second] in [[3, 3], [3, 2], [2, 1], [1, 0], [0, 0]] {
+            assert_eq!(rank([first, second], 1), [("SLXUSDT", first), ("CTRUSDT", second)]);
+        }
+        let watch = shared::SpreadRow { spread: 0.50, ..ctr.clone() };
+        let mut mixed = [(&slx, &p, 1), (&watch, &p, 1)];
+        rank_ema_preflight_ties(&mut mixed, 1, &ctx, &ts, now);
+        assert_eq!(mixed[0].0.pair, slx.pair);
+        // A new commission can remove the cost disadvantage immediately.
+        ctx.fee_rates.insert("kucoin:SLXUSDT".into(), 0.0005);
+        ctx.fee_updated_ms.insert("kucoin:SLXUSDT".into(), now);
+        assert_eq!(rank([2; 2], 1), [("SLXUSDT", 2), ("CTRUSDT", 2)]);
+    }
+
+    #[test]
     fn public_tick_ranking_retains_funding_stable_coverage_and_fallback() {
         use WarmPriority::*;
         let route = |pair: &str, stable| shared::SpreadRow {
@@ -3405,7 +3601,7 @@ mod diagnostic_l2_tests {
         assert_eq!(names(&rows), ["F", "A", "B"]);
         let ctx = state::EngineContext::default();
         let mut wanted = std::collections::HashSet::new();
-        refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &rows, 1_000);
+        refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, 1_000);
         assert_eq!(wanted.len(), 6);
         assert!(wanted.contains("kucoin:A"));
     }

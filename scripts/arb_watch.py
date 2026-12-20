@@ -558,6 +558,7 @@ class Analysis:
         self.funding_routes = OrderedDict()
         self.nearest = {}
         self.execution = {}
+        self.stop_rejections = {}
         self.depth_examples = {}
         self.lot_trials = OrderedDict()
         self.last_build = None
@@ -601,6 +602,29 @@ class Analysis:
         rank = (audit.get("budget_pct", -math.inf), audit["edge_pct"], -now)
         if "rank" not in route or rank > route["rank"]:
             route.update(rank=rank, best=dict(audit, recorded_ms=now, reason=reason))
+
+    def record_stop_rejection(self, event, config):
+        # Reuse the conservative result over both venue notionals. The VWAP
+        # liquidation estimate and the later IOC stop use different inputs.
+        net = event["initial_stop_net_pct"]
+        stop = config["hard_stop_percent"]
+        floor = -stop + 2 * config["slippage_percent"]
+        if (net is None or not math.isfinite(net) or not math.isfinite(floor)
+                or stop <= 0 or net > floor):
+            return
+        pair, _, _, direction = event["route"]
+        key = pair, direction
+        stats = self.stop_rejections.get(key)
+        if stats is None:
+            stats = self.stop_rejections[key] = dict(at_or_below_stop=0, reserve_only=0,
+                                                      stop_pct=-stop, floor_pct=floor)
+        stats["at_or_below_stop" if net <= -stop else "reserve_only"] += 1
+        # Keep the whole observation nearest to passing this check, even
+        # when another snapshot had a larger spread on the same route.
+        if "stop_net_pct" not in stats or net > stats["stop_net_pct"]:
+            stats.update(recorded_ms=event["recorded_ms"], quantity=event["quantity"],
+                         gross_pct=event["gross_pct"], required_pct=event["required_pct"],
+                         stop_net_pct=net, shortfall_pp=floor - net)
 
     def funding_examples(self):
         def priority(item):
@@ -747,6 +771,8 @@ class Analysis:
             reason = "entry_budget"
         elif not event["hard_stop_pass"]:
             reason = "hard_stop_compatibility"
+            if profile_reason == reason:
+                self.record_stop_rejection(event, config)
         else:
             reason = event["ioc_rejection"] or "priced"
         self.counters["l2/" + reason] += 1
@@ -793,6 +819,7 @@ class Analysis:
             self.funding_routes.clear()
             self.nearest.clear()
             self.execution.clear()
+            self.stop_rejections.clear()
             self.depth_examples.clear()
             self.lot_trials.clear()
             self.counters.clear()
@@ -887,6 +914,8 @@ class Analysis:
                     nearest=sorted(self.nearest.values(), key=lambda p: -p["delta_pct"])[:6],
                     depth_examples=sorted(self.depth_examples.values(), key=lambda p: -p["delta_pct"]),
                     execution=sorted(self.execution.values(), key=lambda p: -p["delta_pct"])[:6],
+                    stop_rejections=[dict(stats, pair=pair, direction=direction)
+                                     for (pair, direction), stats in self.stop_rejections.items()],
                     reasons=[dict(pair=pair, reason=why, count=n)
                              for (pair, why), n in self.pairs.most_common(16)],
                     profile_reasons=[dict(pair=pair, reason=why, count=n)

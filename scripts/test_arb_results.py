@@ -178,6 +178,29 @@ class ResultsTests(unittest.TestCase):
         state["analysis"]["depth_examples"][0]["paired_capacity"] = 20
         self.assertIn("-2.0368 | 20 |", results.render(state, now))
 
+    def test_stop_rejections_show_measured_subset_and_nearest_estimates_only_in_book_section(self):
+        now = self.state["as_of_ms"]
+        analysis = self.state["analysis"]
+        analysis["counts"]["profile/hard_stop_compatibility"] = 9
+        self.assertNotIn("### Отказы по стопу", results.render(self.state, now))
+        row = dict(pair="TESTUSDT", direction="kucoin>binance", recorded_ms=now - 123,
+                   quantity=270, gross_pct=2.06635, required_pct=1.2712, stop_pct=-0.5,
+                   floor_pct=-0.42, stop_net_pct=-0.50969, shortfall_pp=0.08969,
+                   at_or_below_stop=3, reserve_only=0)
+        analysis["stop_rejections"] = [row, dict(row, direction="binance>kucoin", at_or_below_stop=1,
+                                                reserve_only=2, stop_net_pct=-0.4201, shortfall_pp=0.0001)]
+        live, rest = results.render(self.state, now).split("## Проверка входов на записанных стаканах")
+        books, paper = rest.split("## Виртуальные сделки")
+        self.assertNotIn("TESTUSDT", live + paper)
+        self.assertIn("На 6 из 9 снимков", books)
+        self.assertIn("На уровне стопа -0.5000% или ниже — 4", books)
+        self.assertIn("Только в резерве на проскальзывание — 2", books)
+        self.assertIn("оценка немедленного закрытия", books)
+        self.assertIn("строго выше -0.4200%", books)
+        self.assertLess(books.index("binance → kucoin"), books.index("kucoin → binance"))
+        self.assertIn(f"{results.stamp_ms(now - 123)} | TESTUSDT | binance → kucoin | "
+                      "1 | 2 | 270 | 2.0663 / 1.2712 | -0.4201 | 0.0001 |", books)
+
     def test_min_lot_uses_profile_reserve_and_keeps_snapshot_results_separate(self):
         state = self.state
         now = state["as_of_ms"]

@@ -420,6 +420,10 @@ fn history_jobs(
     let mut groups = Vec::new();
     let mut counts = [0; 3];
     for (pair, mut venues) in symbols {
+        // A Binance ticker collision does not exclude other venue combinations.
+        if ctx.binance_tradifi(&pair, now) {
+            venues.retain(|(venue, _)| venue != "binance");
+        }
         if venues.len() < 2 {
             continue;
         }
@@ -1084,6 +1088,39 @@ mod tests {
             ("binance".to_owned(), "LATE".to_owned()),
             ("kucoin".to_owned(), "LATE".to_owned()),
         ]);
+    }
+
+    #[test]
+    fn history_excludes_only_fresh_binance_tradifi_legs_including_on_retry() {
+        let prices = PriceMap::default();
+        let ctx = EngineContext::default();
+        let ts = shared::TechnicalSettings::default();
+        for pair in ["ONLYUSDT", "MOREUSDT", "COLDUSDT"] {
+            for venue in ["binance", "kucoin"] {
+                prices.entry(venue.into()).or_default()
+                    .insert(pair.into(), shared::TickerData::default());
+            }
+        }
+        prices.entry("gate".into()).or_default()
+            .insert("MOREUSDT".into(), shared::TickerData::default());
+        for pair in ["ONLYUSDT", "MOREUSDT"] {
+            ctx.binance_tradifi_ms.insert(pair.into(), 1_000);
+        }
+        let schedule = |now| history_jobs(&prices, &ctx, &ts, &[], now, |_, _| false, false);
+        let (jobs, counts) = schedule(601_000);
+        assert_eq!(counts, [2, 0, 0]);
+        let labels: Vec<_> = jobs.iter().map(|(ex, pair)| format!("{ex}:{pair}")).collect();
+        assert_eq!(labels, [
+            "binance:COLDUSDT", "kucoin:COLDUSDT", "gate:MOREUSDT", "kucoin:MOREUSDT",
+        ]);
+        let retry = retry_routes(&jobs, vec![
+            "ONLYUSDT|binance|kucoin".into(), "MOREUSDT|binance|gate".into(),
+            "MOREUSDT|gate|kucoin".into(),
+        ]);
+        assert_eq!(retry, [("MOREUSDT".to_owned(), "gate".to_owned(), "kucoin".to_owned())]);
+        let (jobs, counts) = schedule(601_001);
+        assert_eq!(counts, [3, 0, 0]);
+        assert_eq!(jobs.len(), 7);
     }
 
     #[test]

@@ -61,17 +61,33 @@ fn apply_binance_contracts(
     // Interpret the same validated step and tick in discovery and at commit.
     // A non-crypto perpetual or an ambiguous symbol cannot authorize orders.
     let mut entries = std::collections::HashMap::new();
+    let mut tradifi = std::collections::HashSet::new();
     for row in symbols {
         let Some(symbol) = row["symbol"].as_str().filter(|name| name.ends_with("USDT")) else {
             continue;
         };
         let spec = crate::engine::specification::Specification::parse("binance", row, now).ok();
         entries.entry(symbol)
-            .and_modify(|previous| *previous = None)
-            .or_insert_with(|| spec.map(|s| (s, row["onboardDate"].as_i64())));
+            .and_modify(|previous| {
+                *previous = None;
+                tradifi.remove(symbol);
+            })
+            .or_insert_with(|| {
+                if row["contractType"].as_str() == Some("TRADIFI_PERPETUAL")
+                    && row["status"].as_str() == Some("TRADING")
+                {
+                    tradifi.insert(symbol);
+                }
+                spec.map(|s| (s, row["onboardDate"].as_i64()))
+            });
     }
     if entries.is_empty() {
         return Err("no USDT symbols");
+    }
+    // Missing grids alone cannot justify skipping a history request.
+    ctx.binance_tradifi_ms.retain(|pair, _| tradifi.contains(pair.as_str()));
+    for pair in tradifi {
+        ctx.binance_tradifi_ms.insert(pair.to_owned(), now);
     }
     // A successful exchange-wide snapshot supersedes the entry authorization
     // for omitted markets. Never refresh an omitted contract's local clock.
@@ -1034,6 +1050,52 @@ mod tests {
             assert!(!ctx.tick_sizes.contains_key(key));
             assert!(!ctx.launch_times.contains_key(key));
         }
+    }
+
+    #[test]
+    fn binance_tradifi_requires_an_unambiguous_current_snapshot() {
+        let ctx = crate::state::EngineContext::default();
+        let pair = "COINUSDT";
+        let row = binance_symbol(pair);
+        let mut other = row.clone();
+        other["contractType"] = json!("TRADIFI_PERPETUAL");
+        let snapshot = json!({"symbols":[other]});
+        assert!(!ctx.binance_tradifi(pair, 2_000));
+        assert_eq!(apply_binance_contracts(&ctx, &snapshot, 2_000), Ok(0));
+        assert!(!ctx.binance_tradifi(pair, 999));
+        assert!(ctx.binance_tradifi(pair, 2_000));
+        assert!(apply_binance_contracts(&ctx, &json!({"symbols":[]}), 300_000).is_err());
+        assert!(ctx.binance_tradifi(pair, 602_000));
+        assert!(!ctx.binance_tradifi(pair, 602_001));
+
+        for symbols in [
+            json!([row, other]), json!([other, row]), json!([other, other]),
+            json!([{"symbol":pair}]), json!([binance_symbol("NEWUSDT")]),
+            json!([{"symbol":pair, "contractType":"TRADIFI_PERPETUAL", "status":"SETTLING"}]),
+        ] {
+            apply_binance_contracts(&ctx, &snapshot, 610_000).unwrap();
+            assert!(ctx.binance_tradifi(pair, 610_000));
+            apply_binance_contracts(&ctx, &json!({"symbols":symbols}), 620_000).unwrap();
+            assert!(!ctx.binance_tradifi(pair, 620_000));
+        }
+    }
+
+    #[test]
+    fn binance_specification_takes_precedence_over_a_tradifi_marker_during_refresh() {
+        let ctx = crate::state::EngineContext::default();
+        let pair = "COINUSDT";
+        let key = "binance:COINUSDT";
+        let row = binance_symbol(pair);
+        let mut other = row.clone();
+        other["contractType"] = json!("TRADIFI_PERPETUAL");
+        apply_binance_contracts(&ctx, &json!({"symbols":[other]}), 1_000).unwrap();
+        assert!(ctx.binance_tradifi(pair, 1_000));
+        apply_binance_contracts(&ctx, &json!({"symbols":[row]}), 2_000).unwrap();
+        assert!(!ctx.binance_tradifi_ms.contains_key(pair));
+        ctx.binance_tradifi_ms.insert(pair.into(), 3_000);
+        assert!(!ctx.binance_tradifi(pair, 3_000));
+        ctx.specifications.remove(key);
+        assert!(ctx.binance_tradifi(pair, 3_000));
     }
 
     #[test]

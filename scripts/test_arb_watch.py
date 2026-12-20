@@ -1061,6 +1061,62 @@ class MonitorTests(unittest.TestCase):
         row["book_b"].update(requested=True, asks=[[100, 4]])
         return row
 
+    def stop_sample(self, delay=0, move=0.07, reverse=False, baseline=0.2):
+        row = self.depth_sample(delay, baseline)
+        row["book_a"].update(bids=[[101.1, 2]], asks=[[101.1 + move, 2]])
+        row["book_b"].update(asks=[[100, 2]], bids=[[99.99, 2]])
+        if reverse:
+            row["book_a"], row["book_b"] = row["book_b"], row["book_a"]
+            row["spread"].update(direction="kucoin>binance", bidA=99.99, askA=100,
+                                 bidB=101.1, askB=101.11)
+        return row
+
+    def test_stop_rejections_use_worse_notional_per_direction_and_keep_closest_snapshot(self):
+        a = watch.Analysis()
+        profile = dict(self.profile, hard_stop_percent=0.4, slippage_percent=0.05)
+        for reverse, start in ((False, 0), (True, 500)):
+            a.sample(self.stop_sample(start, 0.18, reverse), profile)
+            a.sample(self.stop_sample(start + 100, 0.07, reverse, baseline=0.72), profile)
+            a.sample(self.stop_sample(start + 200, 0.1, reverse), profile)
+            a.sample(self.stop_sample(start + 300, 0.01, reverse), profile)
+            a.sample(dict(self.stop_sample(start + 400, 0.07, reverse), fee_a_updated_ms=None), profile)
+        snap = a.snapshot()
+        self.assertEqual(snap["counts"]["l2/hard_stop_compatibility"], 8)
+        self.assertEqual(snap["counts"]["profile/hard_stop_compatibility"], 6)
+        self.assertEqual(snap["counts"]["profile/eligible"], 2)
+        self.assertEqual(snap["execution"][0]["recorded_ms"], 100000)
+        rows = {r["direction"]: r for r in snap["stop_rejections"]}
+        self.assertEqual(len(rows), 2)
+        # With a 0.08 loss before fees the smaller 100 USDT notional breaches
+        # the reserve in either direction. Dividing by 101.1 would pass.
+        for direction, ms, fee in (("binance>kucoin", 100100, 0.221129),
+                                   ("kucoin>binance", 100600, 0.221357)):
+            row = rows[direction]
+            self.assertEqual(row["pair"], "TESTUSDT")
+            self.assertEqual((row["at_or_below_stop"], row["reserve_only"]), (1, 2))
+            self.assertEqual(row["recorded_ms"], ms)
+            self.assertGreater(row["required_pct"], 1.05)
+            self.assertAlmostEqual(row["stop_net_pct"], -0.08 - fee)
+            self.assertAlmostEqual(row["shortfall_pp"], 0.08 + fee - 0.3)
+        a.sample(dict(self.stop_sample(1000), capture_reason="outcome_followup"),
+                 dict(profile, slippage_percent=0.04))
+        self.assertEqual(a.snapshot()["stop_rejections"], [])
+
+    def test_stop_rejection_boundaries_and_budget(self):
+        a = watch.Analysis()
+        profile = dict(self.profile, hard_stop_percent=0.4, slippage_percent=0.05)
+        a.economics(self.depth_sample(baseline=0.2), profile, profile_reason="hard_stop_compatibility")
+        self.assertEqual(a.counters["l2/entry_budget"], 1)
+        self.assertFalse(a.stop_rejections)
+        event, _ = watch.replay.diagnose_nomination_sample(self.stop_sample(), profile)
+        floor = -0.4 + 2 * 0.05
+        for net in (None, float("nan"), -0.4, floor, floor + 0.0001):
+            a.record_stop_rejection(dict(event, initial_stop_net_pct=net), profile)
+        row, = a.snapshot()["stop_rejections"]
+        self.assertEqual((row["at_or_below_stop"], row["reserve_only"]), (1, 1))
+        self.assertEqual((row["stop_pct"], row["floor_pct"]), (-0.4, floor))
+        self.assertEqual(row["shortfall_pp"], 0)
+
     def test_research_keeps_widening_when_substituting_new_prices(self):
         row = self.depth_sample()
         sp = row["spread"]

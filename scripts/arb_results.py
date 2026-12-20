@@ -165,6 +165,36 @@ def profile_checks(reasons, counts):
     return lines
 
 
+def stop_rejection_summary(analysis):
+    rows = analysis.get("stop_rejections") or []
+    if not rows:
+        return []
+    rejected = analysis["counts"]["profile/hard_stop_compatibility"]
+    at_stop = sum(r["at_or_below_stop"] for r in rows)
+    reserve = sum(r["reserve_only"] for r in rows)
+    # The current profile can change between the last sample and this report.
+    stop, floor = rows[0]["stop_pct"], rows[0]["floor_pct"]
+    lines = ["### Отказы по стопу при входе", "",
+             f"На {at_stop + reserve} из {rejected} снимков с отказом профиля по стопу "
+             "подтверждён запас спреда на полном объёме (L2) и рассчитан выход. "
+             f"На уровне стопа {stop:+.4f}% или ниже — {at_stop}. "
+             f"Только в резерве на проскальзывание — {reserve}.", "",
+             "Выход — оценка немедленного закрытия по худшим уровням с комиссиями. "
+             f"{ENTRY_STOP_NOTE} Для допуска оценка должна быть строго выше {floor:+.4f}%. "
+             "Счётчики включают повторы. Показано до 16 направлений с наименьшим расстоянием "
+             "до границы допуска. Для каждого выбран ближайший снимок.", "",
+             "| Время по Киеву | Пара | Продажа → покупка | У стопа или ниже | Только резерв | "
+             "Монет | Спред на объёме / порог, % | Выход, % | До границы, п. п. |",
+             "|---|---|---|---:|---:|---:|---:|---:|---:|"]
+    for row in sorted(rows, key=lambda r: r["shortfall_pp"])[:16]:
+        lines.append(f"| {stamp_ms(row['recorded_ms'])} | {row['pair']} | "
+                     f"{row['direction'].replace('>', ' → ')} | "
+                     f"{row['at_or_below_stop']} | {row['reserve_only']} | {row['quantity']:g} | "
+                     f"{row['gross_pct']:.4f} / {row['required_pct']:.4f} | "
+                     f"{stop_estimate(row)} | {row['shortfall_pp']:.4f} |")
+    return lines + [""]
+
+
 def lot_comparison(analysis, profile):
     results = {key.split("/", 1)[1]: n for key, n in analysis["counts"].items()
                if key.startswith("min_lot/") and n}
@@ -482,11 +512,13 @@ def render(s, now, offline=False):
                 check = "расчёт по объёму прошёл" if name == "priced" else CHECKS.get(name, name)
                 lines.append(f"- {check} — {n}")
         lines.append("")
+    stops = stop_rejection_summary(analysis)
+    lines += stops
     comparison = lot_comparison(analysis, s.get("profile") or {})
     lines += comparison
     reasons = [(k.split("/", 1)[1], n) for k, n in counts.items() if k.startswith("profile/")]
     if reasons:
-        if comparison:
+        if stops or comparison:
             lines += ["### Проверка стандартного лота", ""]
         lines += profile_checks(reasons, counts)
     routes = analysis.get("profile_reasons")
