@@ -1083,6 +1083,7 @@ fn refresh_public_warm_routes(
     profiles: &[settings::TradingSettings],
     observed: &[shared::SpreadRow],
     ranked: &[WarmRoute<'_>],
+    in_range: &[&shared::SpreadRow],
     now: i64,
 ) {
     let leases = &ctx.public_l2_warm_rows;
@@ -1108,13 +1109,40 @@ fn refresh_public_warm_routes(
         }
         keep
     });
-    let limit = (public_warm_slots(wanted) + overlap).min(PUBLIC_L2_WARM_PAIR_LIMIT);
+    let mut limit = (public_warm_slots(wanted) + overlap).min(PUBLIC_L2_WARM_PAIR_LIMIT);
     // Bound actual nominations, including leases retained through a transient
     // absence. Check before eviction so a rejected watch cannot empty a slot.
     let room_for = |priority| {
         priority != WarmPriority::WidthWatch
             || leases.iter().filter(|lease| lease.capture_reason == WIDTH_WATCH_REASON).count() < WIDTH_WATCH_LIMIT
     };
+    // An ordinary rotation starts a ten-second hold for the entire cohort.
+    // While fallback routes would fill the tail, leave the last vacancy for
+    // a verified spread in its profile range or a time-sensitive funding lead.
+    // Never evict to make room. Preserve handoffs and smaller capacity limits.
+    if overlap == 0 && limit == PUBLIC_L2_WARM_PAIR_LIMIT && leases.len() < limit
+        && ranked.iter().filter(|(_, _, p)| *p >= WarmPriority::Ordinary).take(limit).count() < limit
+    {
+        if leases.len() + 1 == limit {
+            for &(row, _, priority) in ranked {
+                if (priority == WarmPriority::Funding || (priority == WarmPriority::Ordinary
+                    && in_range.iter().any(|r| std::ptr::eq(*r, row))))
+                    && eligible(row)
+                    && !leases.contains_key(&format!("{}:{}:{}", row.exchange_a, row.exchange_b, row.pair))
+                    && retain_ranked_public_route(ctx, row, priority, now)
+                {
+                    tracing::info!("[depth] Public reserve filled pair={} direction={} spread_pct={:.5}",
+                        row.pair, row.direction, row.spread);
+                    *ctx.scanner_status.entry("public_l2_reserve_fills_total".into()).or_insert(0) += 1;
+                    break;
+                }
+            }
+        }
+        // Keep the existing replacement and hold rules active at fifteen.
+        if leases.len() < limit {
+            limit -= 1;
+        }
+    }
     // At capacity, compare current ranks, never the prices frozen at nomination.
     // A missing route ranks last. Give a new cohort time to receive snapshots
     // and require a material improvement before replacing one unexpired lease.
@@ -1831,6 +1859,7 @@ async fn main() -> Result<()> {
                         // authority for admission.
                         // Width rejects join only here, after scanner, API, shadow and
                         // preparation inputs have been fixed. Their only output is WS demand.
+                        let mut in_range = Vec::new();
                         let mut public_warm_rows: Vec<WarmRoute<'_>> = observation_spreads
                             .iter().map(|row| (row, false))
                             .chain(width_watches.iter().map(|watch| (&watch.0, true)))
@@ -1860,6 +1889,7 @@ async fn main() -> Result<()> {
                                     &row.direction, &row.exchange_a,
                                 );
                                 let mut priority = WarmPriority::TickCost;
+                                let mut range_match = false;
                                 let score = real_profiles
                                     .iter()
                                     .filter_map(|profile| {
@@ -1873,14 +1903,23 @@ async fn main() -> Result<()> {
                                             )
                                         };
                                         let score = public_l2_warm_score(row, profile, break_even_pct, funding)?;
-                                        priority = priority.max(if funding.is_some() {
+                                        let lane = if funding.is_some() {
                                             WarmPriority::Funding
                                         } else {
                                             ema_warm_priority(
                                                 profile, short_a, qty, ts.vol_tolerance_pct,
                                                 [grids[0].2, grids[1].2], [fee_a, fee_b],
                                             )
-                                        });
+                                        };
+                                        // Lot, volume, price range and tick cost must
+                                        // belong to the same eligible profile.
+                                        if lane == WarmPriority::Ordinary
+                                            && row.spread >= profile.min_entry_spread
+                                            && stable_warm_route(row)
+                                        {
+                                            range_match = true;
+                                        }
+                                        priority = priority.max(lane);
                                         Some(score)
                                     })
                                     .max_by(f64::total_cmp)?;
@@ -1891,6 +1930,9 @@ async fn main() -> Result<()> {
                                     // Never take a fallback slot for a crossed or tick-infeasible watch.
                                     return (priority == WarmPriority::Ordinary)
                                         .then_some((row, score, WarmPriority::WidthWatch));
+                                }
+                                if range_match {
+                                    in_range.push(row);
                                 }
                                 Some((row, score, priority))
                             })
@@ -1906,7 +1948,7 @@ async fn main() -> Result<()> {
                         prune_invalid_public_grids(&t_e_ctx, &real_profiles, &ts, now_ms as i64);
                         refresh_public_warm_routes(
                             &t_e_ctx, &deadlines, &mut wanted, &real_profiles,
-                            &observation_spreads, &public_warm_rows, now_ms as i64,
+                            &observation_spreads, &public_warm_rows, &in_range, now_ms as i64,
                         );
                         let public_l2_warm_pairs = t_e_ctx.public_l2_warm_rows.len();
                         let width_pairs = public_warm_rows.iter().filter(|(row, _, priority)| {
@@ -3011,7 +3053,7 @@ mod diagnostic_l2_tests {
         let mut wanted = std::collections::HashSet::new();
         // A cooling pair may still be in a ranking computed before the close.
         refresh_public_warm_routes(
-            &ctx, &deadlines, &mut wanted, &[profile()], &[], &[(&held, 2.0, WarmPriority::Ordinary), (&next, 1.0, WarmPriority::Ordinary)], 1_999,
+            &ctx, &deadlines, &mut wanted, &[profile()], &[], &[(&held, 2.0, WarmPriority::Ordinary), (&next, 1.0, WarmPriority::Ordinary)], &[], 1_999,
         );
         assert_eq!(ctx.public_l2_warm_rows.len(), 1);
         assert!(wanted.contains("binance:NEXTUSDT") && wanted.contains("kucoin:NEXTUSDT"));
@@ -3020,11 +3062,11 @@ mod diagnostic_l2_tests {
         let mut mandatory = std::collections::HashSet::from([
             "binance:MOVRUSDT".to_string(), "kucoin:MOVRUSDT".to_string(),
         ]);
-        refresh_public_warm_routes(&ctx, &deadlines, &mut mandatory, &[profile()], &[], &[], 1_999);
+        refresh_public_warm_routes(&ctx, &deadlines, &mut mandatory, &[profile()], &[], &[], &[], 1_999);
         assert!(mandatory.contains("binance:MOVRUSDT") && mandatory.contains("kucoin:MOVRUSDT"));
         let mut released = std::collections::HashSet::new();
         refresh_public_warm_routes(
-            &ctx, &deadlines, &mut released, &[profile()], &[], &[(&held, 2.0, WarmPriority::Ordinary)], 2_000,
+            &ctx, &deadlines, &mut released, &[profile()], &[], &[(&held, 2.0, WarmPriority::Ordinary)], &[], 2_000,
         );
         assert!(released.contains("binance:MOVRUSDT") && released.contains("kucoin:MOVRUSDT"));
     }
@@ -3041,13 +3083,13 @@ mod diagnostic_l2_tests {
         assert!(!pair_quarantined(&deadlines, &held.pair, 2000));
         assert!(!pair_quarantined(&deadlines, &next.pair, 1999));
         let mut wanted = std::collections::HashSet::new();
-        refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[], &[(&next, 1.0, WarmPriority::Ordinary)], 1999);
+        refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[], &[(&next, 1.0, WarmPriority::Ordinary)], &[], 1999);
         assert!(wanted.contains("binance:NEXTUSDT"));
         assert!(!wanted.contains("binance:MOVRUSDT"));
         // Already-owned books are supplied separately by the supervisor.
         wanted.insert("binance:MOVRUSDT".into());
         wanted.insert("kucoin:MOVRUSDT".into());
-        refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[], &[], 1999);
+        refresh_public_warm_routes(&ctx, &deadlines, &mut wanted, &[profile()], &[], &[], &[], 1999);
         assert!(wanted.contains("binance:MOVRUSDT") && wanted.contains("kucoin:MOVRUSDT"));
     }
 
@@ -3308,7 +3350,7 @@ mod diagnostic_l2_tests {
         let (first, second, better, best) = (route("A"), route("B"), route("C"), route("D"));
         let select = |now, rows: &[WarmRoute<'_>]| {
             let mut wanted = base.clone();
-            refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], rows, now);
+            refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], rows, &[], now);
             assert!(base.is_subset(&wanted));
             assert_eq!(wanted.len(), base.len() + 4);
             wanted
@@ -3325,7 +3367,7 @@ mod diagnostic_l2_tests {
         // not displace C when the remaining budget shrinks to one slot.
         let mut wanted = base.clone();
         wanted.extend(["binance:D".to_string(), "kucoin:D".to_string()]);
-        refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &strong[1..], 21_002);
+        refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &strong[1..], &[], 21_002);
         assert_eq!(ctx.public_l2_warm_rows.len(), 2);
         assert_eq!(wanted.len(), base.len() + 4);
         assert!(wanted.contains("binance:D") && wanted.contains("kucoin:C"));
@@ -3347,7 +3389,7 @@ mod diagnostic_l2_tests {
             }
             refresh_public_warm_routes(
                 &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[],
-                if mandatory { &ranked[1..] } else { &ranked }, now,
+                if mandatory { &ranked[1..] } else { &ranked }, &[], now,
             );
             wanted
         };
@@ -3438,7 +3480,7 @@ mod diagnostic_l2_tests {
             let select = |now, rows: &[WarmRoute<'_>]| {
                 let mut wanted = (0..37).map(|i| format!("binance:OWNED{i}")).collect();
                 refresh_public_warm_routes(
-                    &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], quotes, rows, now,
+                    &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], quotes, rows, &[], now,
                 );
                 assert_eq!(wanted.len(), 39);
                 wanted
@@ -3456,6 +3498,84 @@ mod diagnostic_l2_tests {
     }
 
     #[test]
+    fn short_spread_burst_can_fill_a_vacancy_between_ordinary_rotations() {
+        use WarmPriority::*;
+        let ctx = state::EngineContext::default();
+        let fallback: Vec<_> = (0..16).map(|i| shared::SpreadRow {
+            pair: format!("F{i}USDT"), ..unstable_row()
+        }).collect();
+        let ready = |name: &str, spread| shared::SpreadRow {
+            pair: name.into(), spread, has_structural_spread: true, ..unstable_row()
+        };
+        let re = ready("REUSDT", 0.334);
+        let ctr = ready("CTRUSDT", 1.22);
+        let next = ready("NEXTUSDT", 1.4);
+        let select = |now, leads: &[WarmRoute<'_>], in_range: &[&shared::SpreadRow]| {
+            let mut rows = leads.to_vec();
+            rows.extend(fallback.iter().map(|r| (r, 1.0, Crossed)));
+            rank_public_warm_routes(&mut rows);
+            let mut wanted = std::collections::HashSet::new();
+            refresh_public_warm_routes(
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, in_range, now,
+            );
+            wanted
+        };
+        let first = select(1_000, &[], &[]);
+        assert_eq!(first.len(), 30);
+        let low = (&re, -0.85, Ordinary);
+        assert_eq!(select(10_999, &[low], &[]), first);
+        let rotated = select(11_000, &[low], &[]);
+        assert_eq!(rotated.len(), 30);
+        assert!(rotated.contains("binance:REUSDT"));
+        let spike = (&ctr, -0.8, Ordinary);
+        // Unverified, tick-cost or out-of-range observations cannot claim the spare.
+        assert_eq!(select(15_000, &[spike, low], &[]), rotated);
+        assert_eq!(select(15_001, &[(&ctr, 0.2, TickCost), low], &[&ctr]), rotated);
+        ctx.pair_cooldown.insert(ctr.pair.clone(), 15_300);
+        assert_eq!(select(15_299, &[spike, low], &[&ctr]), rotated);
+        // An existing leader may itself have moved into range. Do not
+        // count a repeated nomination or block the next eligible route.
+        assert_eq!(select(15_299, &[low], &[&re]), rotated);
+        assert!(!ctx.scanner_status.contains_key("public_l2_reserve_fills_total"));
+        let filled = select(15_300, &[(&re, -0.5, Ordinary), spike], &[&re, &ctr]);
+        assert_eq!(filled.len(), 32);
+        assert!(rotated.is_subset(&filled) && filled.contains("kucoin:CTRUSDT"));
+        // Expiration of the burst does not evict its lease. Filling a vacancy
+        // still starts the normal hold before any further replacement.
+        assert_eq!(select(15_301, &[low], &[]), filled);
+        let leads = [(&next, 0.8, Ordinary), spike, low];
+        assert_eq!(select(25_299, &leads, &[&next, &ctr]), filled);
+        assert!(select(25_300, &leads, &[&next, &ctr]).contains("kucoin:NEXTUSDT"));
+        assert_eq!(*ctx.scanner_status.get("public_l2_reserve_fills_total").unwrap(), 1);
+    }
+
+    #[test]
+    fn reserved_public_capacity_keeps_funding_and_mandatory_books() {
+        use WarmPriority::*;
+        let ctx = state::EngineContext::default();
+        let rows: Vec<_> = (0..16).map(|i| shared::SpreadRow {
+            pair: format!("T{i}USDT"), ..unstable_row()
+        }).collect();
+        let mut ranked: Vec<_> = rows.iter().map(|r| (r, 0.5, TickCost)).collect();
+        let select = |now, mandatory: i32, choices: &[WarmRoute<'_>]| {
+            let mut wanted = (0..mandatory).map(|i| format!("binance:OWNED{i}")).collect();
+            refresh_public_warm_routes(
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], choices, &[], now,
+            );
+            wanted
+        };
+        assert_eq!(select(1_000, 0, &ranked).len(), 30);
+        let lead = shared::SpreadRow { pair: "FUNDUSDT".into(), ..unstable_row() };
+        ranked.insert(0, (&lead, 0.01, Funding));
+        let full = select(1_010, 0, &ranked);
+        assert!(full.contains("binance:FUNDUSDT") && full.len() == 32);
+        // A reduced cap of 15 already leaves no spare capacity to reserve.
+        let reduced = select(1_020, 23, &ranked);
+        assert_eq!(reduced.len(), 23 + 30);
+        assert!(reduced.contains("binance:OWNED22") && reduced.contains("kucoin:FUNDUSDT"));
+    }
+
+    #[test]
     fn width_watch_cannot_displace_a_normal_route_or_consume_owned_capacity() {
         use WarmPriority::*;
         let ctx = state::EngineContext::default();
@@ -3468,7 +3588,7 @@ mod diagnostic_l2_tests {
         let select = |now, n, routes: &[WarmRoute<'_>]| {
             let mut wanted = (0..n).map(|i| format!("binance:OWNED{i}")).collect();
             refresh_public_warm_routes(
-                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], routes, now,
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], routes, &[], now,
             );
             wanted
         };
@@ -3505,7 +3625,7 @@ mod diagnostic_l2_tests {
             let mut wanted = (0..37).map(|i| format!("binance:OWNED{i}")).collect();
             assert_eq!(public_warm_slots(&wanted), 1);
             refresh_public_warm_routes(
-                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], rows, now,
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], rows, &[], now,
             );
             wanted
         };
@@ -3538,7 +3658,7 @@ mod diagnostic_l2_tests {
             assert_eq!(public_warm_slots(&wanted), 1);
             rank_public_warm_routes(&mut rows);
             refresh_public_warm_routes(
-                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, now,
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, &[], now,
             );
             assert_eq!(wanted.len(), 76);
             wanted
@@ -3571,7 +3691,7 @@ mod diagnostic_l2_tests {
             }
             rank_public_warm_routes(&mut rows);
             refresh_public_warm_routes(
-                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, now,
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, &[], now,
             );
             assert!(wanted.contains("kucoin:F"));
             assert_eq!(wanted.len(), 76);
@@ -3791,7 +3911,7 @@ mod diagnostic_l2_tests {
         assert_eq!(names(&rows), ["F", "A", "B"]);
         let ctx = state::EngineContext::default();
         let mut wanted = std::collections::HashSet::new();
-        refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, 1_000);
+        refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, &[], 1_000);
         assert_eq!(wanted.len(), 6);
         assert!(wanted.contains("kucoin:A"));
     }
