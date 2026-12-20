@@ -151,7 +151,7 @@ pub(super) enum ExitRejection {
 pub(super) type ExitQuoteResult =
     Result<(super::book::DepthQuote, super::book::DepthQuote), ExitRejection>;
 
-fn execution_book_is_fresh(book: &crate::state::L2Snapshot, now: i64) -> bool {
+pub(crate) fn execution_book_is_fresh(book: &crate::state::L2Snapshot, now: i64) -> bool {
     check_execution_book(book, now).is_ok()
 }
 

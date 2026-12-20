@@ -2151,7 +2151,7 @@ async fn main() -> Result<()> {
                         pro_warm_reuses,
                         pro_subscribed,
                     ) = crate::collector::kucoin::pro_depth_snapshot_metrics();
-                    let (waiting_bases, resubscriptions, withdrawals) =
+                    let (waiting_bases, resubscriptions, withdrawals, ticker_withdrawals) =
                         crate::collector::kucoin::pro_depth_recovery_metrics();
                     for (key, value) in [
                         ("kucoin_pro_l2_snapshots", pro_snapshots),
@@ -2169,6 +2169,7 @@ async fn main() -> Result<()> {
                         ("kucoin_pro_l2_waiting_bases", waiting_bases),
                         ("kucoin_pro_l2_resubscriptions_total", resubscriptions),
                         ("kucoin_pro_l2_withdrawals_total", withdrawals),
+                        ("kucoin_pro_l1_withdrawals_total", ticker_withdrawals),
                     ] {
                         t_e_ctx.scanner_status.insert(key.to_string(), value);
                     }
@@ -2349,7 +2350,7 @@ async fn handle_health(
                 .iter()
                 .filter(|b| {
                     b.key().starts_with(&prefix)
-                        && engine::utils::local_timestamp_is_fresh(now, b.updated_ms, 750)
+                        && engine::scanner::execution_book_is_fresh(&b, now)
                 })
                 .count();
             let specs = ctx

@@ -56,10 +56,14 @@ fn normalize_candles(exchange: &str, candles: &mut Vec<(f64, f64)>, requested_at
 }
 
 fn market_headroom(books: &L2OrderbookMap, now: i64) -> bool {
-    let binance_fresh = books.get("binance:BTCUSDT")
-        .is_some_and(|book| (0..=750).contains(&now.saturating_sub(book.updated_ms)));
-    binance_fresh && books.iter().any(|book| book.key().starts_with("kucoin:")
-        && (0..=750).contains(&now.saturating_sub(book.updated_ms)))
+    // Keep the strict upper clock bound for starting background work.
+    // A withdrawn book keeps its exchange time only for ordering replies.
+    let usable = |book: &crate::state::L2Snapshot| {
+        book.updated_ms <= now && book.received_ms <= now
+            && crate::engine::scanner::execution_book_is_fresh(book, now)
+    };
+    let binance_fresh = books.get("binance:BTCUSDT").is_some_and(|book| usable(&book));
+    binance_fresh && books.iter().any(|book| book.key().starts_with("kucoin:") && usable(&book))
 }
 
 async fn wait_for_market_headroom(books: &L2OrderbookMap) {
@@ -1053,13 +1057,26 @@ mod tests {
     fn early_history_needs_fresh_headroom_on_both_venues() {
         let books = L2OrderbookMap::default();
         let put = |key: &str, updated_ms| {
-            books.insert(key.into(), crate::state::L2Snapshot { updated_ms, ..Default::default() });
+            books.insert(key.into(), crate::state::L2Snapshot {
+                bids: vec![(99.0, 1.0)], asks: vec![(100.0, 2.0)],
+                updated_ms, received_ms: updated_ms, ..Default::default()
+            });
         };
         put("binance:BTCUSDT", 10_000);
         assert!(!market_headroom(&books, 10_000));
         put("kucoin:BTCUSDT", 9_249);
         assert!(!market_headroom(&books, 10_000));
         put("kucoin:BTCUSDT", 9_250);
+        assert!(market_headroom(&books, 10_000));
+        let key = "kucoin:BTCUSDT";
+        for received in [0, 9_249, 10_001] {
+            books.get_mut(key).unwrap().received_ms = received;
+            assert!(!market_headroom(&books, 10_000));
+        }
+        put(key, 10_000);
+        books.get_mut(key).unwrap().bids.clear();
+        assert!(!market_headroom(&books, 10_000));
+        put(key, 10_000);
         assert!(market_headroom(&books, 10_000));
         put("binance:BTCUSDT", 10_001);
         assert!(!market_headroom(&books, 10_000));

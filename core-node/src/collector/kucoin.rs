@@ -38,6 +38,7 @@ static PRO_DEPTH_SUBSCRIBED: AtomicU64 = AtomicU64::new(0);
 static PRO_DEPTH_WAITING_BASES: AtomicU64 = AtomicU64::new(0);
 static PRO_DEPTH_RESUBSCRIPTIONS: AtomicU64 = AtomicU64::new(0);
 static PRO_DEPTH_WITHDRAWALS: AtomicU64 = AtomicU64::new(0);
+static PRO_DEPTH_TICKER_WITHDRAWALS: AtomicU64 = AtomicU64::new(0);
 const PRO_DEPTH_BASE_TIMEOUT: Duration = Duration::from_secs(10);
 const PRO_DEPTH_RETRY_PER_SYMBOL: Duration = Duration::from_secs(30);
 const PRO_DEPTH_RETRY_PER_SESSION: Duration = Duration::from_secs(5);
@@ -116,11 +117,12 @@ pub fn pro_depth_snapshot_metrics() -> (u64, u64, u64, u64, u64, u64) {
     )
 }
 
-pub fn pro_depth_recovery_metrics() -> (u64, u64, u64) {
+pub fn pro_depth_recovery_metrics() -> (u64, u64, u64, u64) {
     (
         PRO_DEPTH_WAITING_BASES.load(AtomicOrdering::Relaxed),
         PRO_DEPTH_RESUBSCRIPTIONS.load(AtomicOrdering::Relaxed),
         PRO_DEPTH_WITHDRAWALS.load(AtomicOrdering::Relaxed),
+        PRO_DEPTH_TICKER_WITHDRAWALS.load(AtomicOrdering::Relaxed),
     )
 }
 
@@ -918,11 +920,15 @@ impl<'a> ProPublications<'a> {
                 if current.kucoin_pro && current.kucoin_pro_sequence == last.sequence
                     && Some((current.updated_ms, current.received_ms)) == last.published
                 {
+                    let source_ms = current.updated_ms;
                     current.received_ms = 0;
                     current.bids.clear();
                     current.asks.clear();
                     drop(current);
                     PRO_DEPTH_WITHDRAWALS.fetch_add(1, AtomicOrdering::Relaxed);
+                    if withdraw_pro_ticker(self.prices, pair, source_ms, last.sequence) {
+                        PRO_DEPTH_TICKER_WITHDRAWALS.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
                     self.signal.notify_one();
                 }
             }
@@ -1209,6 +1215,27 @@ fn price_update_is_newer(
         | (TickerSource::Pro(old), TickerSource::Pro(new)) => old > 0 && new > old,
         _ => false,
     }
+}
+
+/// A removed Pro level must not survive as a discovery quote or a fallback
+/// stop price. Read the source under the same venue guard as all writers,
+/// after releasing the book. Keep the watermark to reject delayed updates.
+fn withdraw_pro_ticker(prices: &PriceMap, pair: &str, source_ms: i64, sequence: i64) -> bool {
+    let Some(mut venue) = prices.get_mut("kucoin") else { return false; };
+    let Some(tick) = venue.get_mut(pair) else { return false; };
+    if tick.last_updated == 0
+        || ticker_source_map().get(pair).map(|value| *value)
+            != Some((source_ms, TickerSource::Pro(sequence)))
+    {
+        return false;
+    }
+    tick.last_updated = 0;
+    tick.bid = 0.0;
+    tick.ask = 0.0;
+    tick.price = 0.0;
+    tick.bid_size = 0.0;
+    tick.ask_size = 0.0;
+    true
 }
 
 /// All publishers call this while holding the KuCoin venue price lock. Check
@@ -2306,6 +2333,87 @@ mod tests {
             "O":sequence, "C":sequence, "M":matched_ms * 1_000_000,
             "b":[["100","0"]], "a":[]
         }})
+    }
+
+    #[test]
+    fn withdrawn_pro_ticker_cannot_seed_ema_or_replay_the_same_quote() {
+        let pair = "WITHDRAWEMAUSDT";
+        let key = format!("{pair}|binance|kucoin");
+        let ms = crate::engine::utils::now_ms() - 50;
+        let prices = PriceMap::default();
+        let signal = UpdateSignal::default();
+        let ctx = EngineContext::default();
+        let ts = shared::TechnicalSettings {
+            spread_threshold: -2.0, intra_spread_max_pct: 2.0, ..Default::default()
+        };
+        for exchange in ["binance", "kucoin"] {
+            let tick = TickerData {
+                last_updated: (ms / 1000) as u64,
+                vol: 2_000_000.0, volume_updated_ms: ms, funding_rate: 0.0007,
+                ..test_price(100.0)
+            };
+            prices.insert(exchange.into(), HashMap::from([(pair.to_owned(), tick)]));
+        }
+        crate::collector::binance::record_ticker_source_ms(pair, ms);
+        let mut publications = ProPublications::new(&prices, &signal, &ctx.l2_books);
+        let mut book = ProBook::default();
+        let seen = Instant::now();
+        let before = pro_depth_recovery_metrics().3;
+        publications.advance(pair, 1.0, &mut book, &base_frame(10, ms - 5), ms, seen).unwrap();
+        let late = remove_bid(11, ms - 1, ms - 1_000);
+        assert_eq!(publications.advance(pair, 1.0, &mut book, &late, ms, seen).unwrap(), None);
+        assert!(pro_depth_recovery_metrics().3 > before);
+        assert!(!withdraw_pro_ticker(&prices, pair, ms - 5, 10));
+        assert_eq!(ticker_source_ms(pair), Some(ms - 5));
+        {
+            let mut venue = prices.get_mut("kucoin").unwrap();
+            let tick = &venue[pair];
+            assert_eq!(tick.last_updated, 0);
+            assert_eq!((tick.bid, tick.ask, tick.price, tick.bid_size, tick.ask_size), (0.0, 0.0, 0.0, 0.0, 0.0));
+            assert_eq!((tick.vol, tick.volume_updated_ms, tick.funding_rate), (2_000_000.0, ms, 0.0007));
+            for (stamp, source) in [
+                (ms - 6, TickerSource::Pro(12)), (ms - 5, TickerSource::Pro(10)),
+                (ms - 5, TickerSource::Depth), (ms - 5, TickerSource::L1(100)),
+            ] {
+                assert!(!apply_price_update(&mut venue, pair, test_price(100.0), stamp, source));
+            }
+        }
+        // The stale quote would match Binance's midpoint and veto both directions.
+        assert!(crate::spreads::compute_spreads(&prices, 0.0, &ts, &ctx).is_empty());
+        assert!(!crate::spreads::unverified_ema_keys().contains(&key));
+        assert!(!crate::spreads::crossings::both_directions_blocked(&key, ms));
+        publications.advance(pair, 1.0, &mut book, &base_frame(12, ms), ms, seen).unwrap();
+        assert_eq!(prices.get("kucoin").unwrap()[pair].bid, 100.0);
+        let _ = crate::spreads::compute_spreads(&prices, 0.0, &ts, &ctx);
+        assert!(crate::spreads::crossings::both_directions_blocked(&key, ms));
+    }
+
+    #[test]
+    fn pro_withdrawal_preserves_independent_and_newer_tickers() {
+        use TickerSource::{Depth, L1, Pro};
+        for (index, (stamp, source)) in [
+            (9_901, L1(77)), (9_901, Depth), (9_901, Pro(10)), (9_900, Pro(11)),
+        ].into_iter().enumerate() {
+            let pair = format!("WITHDRAWL1{index}USDT");
+            let prices = PriceMap::default();
+            prices.insert("kucoin".into(), HashMap::new());
+            let signal = UpdateSignal::default();
+            let books = L2OrderbookMap::default();
+            let mut publications = ProPublications::new(&prices, &signal, &books);
+            let mut book = ProBook::default();
+            let now = Instant::now();
+            publications.advance(&pair, 1.0, &mut book, &base_frame(10, 9_900), 9_950, now).unwrap();
+            assert!(apply_price_update(
+                &mut prices.get_mut("kucoin").unwrap(), &pair, test_price(105.0), stamp, source,
+            ));
+            let late = remove_bid(11, 9_990, 9_010);
+            publications.advance(&pair, 1.0, &mut book, &late, 10_000, now).unwrap();
+            assert!(!pro_depth_is_fresh(&books, &pair, 10_000));
+            let venue = prices.get("kucoin").unwrap();
+            assert_eq!(venue[&pair].bid, 105.0);
+            assert_eq!(venue[&pair].last_updated, 9);
+            assert_eq!(*ticker_source_map().get(&pair).unwrap(), (stamp, source));
+        }
     }
 
     #[test]
