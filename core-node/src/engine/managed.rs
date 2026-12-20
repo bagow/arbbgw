@@ -666,6 +666,10 @@ fn execution_depth_needs_prewarm(updated_ms: Option<i64>, now: i64) -> bool {
 
 fn kucoin_depth_needs_prewarm(ctx: &EngineContext, key: &str, now: i64) -> bool {
     let Some(book) = ctx.l2_books.get(key) else { return true; };
+    // A withdrawn Pro book keeps its exchange clock to reject older replies.
+    if book.received_ms == 0 {
+        return true;
+    }
     // REST is useful while waiting for the first Pro update, but it cannot
     // authorize entry. Do not race a usable Pro snapshot with a depth20 GET.
     if book.kucoin_pro
@@ -2954,6 +2958,9 @@ mod transport_tests {
         });
         assert!(!kucoin_depth_needs_prewarm(&ctx, k, 10_000));
         assert!(kucoin_depth_needs_prewarm(&ctx, k, 10_001));
+        ctx.l2_books.get_mut(k).unwrap().received_ms = 0;
+        assert!(kucoin_depth_needs_prewarm(&ctx, k, 9_750));
+        ctx.l2_books.get_mut(k).unwrap().received_ms = 9_300;
         {
             let mut fallback = ctx.l2_books.get_mut(k).unwrap();
             fallback.kucoin_pro = false;

@@ -308,6 +308,9 @@ static FIRST_SEEN: OnceLock<DashMap<String, ObservationQuality>> = OnceLock::new
 /// threshold and all structural, fee, freshness, and depth budgets.
 pub const DISCOVERY_PREWARM_RATIO: f64 = 0.4;
 const MAX_DISCOVERY_SOURCE_SKEW_MS: i64 = 3_000;
+// Upper bound for observing one wide venue over public WS only. The normal
+// width limit remains mandatory on both venues for every discovery row.
+const WIDTH_WATCH_MAX_PCT: f64 = 1.2;
 
 /// Choose the receive-funding side independently of the best executable
 /// price. When they agree, one row can be evaluated by both strategies.
@@ -459,14 +462,18 @@ pub fn compute_spreads(
     compute_spreads_with_rechecks(price_map, min_vol_m, ts, ctx, &[]).0
 }
 
-/// Keep public-only clock rechecks separate from scanner, UI and shadow rows.
+/// Only the public WS subscription selector may read a rejected width quote.
+/// It never constitutes an observation, even if its direction was stable.
+pub(crate) struct WidthWatch(pub SpreadRow);
+
+/// Keep public-only clock rechecks and width watches separate from scanner, UI and shadow rows.
 pub fn compute_spreads_with_rechecks(
     price_map: &PriceMap,
     min_vol_m: f64,
     ts: &TechnicalSettings,
     ctx: &EngineContext,
     profiles: &[TradingSettings],
-) -> (Vec<SpreadRow>, Vec<(String, String, String)>) {
+) -> (Vec<SpreadRow>, Vec<(String, String, String)>, Vec<WidthWatch>) {
     use crate::engine::{funding_guard, scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT};
     use std::sync::atomic::{AtomicI64, Ordering};
     static LAST_DIAG: AtomicI64 = AtomicI64::new(0);
@@ -483,6 +490,7 @@ pub fn compute_spreads_with_rechecks(
 
     let funding = crate::engine::funding_guard::FundingSnapshot::at(ctx, now_ms);
     let mut rechecks = Vec::new();
+    let mut width_watches = Vec::new();
 
     // Diagnostic logging — throttled to once per 30s
     let last_d = LAST_DIAG.load(Ordering::Relaxed);
@@ -599,14 +607,21 @@ pub fn compute_spreads_with_rechecks(
                     cnt_invalid_price += 1;
                     continue;
                 }
-                if data_a.ask > data_a.bid * max_intra_mult
-                    || data_b.ask > data_b.bid * max_intra_mult
-                {
+                let wide_a = data_a.ask > data_a.bid * max_intra_mult;
+                let wide_b = data_b.ask > data_b.bid * max_intra_mult;
+                let width_rejected = wide_a || wide_b;
+                if width_rejected {
                     cnt_intra_spread += 1;
-                    continue;
-                }
-
-                if data_a.vol <= 0.0
+                    // A single venue can tighten before the first WS snapshot.
+                    let watch_mult = 1.0 + WIDTH_WATCH_MAX_PCT / 100.0;
+                    if profiles.is_empty() || !tau_valid || !crossings_ready || (wide_a && wide_b)
+                        || data_a.ask > data_a.bid * watch_mult || data_b.ask > data_b.bid * watch_mult
+                        || data_a.vol <= 0.0 || data_b.vol <= 0.0
+                        || data_a.vol < min_v || data_b.vol < min_v
+                    {
+                        continue;
+                    }
+                } else if data_a.vol <= 0.0
                     || data_a.vol < min_v
                     || data_b.vol <= 0.0
                     || data_b.vol < min_v
@@ -625,7 +640,9 @@ pub fn compute_spreads_with_rechecks(
                 let mid_b = (data_b.bid + data_b.ask) / 2.0;
                 let price_ratio = mid_a / mid_b.max(1e-15);
                 if price_ratio > 1.5 || price_ratio < 0.667 {
-                    cnt_spread_range += 1;
+                    if !width_rejected {
+                        cnt_spread_range += 1;
+                    }
                     continue;
                 }
 
@@ -635,7 +652,7 @@ pub fn compute_spreads_with_rechecks(
                 let price_a_first = a_over_b >= b_over_a;
                 // Resolve the direction before dropping the reverse price row.
                 // A later scanner check cannot recover a discarded funding route.
-                let cached = funding.pair(sym, name_a, name_b);
+                let cached = if width_rejected { None } else { funding.pair(sym, name_a, name_b) };
                 let (funding_a, funding_b) = cached.unwrap_or((data_a.funding_rate, data_b.funding_rate));
                 let funding_a_first = funding_direction(funding_a, funding_b);
 
@@ -657,6 +674,78 @@ pub fn compute_spreads_with_rechecks(
                 let exec_21 = ((data2.bid + data2.ask) / (data1.bid + data1.ask) - 1.0) * 100.0; // sell 2, buy 1
 
                 let ema_key = format!("{}|{}|{}", sym, name1, name2);
+                let close_cross_cost = crate::engine::scanner_common::close_cross_cost_pct(
+                    (data1.bid, data1.ask), (data2.bid, data2.ask),
+                );
+                let make_row = |a_first: bool, spread: f64, premium: Premium, sigma_pct: f64,
+                                has_structural_spread: bool, is_verified: bool| {
+                    let structural_spread = premium.ema.max(0.0) + close_cross_cost;
+                    SpreadRow {
+                        pair: sym.clone(),
+                        exchange_a: name_a.clone(),
+                        exchange_b: name_b.clone(),
+                        price_a: data_a.price,
+                        price_b: data_b.price,
+                        bid_a: data_a.bid,
+                        ask_a: data_a.ask,
+                        bid_b: data_b.bid,
+                        ask_b: data_b.ask,
+                        bid_size_a_usd: data_a.bid_size,
+                        ask_size_a_usd: data_a.ask_size,
+                        bid_size_b_usd: data_b.bid_size,
+                        ask_size_b_usd: data_b.ask_size,
+                        source_ms_a: exact_source_ms_a
+                            .unwrap_or((data_a.last_updated as i64).saturating_mul(1_000)),
+                        source_ms_b: exact_source_ms_b
+                            .unwrap_or((data_b.last_updated as i64).saturating_mul(1_000)),
+                        vol_a: data_a.vol,
+                        vol_b: data_b.vol,
+                        funding_a,
+                        funding_b,
+                        structural_spread,
+                        spread_sigma_pct: sigma_pct,
+                        structural_max: premium.max,
+                        structural_min: premium.min,
+                        spread,
+                        direction: if a_first {
+                            format!("{name_a}>{name_b}")
+                        } else {
+                            format!("{name_b}>{name_a}")
+                        },
+                        has_structural_spread,
+                        structural_verified: is_verified,
+                    }
+                };
+
+                if width_rejected {
+                    // Read a previously verified direction without observing the wide quote.
+                    // No EMA, crossing, verification, funding probe or scanner update below.
+                    let spread = if price_a_first { a_over_b } else { b_over_a };
+                    if !spread.is_finite() || spread <= 0.0 || spread > ts.spread_max
+                        || !profiles.iter().any(|p| {
+                            p.is_active && p.strategy_type == "ema"
+                                && !p.disabled_exchanges.contains(name_a)
+                                && !p.disabled_exchanges.contains(name_b)
+                                && (p.min_entry_spread..=p.max_entry_spread).contains(&spread)
+                                && data_a.vol.min(data_b.vol) >= p.min_volume_millions * 1_000_000.0
+                        })
+                        || !crate::state::turnover_is_fresh(name_a, now_ms, data_a.volume_updated_ms)
+                        || !crate::state::turnover_is_fresh(name_b, now_ms, data_b.volume_updated_ms)
+                        || !verified.contains(&ema_key)
+                    {
+                        continue;
+                    }
+                    let Some(history) = ema_map.get(&ema_key).map(|entry| *entry) else { continue };
+                    let premium = if price_a_first == is_a_first { history.premium_12 } else { history.premium_21 };
+                    let gap = now_f64 - history.last_ts;
+                    if (0.0..=MAX_HISTORY_GAP_SECS).contains(&gap)
+                        && (gap <= 5.0 || historically_verified.contains(&ema_key))
+                        && premium.ema.is_finite() && premium.persistent(history.observed_since, now_f64)
+                    {
+                        width_watches.push(WidthWatch(make_row(price_a_first, spread, premium, 0.0, false, false)));
+                    }
+                    continue;
+                }
                 // Both directions share a single observation and sampling clock.
                 // Hold the entry while updating it so concurrent history cannot
                 // overwrite a live crossing or be replaced by a cold start.
@@ -682,9 +771,6 @@ pub fn compute_spreads_with_rechecks(
                     entry.observe(now_f64, exec_12, exec_21, ts.ema_tau_secs);
                     *entry
                 };
-                let close_cross_cost = crate::engine::scanner_common::close_cross_cost_pct(
-                    (data1.bid, data1.ask), (data2.bid, data2.ask),
-                );
 
                 let stamp = data_a.last_updated.min(data_b.last_updated) as f64;
                 let observed_qualifies = match first_seen_map.get_mut(&ema_key) {
@@ -729,7 +815,6 @@ pub fn compute_spreads_with_rechecks(
                     } else {
                         indicator.premium_21
                     };
-                    let structural_spread = premium.ema.max(0.0) + close_cross_cost;
                     let has_structural_spread =
                         tau_valid && crossings_ready && premium.persistent(indicator.observed_since, now_f64);
                     let sigma_pct = sigma_for_horizon(
@@ -742,41 +827,7 @@ pub fn compute_spreads_with_rechecks(
                     if funding_watch {
                         ticker_basis = Some(spread.abs());
                     }
-                    rows.push(SpreadRow {
-                        pair: sym.clone(),
-                        exchange_a: name_a.clone(),
-                        exchange_b: name_b.clone(),
-                        price_a: data_a.price,
-                        price_b: data_b.price,
-                        bid_a: data_a.bid,
-                        ask_a: data_a.ask,
-                        bid_b: data_b.bid,
-                        ask_b: data_b.ask,
-                        bid_size_a_usd: data_a.bid_size,
-                        ask_size_a_usd: data_a.ask_size,
-                        bid_size_b_usd: data_b.bid_size,
-                        ask_size_b_usd: data_b.ask_size,
-                        source_ms_a: exact_source_ms_a
-                            .unwrap_or((data_a.last_updated as i64).saturating_mul(1_000)),
-                        source_ms_b: exact_source_ms_b
-                            .unwrap_or((data_b.last_updated as i64).saturating_mul(1_000)),
-                        vol_a: data_a.vol,
-                        vol_b: data_b.vol,
-                        funding_a,
-                        funding_b,
-                        structural_spread,
-                        spread_sigma_pct: sigma_pct,
-                        structural_max: premium.max,
-                        structural_min: premium.min,
-                        spread,
-                        direction: if a_first {
-                            format!("{name_a}>{name_b}")
-                        } else {
-                            format!("{name_b}>{name_a}")
-                        },
-                        has_structural_spread,
-                        structural_verified: is_verified,
-                    });
+                    rows.push(make_row(a_first, spread, premium, sigma_pct, has_structural_spread, is_verified));
                 }
                 // Count pairs here, even when both directions are emitted.
                 if rows.len() == before {
@@ -872,7 +923,7 @@ pub fn compute_spreads_with_rechecks(
             .partial_cmp(&a.spread)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    (rows, rechecks)
+    (rows, rechecks, width_watches)
 }
 
 /// First failed check per historical route, before testing the live regime.
@@ -1213,6 +1264,72 @@ mod quality_tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn one_wide_venue_can_request_depth_without_observing_or_nominating_a_trade() {
+        let pair = "TESTWIDTHWATCHUSDT";
+        let key = format!("{pair}|binance|kucoin");
+        let ctx = EngineContext::default();
+        let ts = TechnicalSettings { intra_spread_max_pct: 0.2, ..Default::default() };
+        let profile = TradingSettings {
+            is_active: true, min_volume_millions: 0.5,
+            min_entry_spread: 1.0, max_entry_spread: 5.0, ..Default::default()
+        };
+        let discover = |quotes: &PriceMap, profile: &TradingSettings| {
+            let (rows, probes, watches) = compute_spreads_with_rechecks(
+                quotes, 0.0, &ts, &ctx, std::slice::from_ref(profile),
+            );
+            assert!(rows.is_empty() && probes.is_empty());
+            watches
+        };
+        let quotes = |a: (f64, f64), b: (f64, f64)| {
+            let prices = test_prices(pair, 0.0, 0.002);
+            for (venue, (bid, ask)) in [("binance", a), ("kucoin", b)] {
+                let mut map = prices.get_mut(venue).unwrap();
+                let quote = map.get_mut(pair).unwrap();
+                quote.bid = bid;
+                quote.ask = ask;
+                quote.price = (bid + ask) / 2.0;
+            }
+            prices
+        };
+        let narrow = (101.0, 101.01);
+        let wide = (99.5, 100.0);
+        let prices = quotes(narrow, wide);
+        assert!(discover(&prices, &profile).is_empty());
+        let map = STRUCTURAL_EMA.get().unwrap();
+        assert!(!map.contains_key(&key));
+        assert_eq!(warmup_ema_from_premiums(&positive_history(pair, 96), &ts), 1);
+        let before = *map.get(&key).unwrap();
+        let watches = discover(&prices, &profile);
+        assert_eq!(watches.len(), 1);
+        let watch = &watches[0].0;
+        assert_eq!(watch.direction, "binance>kucoin");
+        assert_eq!(watch.spread, 1.0);
+        assert!(!watch.has_structural_spread && !watch.structural_verified);
+        assert_eq!(discover(&quotes((101.0, 101.5), (99.99, 100.0)), &profile).len(), 1);
+        assert_eq!(discover(&quotes(narrow, (98.82, 100.0)), &profile).len(), 1);
+        for rejected in [
+            quotes((101.0, 101.5), wide), quotes(narrow, (98.8, 100.0)),
+            quotes((100.8, 100.81), wide), quotes((106.0, 106.01), wide),
+            quotes((99.99, 100.0), (101.0, 101.5)),
+        ] {
+            assert!(discover(&rejected, &profile).is_empty());
+        }
+        let disabled = TradingSettings { disabled_exchanges: vec!["binance".into()], ..profile.clone() };
+        assert!(discover(&prices, &disabled).is_empty());
+        let thin = TradingSettings { min_volume_millions: 2.1, ..profile.clone() };
+        assert!(discover(&prices, &thin).is_empty());
+        prices.get_mut("kucoin").unwrap().get_mut(pair).unwrap().volume_updated_ms = 0;
+        assert!(discover(&prices, &profile).is_empty());
+        let after = *map.get(&key).unwrap();
+        assert_eq!(before.last_ts, after.last_ts);
+        assert_eq!(before.premium_12.ema, after.premium_12.ema);
+        assert_eq!(before.premium_12.last_nonpositive, after.premium_12.last_nonpositive);
+        assert!(!FIRST_SEEN.get().unwrap().contains_key(&key));
+        map.get_mut(&key).unwrap().last_ts -= MAX_HISTORY_GAP_SECS + 1.0;
+        assert!(discover(&quotes(narrow, wide), &profile).is_empty());
     }
 
     #[test]
@@ -1663,7 +1780,7 @@ mod quality_tests {
         let discover = |quotes: &PriceMap, profile: &TradingSettings| {
             compute_spreads_with_rechecks(quotes, 0.0, &ts, &ctx, std::slice::from_ref(profile))
         };
-        let (rows, probes) = discover(&prices, &profile);
+        let (rows, probes, _) = discover(&prices, &profile);
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.direction, "binance>kucoin");
@@ -1676,7 +1793,7 @@ mod quality_tests {
             assert!(discover(&prices, &excluded).1.is_empty());
         }
         let hidden = TechnicalSettings { spread_threshold: 0.5, ..ts.clone() };
-        let (rows, probes) = compute_spreads_with_rechecks(
+        let (rows, probes, _) = compute_spreads_with_rechecks(
             &prices, 0.0, &hidden, &ctx, std::slice::from_ref(&profile),
         );
         assert!(rows.is_empty());
@@ -1724,7 +1841,7 @@ mod quality_tests {
             ((100.49, 100.51), (99.99, 100.0)),
             ((100.100, 100.101), (100.602, 100.603)),
         ] {
-            let (rows, probes) = discover(binance, kucoin, 1.0, profiles);
+            let (rows, probes, _) = discover(binance, kucoin, 1.0, profiles);
             assert_eq!(rows.len(), 1);
             let row = &rows[0];
             assert_eq!(row.direction, "kucoin>binance");
@@ -1737,17 +1854,17 @@ mod quality_tests {
         // Both tickers display as -0.5000%, but only the second is within the limit.
         let binance = (100.47, 99.99 / (1.0 - 0.0050004));
         let kucoin = (99.99, 100.0);
-        let (rows, probes) = discover(binance, kucoin, 1.0, profiles);
+        let (rows, probes, _) = discover(binance, kucoin, 1.0, profiles);
         assert!((rows[0].spread + 0.50004).abs() < 1e-12);
         assert!(!crate::funding_watch(&rows[0], profiles, &ctx, 0.0005, now).probe);
         assert_eq!(probes.len(), 1);
-        let (rows, probes) = discover(binance, kucoin, 0.5, profiles);
+        let (rows, probes, _) = discover(binance, kucoin, 0.5, profiles);
         assert!(rows.is_empty(), "the raw price cap applies");
         assert_eq!(probes.len(), 1);
         assert!(discover(binance, kucoin, 0.45, profiles).1.is_empty());
 
         let binance = (100.47, 99.99 / (1.0 - 0.0049996));
-        let (rows, probes) = discover(binance, kucoin, 1.0, profiles);
+        let (rows, probes, _) = discover(binance, kucoin, 1.0, profiles);
         assert!((rows[0].spread + 0.49996).abs() < 1e-12);
         assert!(crate::funding_watch(&rows[0], profiles, &ctx, 0.0005, now).probe);
         assert!(probes.is_empty(), "the emitted ticker already triggers a probe");

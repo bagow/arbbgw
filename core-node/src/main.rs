@@ -38,11 +38,20 @@ const DIAGNOSTIC_MIN_VOLUME_RATIO: f64 = 0.75;
 // lane supports forty, so use the full conservative KuCoin budget here instead
 // of leaving half of it occupied by expired leases while live candidates wait.
 const PUBLIC_L2_WARM_PAIR_LIMIT: usize = 16;
+const WIDTH_WATCH_LIMIT: usize = 2;
+const WIDTH_WATCH_REASON: &str = "public_width_watch";
 const PUBLIC_L2_WARM_RETENTION_MS: i64 = 60_000;
 const PUBLIC_L2_REPLACEMENT_INTERVAL_MS: i64 = 10_000;
 const PUBLIC_L2_REPLACEMENT_MARGIN_PCT: f64 = 0.05;
 
+#[cfg(test)]
 fn retain_public_warm_route(ctx: &state::EngineContext, row: &shared::SpreadRow, now: i64) -> bool {
+    retain_ranked_public_route(ctx, row, WarmPriority::Ordinary, now)
+}
+
+fn retain_ranked_public_route(
+    ctx: &state::EngineContext, row: &shared::SpreadRow, priority: WarmPriority, now: i64,
+) -> bool {
     let key = format!("{}:{}:{}", row.exchange_a, row.exchange_b, row.pair);
     if ctx.public_l2_warm_rows.contains_key(&key) {
         return true;
@@ -51,11 +60,20 @@ fn retain_public_warm_route(ctx: &state::EngineContext, row: &shared::SpreadRow,
     if slot >= PUBLIC_L2_WARM_PAIR_LIMIT {
         return false;
     }
+    if priority == WarmPriority::WidthWatch {
+        tracing::info!("[depth] Public width watch pair={} direction={} spread_pct={:.5}",
+            row.pair, row.direction, row.spread);
+        *ctx.scanner_status.entry("public_l2_width_nominations_total".into()).or_insert(0) += 1;
+    }
     ctx.public_l2_warm_rows.insert(
         key,
         state::DiagnosticL2Nomination {
             row: row.clone(),
-            capture_reason: "public_warm",
+            capture_reason: if priority == WarmPriority::WidthWatch {
+                WIDTH_WATCH_REASON
+            } else {
+                "public_warm"
+            },
             nominated_ms: now,
             // Stagger expiry across the initial cohort.
             expires_ms: now + PUBLIC_L2_WARM_RETENTION_MS + slot as i64 * 5_000,
@@ -841,6 +859,7 @@ fn publish_wanted(ctx: &state::EngineContext, wanted: std::collections::HashSet<
 enum WarmPriority {
     TickCost,
     Crossed,
+    WidthWatch,
     Ordinary,
     Funding,
 }
@@ -1090,6 +1109,12 @@ fn refresh_public_warm_routes(
         keep
     });
     let limit = (public_warm_slots(wanted) + overlap).min(PUBLIC_L2_WARM_PAIR_LIMIT);
+    // Bound actual nominations, including leases retained through a transient
+    // absence. Check before eviction so a rejected watch cannot empty a slot.
+    let room_for = |priority| {
+        priority != WarmPriority::WidthWatch
+            || leases.iter().filter(|lease| lease.capture_reason == WIDTH_WATCH_REASON).count() < WIDTH_WATCH_LIMIT
+    };
     // At capacity, compare current ranks, never the prices frozen at nomination.
     // A missing route ranks last. Give a new cohort time to receive snapshots
     // and require a material improvement before replacing one unexpired lease.
@@ -1125,7 +1150,7 @@ fn refresh_public_warm_routes(
             let mut deferred = false;
             let challenger = ranked.iter().take(*worst).find(|(row, score, priority)| {
                 if leases.contains_key(&format!("{}:{}:{}", row.exchange_a, row.exchange_b, row.pair))
-                    || !eligible(row)
+                    || !eligible(row) || !room_for(*priority)
                 {
                     return false;
                 }
@@ -1154,20 +1179,20 @@ fn refresh_public_warm_routes(
                         || *score > *old + PUBLIC_L2_REPLACEMENT_MARGIN_PCT
                 })
             });
-            if let Some((row, _, _)) = challenger {
+            if let Some((row, _, priority)) = challenger {
                 leases.remove(key);
-                retain_public_warm_route(ctx, row, now);
+                retain_ranked_public_route(ctx, row, *priority, now);
             } else if deferred {
                 *ctx.scanner_status.entry("public_l2_gap_preserved_total".into()).or_insert(0) += 1;
             }
         }
     }
-    for (row, _, _) in ranked {
+    for (row, _, priority) in ranked {
         if leases.len() >= limit {
             break;
         }
-        if eligible(row) {
-            retain_public_warm_route(ctx, row, now);
+        if eligible(row) && room_for(*priority) {
+            retain_ranked_public_route(ctx, row, *priority, now);
         }
     }
     for lease in leases.iter() {
@@ -1507,7 +1532,7 @@ async fn main() -> Result<()> {
                     if real_profiles.iter().any(|profile| profile.is_active) {
                         discovery_ts.spread_threshold = 0.0;
                     }
-                    let (observation_spreads, expired_probes) = compute_spreads_with_rechecks(
+                    let (observation_spreads, expired_probes, width_watches) = compute_spreads_with_rechecks(
                         &t_prices, 0.0, &discovery_ts, &t_e_ctx, &real_profiles,
                     );
                     let watch_ms = engine::utils::now_ms();
@@ -1640,7 +1665,7 @@ async fn main() -> Result<()> {
                     let spreads: Vec<_> = ranked.iter().map(|(row, _, _)| (*row).clone()).collect();
 
                     // ── UPDATE L2 WANTED SET (demand-driven subscriptions) ──
-                    let (diagnostic_l2_pairs, public_l2_warm_pairs, ranked_rows, tick_cost_rows, crossed_rows) = {
+                    let (diagnostic_l2_pairs, public_l2_warm_pairs, ranked_rows, tick_cost_rows, crossed_rows, width_pairs) = {
                         let owned = t_e_ctx.owned_l2_wanted.read().await.clone();
                         let mut wanted: std::collections::HashSet<String> =
                             owned.iter().map(|leg| leg.key.clone()).collect();
@@ -1804,9 +1829,12 @@ async fn main() -> Result<()> {
                         // prewarm or private-account preflight is performed in
                         // this lane, and generate_signals below remains the sole
                         // authority for admission.
+                        // Width rejects join only here, after scanner, API, shadow and
+                        // preparation inputs have been fixed. Their only output is WS demand.
                         let mut public_warm_rows: Vec<WarmRoute<'_>> = observation_spreads
-                            .iter()
-                            .filter_map(|row| {
+                            .iter().map(|row| (row, false))
+                            .chain(width_watches.iter().map(|watch| (&watch.0, true)))
+                            .filter_map(|(row, wide)| {
                                 let key_a = format!("{}:{}", row.exchange_a, row.pair);
                                 let key_b = format!("{}:{}", row.exchange_b, row.pair);
                                 if (wanted.contains(&key_a) && wanted.contains(&key_b))
@@ -1836,9 +1864,14 @@ async fn main() -> Result<()> {
                                     .iter()
                                     .filter_map(|profile| {
                                         let qty = prewarm_quantity(row, profile, &grids, &ts, now_ms as i64)?;
-                                        let funding = public_funding_warm_score(
-                                            row, profile, &t_e_ctx, now_ms as i64, fee_a, fee_b,
-                                        );
+                                        if wide && row.spread < profile.min_entry_spread {
+                                            return None;
+                                        }
+                                        let funding = if wide { None } else {
+                                            public_funding_warm_score(
+                                                row, profile, &t_e_ctx, now_ms as i64, fee_a, fee_b,
+                                            )
+                                        };
                                         let score = public_l2_warm_score(row, profile, break_even_pct, funding)?;
                                         priority = priority.max(if funding.is_some() {
                                             WarmPriority::Funding
@@ -1854,6 +1887,11 @@ async fn main() -> Result<()> {
                                 let priority = public_crossing_priority(
                                     row, priority, now_ms as i64, spreads::crossings::both_directions_blocked,
                                 );
+                                if wide {
+                                    // Never take a fallback slot for a crossed or tick-infeasible watch.
+                                    return (priority == WarmPriority::Ordinary)
+                                        .then_some((row, score, WarmPriority::WidthWatch));
+                                }
                                 Some((row, score, priority))
                             })
                             .collect();
@@ -1871,6 +1909,11 @@ async fn main() -> Result<()> {
                             &observation_spreads, &public_warm_rows, now_ms as i64,
                         );
                         let public_l2_warm_pairs = t_e_ctx.public_l2_warm_rows.len();
+                        let width_pairs = public_warm_rows.iter().filter(|(row, _, priority)| {
+                            *priority == WarmPriority::WidthWatch
+                                && wanted.contains(&format!("{}:{}", row.exchange_a, row.pair))
+                                && wanted.contains(&format!("{}:{}", row.exchange_b, row.pair))
+                        }).count() as u64;
 
                         // A route can have attractive headline economics while a
                         // safety gate still forbids trading it. Retain at most two
@@ -2049,7 +2092,7 @@ async fn main() -> Result<()> {
                             }
                         }
                         publish_wanted(&t_e_ctx, wanted);
-                        (t_e_ctx.diagnostic_l2_rows.len(), public_l2_warm_pairs, ranked_rows, tick_cost_rows, crossed_rows)
+                        (t_e_ctx.diagnostic_l2_rows.len(), public_l2_warm_pairs, ranked_rows, tick_cost_rows, crossed_rows, width_pairs)
                     };
 
                     // ── EVALUATE SMART SIGNALS & RUN ENGINE ──
@@ -2069,6 +2112,7 @@ async fn main() -> Result<()> {
                         ("public_l2_ranked_rows", "public_l2_ranked_rows_total", ranked_rows),
                         ("public_l2_tick_cost_rows", "public_l2_tick_cost_rows_total", tick_cost_rows),
                         ("public_l2_crossed_rows", "public_l2_crossed_rows_total", crossed_rows),
+                        ("public_l2_width_pairs", "public_l2_width_pairs_total", width_pairs),
                     ] {
                         t_e_ctx.scanner_status.insert(metric.into(), count);
                         if count > 0 {
@@ -2107,7 +2151,7 @@ async fn main() -> Result<()> {
                         pro_warm_reuses,
                         pro_subscribed,
                     ) = crate::collector::kucoin::pro_depth_snapshot_metrics();
-                    let (waiting_bases, resubscriptions) =
+                    let (waiting_bases, resubscriptions, withdrawals) =
                         crate::collector::kucoin::pro_depth_recovery_metrics();
                     for (key, value) in [
                         ("kucoin_pro_l2_snapshots", pro_snapshots),
@@ -2124,6 +2168,7 @@ async fn main() -> Result<()> {
                         ("kucoin_pro_l2_subscribed", pro_subscribed),
                         ("kucoin_pro_l2_waiting_bases", waiting_bases),
                         ("kucoin_pro_l2_resubscriptions_total", resubscriptions),
+                        ("kucoin_pro_l2_withdrawals_total", withdrawals),
                     ] {
                         t_e_ctx.scanner_status.insert(key.to_string(), value);
                     }
@@ -3383,6 +3428,7 @@ mod diagnostic_l2_tests {
         let thin = shared::SpreadRow { vol_a: 0.0, ..held.clone() };
         for (next, priority, visible, replace) in [
             (&other, Crossed, false, false), (&other, TickCost, false, false),
+            (&other, WidthWatch, false, false),
             (&other, Ordinary, false, true), (&other, Funding, false, true),
             (&stable, TickCost, false, true), (&other, Crossed, true, true),
         ] {
@@ -3406,6 +3452,38 @@ mod diagnostic_l2_tests {
             // No extension of the original lease when the gap persists.
             assert!(select(61_000, &challenger).contains("kucoin:FALLBACKTESTUSDT"));
         }
+    }
+
+    #[test]
+    fn width_watch_cannot_displace_a_normal_route_or_consume_owned_capacity() {
+        use WarmPriority::*;
+        let ctx = state::EngineContext::default();
+        let route = |name: &str| shared::SpreadRow { pair: name.into(), ..unstable_row() };
+        let (ordinary, crossed, wide) = (route("A"), route("B"), route("W"));
+        let watch = (&wide, 3.0, WidthWatch);
+        let mut rows = vec![watch, (&crossed, 4.0, Crossed), (&ordinary, -0.5, Ordinary)];
+        rank_public_warm_routes(&mut rows);
+        assert_eq!(rows.iter().map(|r| r.2).collect::<Vec<_>>(), [Ordinary, WidthWatch, Crossed]);
+        let select = |now, n, routes: &[WarmRoute<'_>]| {
+            let mut wanted = (0..n).map(|i| format!("binance:OWNED{i}")).collect();
+            refresh_public_warm_routes(
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], routes, now,
+            );
+            wanted
+        };
+        assert!(select(1_000, 37, &rows[2..]).contains("kucoin:B"));
+        assert!(select(11_000, 37, &rows[1..]).contains("kucoin:W"));
+        assert!(select(21_000, 37, &rows).contains("kucoin:A"));
+        assert!(select(31_000, 37, &rows).contains("kucoin:A"));
+        assert_eq!(select(32_000, 38, &rows).len(), 38);
+        // Missing quotes retain their leases and still count against the two-watch limit.
+        let (second, third) = (route("W2"), route("W3"));
+        let other = (&second, 2.0, WidthWatch);
+        let last = (&third, 1.0, WidthWatch);
+        let initial = select(33_000, 0, &[watch, other, last]);
+        assert_eq!(initial.len(), 4);
+        assert_eq!(select(44_000, 0, &[last]), initial);
+        assert!(select(44_001, 0, &[last, (&crossed, 0.1, Crossed)]).contains("kucoin:B"));
     }
 
     #[test]

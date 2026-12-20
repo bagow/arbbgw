@@ -37,6 +37,7 @@ static PRO_DEPTH_WARM_REUSES: AtomicU64 = AtomicU64::new(0);
 static PRO_DEPTH_SUBSCRIBED: AtomicU64 = AtomicU64::new(0);
 static PRO_DEPTH_WAITING_BASES: AtomicU64 = AtomicU64::new(0);
 static PRO_DEPTH_RESUBSCRIPTIONS: AtomicU64 = AtomicU64::new(0);
+static PRO_DEPTH_WITHDRAWALS: AtomicU64 = AtomicU64::new(0);
 const PRO_DEPTH_BASE_TIMEOUT: Duration = Duration::from_secs(10);
 const PRO_DEPTH_RETRY_PER_SYMBOL: Duration = Duration::from_secs(30);
 const PRO_DEPTH_RETRY_PER_SESSION: Duration = Duration::from_secs(5);
@@ -115,10 +116,11 @@ pub fn pro_depth_snapshot_metrics() -> (u64, u64, u64, u64, u64, u64) {
     )
 }
 
-pub fn pro_depth_recovery_metrics() -> (u64, u64) {
+pub fn pro_depth_recovery_metrics() -> (u64, u64, u64) {
     (
         PRO_DEPTH_WAITING_BASES.load(AtomicOrdering::Relaxed),
         PRO_DEPTH_RESUBSCRIPTIONS.load(AtomicOrdering::Relaxed),
+        PRO_DEPTH_WITHDRAWALS.load(AtomicOrdering::Relaxed),
     )
 }
 
@@ -402,11 +404,10 @@ async fn handler(
     let fast_raw_symbols = sym_map.clone();
     children.spawn(async move {
         let mut backoff = Duration::from_millis(250);
+        let mut publications = ProPublications::new(&fast_prices, &fast_signal, &fast_l2);
         loop {
             let result = run_pro_depth(
-                &fast_prices,
-                &fast_signal,
-                &fast_l2,
+                &mut publications,
                 &fast_wanted,
                 &normalized_map,
                 &fast_raw_symbols,
@@ -829,6 +830,115 @@ fn advance_pro_book(
     Ok(publication)
 }
 
+// Keep the last applied sequence across socket and subscription restarts.
+// Only a generation published by this worker can be revoked by a later delta.
+#[derive(Clone, Copy)]
+struct ProProgress {
+    sequence: i64,
+    seen: Instant,
+    published: Option<(i64, i64)>,
+}
+
+struct ProPublications<'a> {
+    prices: &'a PriceMap,
+    signal: &'a UpdateSignal,
+    books: &'a L2OrderbookMap,
+    progress: HashMap<String, ProProgress>,
+}
+
+impl<'a> ProPublications<'a> {
+    fn new(prices: &'a PriceMap, signal: &'a UpdateSignal, books: &'a L2OrderbookMap) -> Self {
+        Self { prices, signal, books, progress: HashMap::new() }
+    }
+
+    fn advance(
+        &mut self,
+        pair: &str,
+        multiplier: f64,
+        book: &mut ProBook,
+        message: &Value,
+        received_ms: i64,
+        seen: Instant,
+    ) -> Result<Option<bool>> {
+        let before = book.sequence;
+        let publication = advance_pro_book(book, message, received_ms).inspect_err(|_| {
+            // A confirmed gap proves this base incomplete before the socket
+            // restarts. A malformed range or an ignored frame proves nothing.
+            if before > 0 && message["t"] == "delta" {
+                if let (Some(start), Some(end)) = (message["d"]["O"].as_i64(), message["d"]["C"].as_i64()) {
+                    if start > before.saturating_add(1) && end >= start {
+                        self.withdraw(pair, end, seen);
+                    }
+                }
+            }
+        })?;
+        if publication.is_none() && book.sequence == before {
+            return Ok(None); // duplicate, unusable timestamp or no base yet
+        }
+        let previous = self.progress.get(pair).copied();
+        if previous.is_some_and(|last| {
+            book.sequence < last.sequence
+                && seen.saturating_duration_since(last.seen) <= Duration::from_millis(750)
+        }) {
+            // A reconnect may repeat an older snapshot with a newer push time.
+            // Leave no base for deltas. Rejected frames never extend the guard
+            // if the venue actually reset its sequence.
+            *book = ProBook::default();
+            return Ok(None);
+        }
+        if let Some((source_ms, idle)) = publication {
+            let Some(snapshot) = pro_book_snapshot(book, multiplier, source_ms, received_ms) else {
+                self.withdraw(pair, book.sequence, seen);
+                anyhow::bail!("KuCoin Pro L2 produced an invalid/crossed book for {pair}");
+            };
+            if publish_depth_book(self.books, self.prices, pair, snapshot) {
+                self.record(pair, ProProgress {
+                    sequence: book.sequence, seen, published: Some((source_ms, received_ms)),
+                });
+                self.signal.notify_one();
+                return Ok(Some(idle));
+            }
+        }
+        self.withdraw(pair, book.sequence, seen);
+        Ok(None)
+    }
+
+    fn withdraw(&mut self, pair: &str, sequence: i64, seen: Instant) {
+        let previous = self.progress.get(pair).copied();
+        // A replayed base must preserve the identity of a still-cached
+        // generation with that same sequence.
+        if previous.is_some_and(|last| last.sequence == sequence) {
+            return;
+        }
+        // A late but contiguous mutation may already have removed the cached
+        // best price. Keep the private base and the public ordering watermark,
+        // but withdraw the exact old generation from entry and exit pricing.
+        if let Some(last) = previous.filter(|last| last.sequence < sequence) {
+            if let Some(mut current) = self.books.get_mut(&format!("kucoin:{pair}")) {
+                if current.kucoin_pro && current.kucoin_pro_sequence == last.sequence
+                    && Some((current.updated_ms, current.received_ms)) == last.published
+                {
+                    current.received_ms = 0;
+                    current.bids.clear();
+                    current.asks.clear();
+                    drop(current);
+                    PRO_DEPTH_WITHDRAWALS.fetch_add(1, AtomicOrdering::Relaxed);
+                    self.signal.notify_one();
+                }
+            }
+        }
+        self.record(pair, ProProgress { sequence, seen, published: None });
+    }
+
+    fn record(&mut self, pair: &str, progress: ProProgress) {
+        if let Some(last) = self.progress.get_mut(pair) {
+            *last = progress;
+        } else {
+            self.progress.insert(pair.to_owned(), progress);
+        }
+    }
+}
+
 async fn connect_kucoin_pro_public() -> Result<
     tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -865,9 +975,7 @@ async fn connect_kucoin_pro_public() -> Result<
 }
 
 async fn run_pro_depth(
-    price_map: &PriceMap,
-    signal: &UpdateSignal,
-    l2_books: &L2OrderbookMap,
+    publications: &mut ProPublications<'_>,
     l2_wanted: &std::sync::Arc<dashmap::DashSet<String>>,
     normalized_symbols: &HashMap<String, (String, f64)>,
     raw_symbols: &HashMap<String, (String, f64)>,
@@ -999,18 +1107,12 @@ async fn run_pro_depth(
                         .ok_or_else(|| anyhow!("unknown KuCoin Pro L2 symbol {raw}"))?;
                     let now_ms = crate::engine::utils::now_ms();
                     let book = books.entry(raw.to_string()).or_default();
-                    let Some((source_ms, snapshot_had_old_matching_time)) =
-                        advance_pro_book(book, &value, now_ms)?
+                    let Some(snapshot_had_old_matching_time) =
+                        publications.advance(normalized, multiplier, book, &value, now_ms, last_received)?
                     else {
                         continue;
                     };
                     let is_snapshot = value["t"].as_str() == Some("snapshot");
-                    let Some(snapshot) = pro_book_snapshot(book, multiplier, source_ms, now_ms) else {
-                        anyhow::bail!("KuCoin Pro L2 produced an invalid/crossed book for {raw}");
-                    };
-                    if !publish_depth_book(l2_books, price_map, normalized, snapshot) {
-                        continue;
-                    }
                     if is_snapshot {
                         PRO_DEPTH_SNAPSHOTS_ACCEPTED.fetch_add(1, AtomicOrdering::Relaxed);
                         if snapshot_had_old_matching_time {
@@ -1026,7 +1128,6 @@ async fn run_pro_depth(
                                 .fetch_max(latency_ms, AtomicOrdering::Relaxed);
                         }
                     }
-                    signal.notify_one();
                 }
                 Some(Ok(Message::Ping(payload))) => writer.send(Message::Pong(payload)).await?,
                 Some(Ok(Message::Close(frame))) => anyhow::bail!("KuCoin Pro L2 closed: {frame:?}"),
@@ -2142,6 +2243,162 @@ mod tests {
     }
 
     #[test]
+    fn late_applied_delta_withdraws_the_old_quote_until_a_fresh_update() {
+        let pair = "WITHDRAWUSDT";
+        let prices = PriceMap::default();
+        let signal = UpdateSignal::default();
+        let ctx = EngineContext::default();
+        let mut publications = ProPublications::new(&prices, &signal, &ctx.l2_books);
+        let mut book = ProBook::default();
+        let now = Instant::now();
+        let snapshot = base_frame(10, 9_900);
+        assert_eq!(publications.advance(pair, 1.0, &mut book, &snapshot, 9_950, now).unwrap(), Some(true));
+        publications.advance("PEERUSDT", 1.0, &mut ProBook::default(), &snapshot, 9_950, now).unwrap();
+        let key = "kucoin:WITHDRAWUSDT";
+        let peer = "binance:WITHDRAWUSDT";
+        ctx.l2_books.insert(peer.into(), L2Snapshot {
+            bids: vec![(99.0, 5.0)], asks: vec![(100.0, 5.0)],
+            updated_ms: 9_900, received_ms: 9_950, ..Default::default()
+        });
+        let can_price = || crate::engine::scanner::entry_books(&ctx, key, peer, true, 1.0, 10_010).is_some();
+        for ignored in [
+            remove_bid(10, 9_990, 9_010), // duplicate
+            remove_bid(11, 10_001, 10_000), // future push
+            remove_bid(11, 9_990, 10_001), // future matching time
+        ] {
+            assert_eq!(publications.advance(pair, 1.0, &mut book, &ignored, 10_000, now).unwrap(), None);
+            assert_eq!(book.sequence, 10);
+            assert!(can_price());
+        }
+
+        let late = remove_bid(11, 9_990, 9_010);
+        assert_eq!(publications.advance(pair, 1.0, &mut book, &late, 10_000, now).unwrap(), None);
+        assert_eq!(book.sequence, 11);
+        assert!(!can_price());
+        assert!(!pro_depth_is_fresh(&ctx.l2_books, pair, 10_000));
+        assert!(pro_depth_is_fresh(&ctx.l2_books, "PEERUSDT", 10_000));
+        {
+            let withdrawn = ctx.l2_books.get(key).unwrap();
+            assert!(withdrawn.bids.is_empty() && withdrawn.asks.is_empty());
+            assert_eq!((withdrawn.updated_ms, withdrawn.received_ms), (9_900, 0));
+        }
+        let old_reply = pro_book_snapshot(&book, 1.0, 9_899, 10_000).unwrap();
+        assert!(!publish_depth_book(&ctx.l2_books, &prices, pair, L2Snapshot {
+            kucoin_pro: false, kucoin_pro_sequence: 0, ..old_reply
+        }));
+        let mut fresh = remove_bid(12, 10_001, 10_000);
+        fresh["d"]["b"] = json!([]);
+        fresh["d"]["a"] = json!([["101", "5"]]);
+        assert_eq!(publications.advance(pair, 1.0, &mut book, &fresh, 10_010, now).unwrap(), Some(false));
+        assert!(can_price());
+        assert_eq!(ctx.l2_books.get(key).unwrap().bids, vec![(99.0, 2.0)]);
+    }
+
+    fn base_frame(sequence: i64, push_ms: i64) -> Value {
+        json!({"t":"snapshot", "P":push_ms * 1_000_000, "d":{
+            "O":sequence, "C":sequence, "M":9_000_000_000i64,
+            "b":[["100","1"],["99","2"]], "a":[["101","4"]]
+        }})
+    }
+
+    fn remove_bid(sequence: i64, push_ms: i64, matched_ms: i64) -> Value {
+        json!({"t":"delta", "P":push_ms * 1_000_000, "d":{
+            "O":sequence, "C":sequence, "M":matched_ms * 1_000_000,
+            "b":[["100","0"]], "a":[]
+        }})
+    }
+
+    #[test]
+    fn late_pro_mutation_preserves_a_replacement_from_any_source() {
+        let pair = "REPLACEMENTUSDT";
+        let now = Instant::now();
+        for sequence in [0, 10, 12] {
+            let prices = PriceMap::default();
+            let signal = UpdateSignal::default();
+            let books = L2OrderbookMap::default();
+            let mut publications = ProPublications::new(&prices, &signal, &books);
+            let mut book = ProBook::default();
+            publications.advance(pair, 1.0, &mut book, &base_frame(10, 9_900), 9_950, now).unwrap();
+            // Sequence zero covers REST and Classic. A new Pro snapshot may
+            // also confirm the same sequence with a later publication time.
+            let mut replacement = pro_book_snapshot(&book, 1.0, 9_960, 9_980).unwrap();
+            replacement.kucoin_pro = sequence != 0;
+            replacement.kucoin_pro_sequence = sequence;
+            assert!(publish_depth_book(&books, &prices, pair, replacement));
+            let late = remove_bid(11, 9_990, 9_010);
+            assert_eq!(publications.advance(pair, 1.0, &mut book, &late, 10_000, now).unwrap(), None);
+            let current = books.get("kucoin:REPLACEMENTUSDT").unwrap();
+            assert_eq!(current.received_ms, 9_980);
+            assert_eq!(current.bids[0].0, 100.0);
+            assert_eq!(current.kucoin_pro_sequence, sequence);
+        }
+    }
+
+    #[test]
+    fn confirmed_pro_gap_withdraws_only_the_affected_generation_before_reconnect() {
+        let pair = "GAPUSDT";
+        let prices = PriceMap::default();
+        let signal = UpdateSignal::default();
+        let books = L2OrderbookMap::default();
+        let mut publications = ProPublications::new(&prices, &signal, &books);
+        let mut book = ProBook::default();
+        let now = Instant::now();
+        let base = base_frame(10, 9_900);
+        publications.advance(pair, 1.0, &mut book, &base, 9_950, now).unwrap();
+        publications.advance("OTHERUSDT", 1.0, &mut ProBook::default(), &base, 9_950, now).unwrap();
+        let gap = remove_bid(12, 9_990, 9_980);
+        let mut malformed = gap.clone();
+        malformed["d"]["C"] = json!(11);
+        assert!(publications.advance(pair, 1.0, &mut book, &malformed, 10_000, now).is_err());
+        assert!(pro_depth_is_fresh(&books, pair, 10_000));
+        assert!(publications.advance(pair, 1.0, &mut book, &gap, 10_000, now).is_err());
+        assert!(!pro_depth_is_fresh(&books, pair, 10_000));
+        assert!(pro_depth_is_fresh(&books, "OTHERUSDT", 10_000));
+        let mut next = ProBook::default();
+        assert_eq!(publications.advance(pair, 1.0, &mut next, &base_frame(11, 10_010), 10_020, now).unwrap(), None);
+        assert_eq!(publications.advance(pair, 1.0, &mut next, &base_frame(12, 10_030), 10_040, now).unwrap(), Some(true));
+        assert!(pro_depth_is_fresh(&books, pair, 10_040));
+    }
+
+    #[test]
+    fn reconnect_cannot_replay_a_withdrawn_sequence_or_permanently_block_a_reset() {
+        let pair = "RESTARTUSDT";
+        let prices = PriceMap::default();
+        let signal = UpdateSignal::default();
+        let books = L2OrderbookMap::default();
+        let mut publications = ProPublications::new(&prices, &signal, &books);
+        let mut book = ProBook::default();
+        let start = Instant::now();
+        publications.advance(pair, 1.0, &mut book, &base_frame(10, 9_900), 9_950, start).unwrap();
+        publications.advance(pair, 1.0, &mut book, &remove_bid(11, 9_990, 9_010), 10_000, start).unwrap();
+        let mut reconnect = ProBook::default();
+        for delay in [100, 750] {
+            let seen = start + Duration::from_millis(delay);
+            let received = 10_000 + delay as i64;
+            let replay = base_frame(10, received - 1);
+            assert_eq!(publications.advance(pair, 1.0, &mut reconnect, &replay, received, seen).unwrap(), None);
+            assert_eq!(reconnect.sequence, 0);
+            assert!(!pro_depth_is_fresh(&books, pair, received));
+        }
+        // A rejected snapshot leaves the subscription pending. Even a silent
+        // channel is still eligible for the normal bounded recovery.
+        let raw = "RESTARTUSDTM";
+        let wanted = HashSet::from([raw.to_owned()]);
+        let started = HashMap::from([(raw.to_owned(), start)]);
+        let pending = HashMap::from([(raw.to_owned(), reconnect)]);
+        let recovery = ProDepthRecovery::default();
+        assert_eq!(recovery.plan(&wanted, &started, &pending, start), (1, None));
+        assert_eq!(
+            recovery.plan(&wanted, &started, &pending, start + PRO_DEPTH_BASE_TIMEOUT),
+            (1, Some(raw)),
+        );
+        let mut reconnect = ProBook::default();
+        let seen = start + Duration::from_millis(751);
+        assert_eq!(publications.advance(pair, 1.0, &mut reconnect, &base_frame(1, 10_750), 10_751, seen).unwrap(), Some(true));
+        assert!(pro_depth_is_fresh(&books, pair, 10_751));
+    }
+
+    #[test]
     fn pro_incremental_book_rejects_sequence_gaps_and_crosses() {
         let mut book = ProBook::default();
         apply_pro_book_message(
@@ -2479,9 +2736,10 @@ mod tests {
             "XBTUSDTM".to_string(),
             ("BTCUSDT".to_string(), 0.001),
         )]);
+        let mut publications = ProPublications::new(&prices, &signal, &books);
         let result = tokio::time::timeout(
             Duration::from_secs(8),
-            run_pro_depth(&prices, &signal, &books, &wanted, &normalized, &raw),
+            run_pro_depth(&mut publications, &wanted, &normalized, &raw),
         )
         .await;
         if let Ok(Err(error)) = result {
