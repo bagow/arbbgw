@@ -948,10 +948,20 @@ def confirmed_entry(rows, confirmation_ms, max_observation_gap_ms=250, *, requir
 def scanner_confirmations(rows, confirmation_ms, max_observation_gap_ms=250, *, require_convergence=False):
     """Model the non-blocking production confirmation state machine.
 
-    Require one eligible quantity throughout the window, monotone clocks
+    Require one eligible quantity, unchanged fee rates, monotone clocks
     with updates from both venues and a non-widening spread at confirmation.
     Only the experimental variants additionally require a cheaper unwind.
     """
+    def ordered(row, a, b):
+        # Scanner keys are directional. A and B may swap across scans.
+        return (a, b) if row.get("is_a_higher", True) else (b, a)
+
+    def fees(row):
+        return ordered(row, row.get("fee_a"), row.get("fee_b"))
+
+    def clocks(row):
+        return ordered(row, row["book_a_updated_ms"], row["book_b_updated_ms"])
+
     minimum_gap = None
     initial = None
     previous = None
@@ -982,9 +992,9 @@ def scanner_confirmations(rows, confirmation_ms, max_observation_gap_ms=250, *, 
             and (
                 not 0 <= observed["recorded_ms"] - previous["recorded_ms"] <= max_observation_gap_ms
                 or observed["quantity"] != previous["quantity"]
+                or fees(observed) != fees(previous)
                 or observed.get("reset_at_ms") != previous.get("reset_at_ms")
-                or observed["book_a_updated_ms"] < previous["book_a_updated_ms"]
-                or observed["book_b_updated_ms"] < previous["book_b_updated_ms"]
+                or any(cur < prev for cur, prev in zip(clocks(observed), clocks(previous)))
             )
         )
         confirmation_due = (
@@ -1011,8 +1021,7 @@ def scanner_confirmations(rows, confirmation_ms, max_observation_gap_ms=250, *, 
         estimated = estimated or bool(observed.get("estimated_metadata"))
         if (
             confirmation_due
-            and observed["book_a_updated_ms"] > initial["book_a_updated_ms"]
-            and observed["book_b_updated_ms"] > initial["book_b_updated_ms"]
+            and all(cur > start for cur, start in zip(clocks(observed), clocks(initial)))
         ):
             # Rust consumes the confirmation before managed entry checks
             # the rounded limits. A rejected signal also needs a new window.

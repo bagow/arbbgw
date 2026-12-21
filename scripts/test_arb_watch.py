@@ -540,6 +540,18 @@ class MonitorTests(unittest.TestCase):
             a.sample(row, self.profile)
         return a
 
+    def test_new_fee_at_confirmation_requires_a_fresh_market_window(self):
+        a = watch.Analysis()
+        for i, row in enumerate(self.samples[:6]):
+            row.update(capture_reason="discovery", fee_a=0.0005 if i < 5 else 0.00049)
+            a.sample(row, self.profile)
+        self.assertFalse(a.forward.open)
+        for delta in (100, 200, 300, 400, 500):
+            a.sample(self.next_books(self.samples[5], delta), self.profile)
+        trade = a.forward.open["ema_next", "TESTUSDT"]
+        self.assertEqual(trade["entry"]["recorded_ms"], self.samples[5]["recorded_ms"] + 500)
+        self.assertEqual(trade["entry"]["fee_a"], 0.00049)
+
     def test_unchanged_book_clocks_cannot_produce_a_fill_or_a_win(self):
         for clock in ("updated_ms", "received_ms"):
             with self.subTest(clock=clock):

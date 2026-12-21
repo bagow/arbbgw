@@ -204,6 +204,27 @@ class ReplayOpportunityTests(unittest.TestCase):
                     sample(1700, 30)]
             self.assertIsNone(replay.confirmed_entry(rows, 500))
 
+    def test_confirmation_tracks_fees_and_clocks_by_sell_and_buy_venue(self):
+        def sample(t, short_a=True, sell=0.0005, buy=0.0006, sell_ms=None):
+            sell_ms = sell_ms if sell_ms is not None else t - 10
+            buy_ms = t - 75
+            return dict(recorded_ms=t, quantity=3, gross_pct=1.5, is_a_higher=short_a,
+                        fee_a=sell if short_a else buy, fee_b=buy if short_a else sell,
+                        book_a_updated_ms=sell_ms if short_a else buy_ms,
+                        book_b_updated_ms=buy_ms if short_a else sell_ms)
+
+        start = [sample(1000), sample(1250)]
+        for change in (dict(sell=0.00049), dict(buy=0.00059),
+                       dict(sell=0.0006, buy=0.0005)):
+            shifted = [sample(t, False, **change) for t in (1500, 1750, 2000)]
+            self.assertIsNone(replay.confirmed_entry(start + shifted[:2], 500))
+            self.assertEqual(replay.confirmed_entry(start + shifted, 500), shifted[2])
+        # A/B swap alone cannot throw away a valid window, or hide a
+        # regression of the seller's book behind the buyer's older clock.
+        self.assertEqual(replay.confirmed_entry(start + [sample(1500, False)], 500),
+                         sample(1500, False))
+        self.assertIsNone(replay.confirmed_entry(start + [sample(1500, False, sell_ms=1220)], 500))
+
     def test_require_executable_unwind_improvement_without_late_rebound(self):
         def run(gaps, **change):
             rows = [dict(recorded_ms=i*100, gross_pct=2.0, book_a_updated_ms=i*100,

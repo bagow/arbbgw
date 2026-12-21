@@ -775,7 +775,7 @@ fn binance_candidate_depth_purpose(
     }
 }
 
-/// Use the same candidate order for depth requests and private preflight.
+/// Select the same candidates and priority tiers for depth and private preflight.
 /// Recurring refreshes must not starve a route with a complete L1 budget.
 fn prioritize_candidate_preflight(
     candidates: &mut Vec<(&shared::SpreadRow, &settings::TradingSettings, u8)>,
@@ -934,10 +934,17 @@ fn ema_warm_priority(
     }
 }
 
-/// One shared request interval per venue makes order matter even below
-/// the slot limit. Break ties only after the subscription set is fixed.
+#[derive(Clone, Copy)]
+enum PreflightQueue {
+    PublicBooks,
+    Full,
+}
+
+/// Break ties after the subscription set is fixed. Full preparation shares
+/// a one-second interval across all pairs, longer than the confirmation window.
 fn rank_ema_preflight_ties(
     candidates: &mut [(&shared::SpreadRow, &settings::TradingSettings, u8)],
+    queue: PreflightQueue,
     active_profiles: usize,
     ctx: &state::EngineContext,
     ts: &settings::TechnicalSettings,
@@ -962,7 +969,17 @@ fn rank_ema_preflight_ties(
         peers.sort_by_cached_key(|(row, profile, _)| {
             let Some(grids) = prewarm_grids(row, ctx, now) else { return false };
             let Some(qty) = prewarm_quantity(row, profile, &grids, ts, now) else { return false };
-            let fee = |venue| engine::utils::get_exchange_fee(venue, &row.pair, ts.default_fee_rate, ctx);
+            let fee = |venue: &str| match queue {
+                PreflightQueue::PublicBooks => {
+                    engine::utils::get_exchange_fee(venue, &row.pair, ts.default_fee_rate, ctx)
+                }
+                // Only delay a private check if the tick cost already exceeds
+                // the buffer even with no charge on any unconfirmed venue.
+                // These lower bounds are never used to qualify an entry.
+                PreflightQueue::Full => {
+                    engine::utils::cached_taker_fee(venue, &row.pair, ctx, now).unwrap_or(0.0)
+                }
+            };
             ema_warm_priority(
                 profile, engine::scanner_common::direction_starts_at(&row.direction, &row.exchange_a),
                 qty, ts.vol_tolerance_pct, [grids[0].2, grids[1].2],
@@ -1839,15 +1856,25 @@ async fn main() -> Result<()> {
                             wanted.insert(format!("{}:{}", row.exchange_b, row.pair));
                         }
                         let active_profiles = real_profiles.iter().filter(|p| p.is_active).take(2).count();
-                        // Public refreshes can use estimated fees, but keep the
-                        // original queue for authenticated checks and fee renewal.
+                        // Keep the original queue for fee renewal. Public depth
+                        // and full preparation use separate cost assumptions.
                         let mut books = std::borrow::Cow::Borrowed(preflights.as_slice());
+                        let mut full = std::borrow::Cow::Borrowed(preflights.as_slice());
                         if active_profiles == 1 && preflights.len() > 1 {
                             rank_ema_preflight_ties(
-                                books.to_mut(), active_profiles, &t_e_ctx, &ts, now_ms as i64,
+                                books.to_mut(), PreflightQueue::PublicBooks, active_profiles,
+                                &t_e_ctx, &ts, now_ms as i64,
                             );
                             if !std::ptr::eq(books[0].0, preflights[0].0) {
                                 *t_e_ctx.scanner_status.entry("candidate_preflight_tick_reorders_total".into())
+                                    .or_insert(0) += 1;
+                            }
+                            rank_ema_preflight_ties(
+                                full.to_mut(), PreflightQueue::Full, active_profiles,
+                                &t_e_ctx, &ts, now_ms as i64,
+                            );
+                            if !std::ptr::eq(full[0].0, preflights[0].0) {
+                                *t_e_ctx.scanner_status.entry("candidate_full_tick_reorders_total".into())
                                     .or_insert(0) += 1;
                             }
                         }
@@ -1890,7 +1917,12 @@ async fn main() -> Result<()> {
                         }
                         use engine::managed::CandidateTask;
                         let schedule = |task| {
-                            preflights.iter().any(|&(row, profile, _)| {
+                            let queue = if task == CandidateTask::Full {
+                                full.as_ref()
+                            } else {
+                                preflights.as_slice()
+                            };
+                            queue.iter().any(|&(row, profile, _)| {
                                 engine::managed::prewarm_candidate(
                                     &row.exchange_a, &row.exchange_b, &row.pair,
                                     profile.leverage as f64, profile.max_holding_time_ms,
@@ -4366,7 +4398,7 @@ mod diagnostic_l2_tests {
         market(&ctr.pair, 100.0, 0.000001);
         let rank = |tiers: [u8; 2], profiles| {
             let mut queue = [(&slx, &p, tiers[0]), (&ctr, &p, tiers[1])];
-            rank_ema_preflight_ties(&mut queue, profiles, &ctx, &ts, now);
+            rank_ema_preflight_ties(&mut queue, PreflightQueue::PublicBooks, profiles, &ctx, &ts, now);
             queue.map(|(row, _, tier)| (row.pair.as_str(), tier))
         };
         for tier in [1, 2] {
@@ -4378,12 +4410,34 @@ mod diagnostic_l2_tests {
         }
         let watch = shared::SpreadRow { spread: 0.50, ..ctr.clone() };
         let mut mixed = [(&slx, &p, 1), (&watch, &p, 1)];
-        rank_ema_preflight_ties(&mut mixed, 1, &ctx, &ts, now);
+        rank_ema_preflight_ties(&mut mixed, PreflightQueue::PublicBooks, 1, &ctx, &ts, now);
         assert_eq!(mixed[0].0.pair, slx.pair);
+        let full = |other: &shared::SpreadRow, tiers: [u8; 2], profiles| {
+            let mut queue = [(&slx, &p, tiers[0]), (other, &p, tiers[1])];
+            rank_ema_preflight_ties(&mut queue, PreflightQueue::Full, profiles, &ctx, &ts, now);
+            std::ptr::eq(queue[0].0, other)
+        };
+        // The public fallback would put SLX last. It is not evidence that
+        // the account pays either rate. Expired rates are also unknown.
+        assert!(!full(&ctr, [2; 2], 1));
+        ctx.fee_rates.insert("binance:SLXUSDT".into(), 0.0005);
+        ctx.fee_updated_ms.insert("binance:SLXUSDT".into(), now);
+        ctx.fee_rates.insert("kucoin:SLXUSDT".into(), 0.0006);
+        ctx.fee_updated_ms.insert("kucoin:SLXUSDT".into(), now - engine::utils::FEE_TTL_MS - 1);
+        assert!(!full(&ctr, [2; 2], 1));
+        ctx.fee_updated_ms.insert("kucoin:SLXUSDT".into(), now);
+        for tier in [1, 2] {
+            assert!(full(&ctr, [tier; 2], 1));
+            assert!(!full(&ctr, [tier; 2], 2));
+            assert!(!full(&watch, [tier; 2], 1));
+        }
+        assert!(!full(&ctr, [2, 1], 1));
+        assert!(!full(&ctr, [3, 3], 1));
         // A new commission can remove the cost disadvantage immediately.
         ctx.fee_rates.insert("kucoin:SLXUSDT".into(), 0.0005);
         ctx.fee_updated_ms.insert("kucoin:SLXUSDT".into(), now);
         assert_eq!(rank([2; 2], 1), [("SLXUSDT", 2), ("CTRUSDT", 2)]);
+        assert!(!full(&ctr, [2; 2], 1));
     }
 
     #[test]
