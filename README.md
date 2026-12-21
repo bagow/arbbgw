@@ -154,6 +154,10 @@ Trade states are `ENTRY → OPEN → CLOSING → CLOSED`; `RECONCILING` means an
 
 Net PnL is actual price PnL minus actual fees and funding. `VERIFIED` means evidence was reconciled; pending or legacy rows must not be reported as exact results. Wallet-balance changes are not trading PnL.
 
+Account freshness runs from request start. Balance and position reads run together. A lower margin, invalid or low balance, or newly occupied symbol can block entry while the other endpoint is pending. Additional margin and position clearance wait for both replies. The separate position monitor can veto an entry if it reports exposure during or after the account read. Its empty response cannot authorize an entry. Open-order checks also age from request start, with the same five-second retry interval in either venue order.
+
+Before committing an entry the engine rechecks both accounts locally. Each venue needs enough margin for the largest of the prepared notional, final VWAP notional and IOC limit notional on that leg. This includes a higher sell price even when the spread narrows. A failed account, position or margin check rolls back both intents and records `rejected_commit_account`, `rejected_commit_position` or `rejected_commit_margin`. No extra exchange calls run during reservation.
+
 The position monitor records both request and receipt times. Before the first reduce-only exit on a leg, an empty response to a request that began before the confirmed entry can arrive after the ten-second grace period. In that case the journal's confirmed remaining quantity still governs the exit. A later request showing zero, an explicit opposite position, a smaller observed balance or an earlier exit attempt on that leg retains the existing account limits.
 
 The scanner and the final pre-commit check price the displayed depth of each entry side separately. Each side must cover the configured reserve in USDT and the corresponding number of coins at its own entry VWAP.

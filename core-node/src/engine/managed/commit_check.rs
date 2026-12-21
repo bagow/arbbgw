@@ -10,6 +10,7 @@ use shared::{TradeSignal, TradingSettings};
 use std::time::{Duration, Instant};
 
 pub(super) struct Prepared {
+    pub margin_multiplier: f64,
     pub scan_started: Instant,
     pub size_rules: EntrySizeRules,
     pub fees: (f64, f64),
@@ -25,6 +26,7 @@ pub(super) fn validate(
     s: &TradeSignal,
     profile: &TradingSettings,
     Prepared {
+        margin_multiplier,
         scan_started,
         size_rules,
         fees,
@@ -69,7 +71,10 @@ pub(super) fn validate(
     }
     let checked = check_books(ctx, s, profile, size_rules, fees, spread, capture_rates, utils::now_ms())?;
     let detail = serde_json::to_string(&checked).map_err(|_| "rejected_commit_evidence")?;
-    if ctx.entries_halted() {
+    // Both account snapshots and the open-order checks may have changed
+    // during the two SQLite waits or while pricing the last pair of books.
+    check_account(ctx, s, checked.required_margin(s, profile.leverage as f64, margin_multiplier))?;
+    if ctx.entries_halted() || !entry_prepared(ctx, s, profile) {
         return Err("rejected_commit_preflight");
     }
     // Fresh quotes cannot restore continuity across a stalled reservation.
@@ -79,6 +84,28 @@ pub(super) fn validate(
     checked.check_book_age(utils::now_ms())?;
     check_confirmation_age(scan_started, Instant::now())?;
     Ok((checked.quote_ms, detail, checked.exposure(s)))
+}
+
+fn check_account(
+    ctx: &EngineContext,
+    s: &TradeSignal,
+    required: [f64; 2],
+) -> Result<(), &'static str> {
+    if !crate::engine::risk_manager::verify_trade_health(&s.exchange_a, &s.exchange_b, ctx) {
+        return Err("rejected_commit_account");
+    }
+    for (exchange, minimum) in [(&s.exchange_a, required[0]), (&s.exchange_b, required[1])] {
+        if !super::cached_pair_is_flat(ctx, exchange, &s.pair) {
+            return Err("rejected_commit_position");
+        }
+        if !minimum.is_finite() || minimum <= 0.0
+            || !ctx.margin_balances.get(exchange)
+                .is_some_and(|available| available.is_finite() && *available >= minimum)
+        {
+            return Err("rejected_commit_margin");
+        }
+    }
+    Ok(())
 }
 
 fn check_commit_tickers(
@@ -130,9 +157,20 @@ impl EntryCheck {
 
     // A sell limit is a floor. A better short VWAP can increase the
     // notional even when the spread has narrowed since preparation.
-    fn exposure(&self, s: &TradeSignal) -> f64 {
+    fn notionals(&self, s: &TradeSignal) -> [f64; 2] {
         let leg = |i: usize, qty: f64| self.vwap.prices[i].max(self.ioc.prices[i]) * qty;
-        leg(0, s.target_qty_a).max(leg(1, s.target_qty_b))
+        [leg(0, s.target_qty_a), leg(1, s.target_qty_b)]
+    }
+
+    fn exposure(&self, s: &TradeSignal) -> f64 {
+        let [a, b] = self.notionals(s);
+        a.max(b)
+    }
+
+    fn required_margin(&self, s: &TradeSignal, leverage: f64, multiplier: f64) -> [f64; 2] {
+        let [a, b] = self.notionals(s);
+        [a.max(s.actual_vol_a_usd), b.max(s.actual_vol_b_usd)]
+            .map(|usd| super::entry_margin(usd, leverage, multiplier))
     }
 }
 
@@ -328,6 +366,60 @@ mod tests {
             mult_b: 1.0,
         };
         (ctx, signal, profile)
+    }
+
+    #[test]
+    fn reservation_rechecks_both_accounts_after_pricing() {
+        use crate::engine::exchanges::traits::PositionInfo;
+        for short_a in [true, false] {
+            let (ctx, s, _) = fixture(short_a);
+            let now = utils::now_ms();
+            let check = || check_account(&ctx, &s, [2.0, 3.0]);
+            for (ex, margin) in [(&s.exchange_a, 2.0), (&s.exchange_b, 3.0)] {
+                ctx.balances_updated_ms.insert(ex.clone(), now);
+                ctx.positions_updated_ms.insert(ex.clone(), now);
+                ctx.margin_balances.insert(ex.clone(), margin);
+                ctx.positions.insert(ex.clone(), vec![]);
+            }
+            assert_eq!(check(), Ok(()));
+            for (ex, margin) in [(&s.exchange_a, 2.0), (&s.exchange_b, 3.0)] {
+                ctx.balances_updated_ms.remove(ex);
+                assert_eq!(check(), Err("rejected_commit_account"));
+                ctx.balances_updated_ms.insert(ex.clone(), now);
+                for bad in [margin - 0.001, f64::NAN, f64::INFINITY] {
+                    ctx.margin_balances.insert(ex.clone(), bad);
+                    assert_eq!(check(), Err("rejected_commit_margin"));
+                }
+                ctx.margin_balances.insert(ex.clone(), margin);
+                let position = PositionInfo {
+                    symbol: s.pair.clone(),
+                    size: 1.0,
+                    entry_price: 100.0,
+                    unrealized_pnl: 0.0,
+                    realized_pnl: 0.0,
+                    accumulated_fee: 0.0,
+                    accumulated_funding: 0.0,
+                };
+                let monitor = |requested_ms, received_ms, positions| {
+                    ctx.managed_positions.insert(ex.clone(), crate::state::PositionSnapshot {
+                        requested_ms, received_ms, positions,
+                    });
+                };
+                monitor(now - 20, now - 1, vec![position.clone()]);
+                assert_eq!(check(), Ok(()));
+                monitor(now - 20, now, vec![position.clone()]);
+                assert_eq!(check(), Err("rejected_commit_position"));
+                monitor(now, now, vec![position.clone()]);
+                assert_eq!(check(), Err("rejected_commit_position"));
+                ctx.positions.insert(ex.clone(), vec![position]);
+                monitor(now, now, vec![]);
+                assert_eq!(check(), Err("rejected_commit_position"));
+                ctx.positions.remove(ex);
+                assert_eq!(check(), Err("rejected_commit_position"));
+                ctx.positions.insert(ex.clone(), vec![]);
+                assert_eq!(check(), Ok(()));
+            }
+        }
     }
 
     fn tickers(signal: &TradeSignal) -> PriceMap {
@@ -696,6 +788,11 @@ mod tests {
         ).unwrap();
         assert!(improved.exposure(&s) > s.actual_vol_b_usd);
         assert!((improved.exposure(&s) - 6.90).abs() < 1e-12);
+        let [long, short] = improved.required_margin(&s, 2.0, 1.2);
+        let original = super::super::entry_margin(s.actual_vol_b_usd, 2.0, 1.2);
+        assert!(short > original);
+        assert!((short - (6.90 / 2.0 * 1.2 + 6.90 * 0.002)).abs() < 1e-12);
+        assert!(long >= super::super::entry_margin(s.actual_vol_a_usd, 2.0, 1.2));
         update(0.17002, 0.17251); // $6.9004 despite a narrower spread.
         assert_eq!(
             evaluate(&ctx, &s, &profile),

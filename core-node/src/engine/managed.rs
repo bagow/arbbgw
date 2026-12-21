@@ -515,9 +515,11 @@ fn open_orders_cache_key(exchange: &str, pair: &str) -> String {
 fn open_orders_are_clear(ctx: &EngineContext, exchange: &str, pair: &str, now: i64) -> bool {
     ctx.open_orders_clear_ms
         .get(&open_orders_cache_key(exchange, pair))
-        .is_some_and(|stamp| {
-            now >= *stamp && now - *stamp <= OPEN_ORDERS_CLEAR_TTL_MS
-        })
+        .is_some_and(|stamp| open_order_check_current(*stamp, now))
+}
+
+fn open_order_check_current(requested: i64, now: i64) -> bool {
+    requested > 0 && (0..=OPEN_ORDERS_CLEAR_TTL_MS).contains(&now.saturating_sub(requested))
 }
 
 async fn refresh_open_orders_clear(
@@ -528,21 +530,33 @@ async fn refresh_open_orders_clear(
     keys: &ExchangeKeys,
     ctx: &EngineContext,
 ) -> Result<(), String> {
+    let requested = now_ms();
+    let result = connector.symbol_has_no_open_orders(http, keys, pair).await;
+    record_open_order_check(ctx, exchange, pair, requested, now_ms(), result)
+}
+
+// One owner per pair. A slow reply cannot extend a clear verdict or leave
+// an older verdict behind on error.
+fn record_open_order_check(
+    ctx: &EngineContext,
+    exchange: &str,
+    pair: &str,
+    requested: i64,
+    received: i64,
+    result: Result<bool, String>,
+) -> Result<(), String> {
     let key = open_orders_cache_key(exchange, pair);
-    match connector.symbol_has_no_open_orders(http, keys, pair).await {
-        Ok(true) => {
-            ctx.open_orders_clear_ms.insert(key, now_ms());
-            Ok(())
+    let error = match result {
+        Ok(true) if open_order_check_current(requested, received) => {
+            ctx.open_orders_clear_ms.insert(key, requested);
+            return Ok(());
         }
-        Ok(false) => {
-            ctx.open_orders_clear_ms.remove(&key);
-            Err(format!("{exchange}:{pair} has an open order"))
-        }
-        Err(error) => {
-            ctx.open_orders_clear_ms.remove(&key);
-            Err(error)
-        }
-    }
+        Ok(true) => format!("{exchange}:{pair} open order check expired"),
+        Ok(false) => format!("{exchange}:{pair} has an open order"),
+        Err(error) => error,
+    };
+    ctx.open_orders_clear_ms.remove(&key);
+    Err(error)
 }
 
 fn candidate_is_prepared(
@@ -583,11 +597,27 @@ pub(super) fn entry_prepared(
 }
 
 fn cached_pair_is_flat(ctx: &EngineContext, exchange: &str, pair: &str) -> bool {
-    ctx.positions.get(exchange).is_some_and(|positions| {
-        positions
-            .iter()
-            .all(|position| !super::utils::symbols_match(&position.symbol, pair) || position.size.abs() <= 1e-12)
+    let flat = |positions: &[super::exchanges::traits::PositionInfo]| {
+        positions.iter().all(|position| {
+            !super::utils::symbols_match(&position.symbol, pair) || position.size.abs() <= 1e-12
+        })
+    };
+    let Some(requested) = ctx.positions_updated_ms.get(exchange).map(|t| *t) else {
+        return false;
+    };
+    if !ctx.positions.get(exchange).is_some_and(|p| flat(&p)) {
+        return false;
+    }
+    // A monitor response which overlaps or follows this account read can
+    // veto an entry. Only a strictly later account request supersedes it.
+    // The monitor can never replace a missing or non-flat account snapshot.
+    !ctx.managed_positions.get(exchange).is_some_and(|p| {
+        p.received_ms.max(p.requested_ms) >= requested && !flat(&p.positions)
     })
+}
+
+fn entry_margin(notional: f64, leverage: f64, multiplier: f64) -> f64 {
+    notional / leverage * multiplier.max(1.0) + notional * 0.002
 }
 
 fn order_ws_ready(exchange: &str) -> bool {
@@ -1085,7 +1115,14 @@ fn reserve_candidate<'a>(
 ) -> PrewarmDecision<'a> {
     // A fee probe and a full preflight share one pair lock. Keep their retry
     // clocks separate so a completed probe can be upgraded on a later tick.
-    let route = format!("{exchange_a}:{exchange_b}:{pair}:{leverage}:{fees_only}");
+    // Both calls cover both venues. Iteration order must not create
+    // a second retry slot for the same checks.
+    let (a, b) = if exchange_a <= exchange_b {
+        (exchange_a, exchange_b)
+    } else {
+        (exchange_b, exchange_a)
+    };
+    let route = format!("{a}:{b}:{pair}:{leverage}:{fees_only}");
     let mut state = lane.lock().unwrap_or_else(|e| e.into_inner());
     if state.inflight.contains(pair)
         || state.attempts.get(&route)
@@ -1799,9 +1836,7 @@ async fn enter(
         // the refreshed quote and its limit for the final margin reservation.
         s.actual_vol_a_usd = pa.max(limit_a) * s.target_qty_a;
         s.actual_vol_b_usd = pb.max(limit_b) * s.target_qty_b;
-        let required = |value: f64| {
-            value / (p.leverage as f64) * ts.margin_check_multiplier.max(1.0) + value * 0.002
-        };
+        let required = |value| entry_margin(value, p.leverage as f64, ts.margin_check_multiplier);
         if available_a < required(s.actual_vol_a_usd) || available_b < required(s.actual_vol_b_usd) {
             record_entry_decision(ctx, "rejected_live_margin");
             continue;
@@ -1857,6 +1892,7 @@ async fn enter(
         let check_ctx = Arc::clone(ctx);
         let check_prices = Arc::clone(prices);
         let prepared = commit_check::Prepared {
+            margin_multiplier: ts.margin_check_multiplier,
             scan_started,
             size_rules,
             fees: (fee_a, fee_b),
@@ -2985,6 +3021,37 @@ mod transport_tests {
         assert!(matches!(reserve(true, 16_000), Next));
         drop(full);
         assert!(matches!(reserve(true, 16_001), Start(_)));
+    }
+
+    #[test]
+    fn reversed_venues_share_the_preflight_retry_clock() {
+        use super::PrewarmDecision::{Next, Start};
+        let lane = Mutex::default();
+        let reserve = |a, b, now| reserve_candidate(&lane, a, b, "BTCUSDT", 2.0, false, now);
+        assert!(matches!(reserve("kucoin", "binance", 10_000), Start(_)));
+        assert!(matches!(reserve("binance", "kucoin", 14_999), Next));
+        assert!(matches!(reserve("binance", "kucoin", 15_000), Start(_)));
+    }
+
+    #[test]
+    fn open_order_verdict_ages_from_request_and_fails_closed() {
+        let ctx = EngineContext::default();
+        let record = |at, response| {
+            record_open_order_check(&ctx, "binance", "BTCUSDT", 10_000, at, response)
+        };
+        let clear = |at| open_orders_are_clear(&ctx, "binance", "BTCUSDT", at);
+        for (at, result) in [
+            (9_999, Ok(true)),
+            (15_001, Ok(true)),
+            (10_400, Ok(false)),
+            (10_400, Err("lookup failed".into())),
+        ] {
+            record(10_350, Ok(true)).unwrap();
+            assert!(clear(15_000));
+            assert!(!clear(15_001));
+            assert!(record(at, result).is_err());
+            assert!(!clear(10_400));
+        }
     }
 
     #[test]
