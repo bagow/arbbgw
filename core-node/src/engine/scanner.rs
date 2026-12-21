@@ -507,7 +507,7 @@ pub(super) fn priced_books(
 
 // Both exchange and receipt clocks already passed the upper bound on
 // future timestamps. At a later time only the oldest can expire first.
-fn observation_is_current(started: i64, observed: i64, oldest: i64) -> bool {
+pub(super) fn observation_is_current(started: i64, observed: i64, oldest: i64) -> bool {
     observed >= started && local_timestamp_is_fresh(observed, oldest, 750)
 }
 
@@ -522,7 +522,15 @@ fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
 ) -> Option<(EntryBooks, i64, i64, i64)> {
     priced_pair_from(
         read, [key_a, key_b], is_a_higher, quantity, now, reserve_usd, |_, _, _, _| (),
-    ).map(|(prices, _)| prices)
+    ).map(|pair| pair.prices)
+}
+
+// Receipt times and exit depth are in venue order, independently of
+// which exchange provides the short leg.
+pub(super) struct PricedPair<D> {
+    pub prices: (EntryBooks, i64, i64, i64),
+    pub received_ms: [i64; 2],
+    pub exit_depth: [D; 2],
 }
 
 // Only the commit path needs the extra depth calculation. Inspect the same
@@ -535,7 +543,7 @@ pub(super) fn priced_pair_from<B: std::ops::Deref<Target = crate::state::L2Snaps
     now: i64,
     reserve_usd: Option<f64>,
     inspect_exit: impl Fn(&[(f64, f64)], bool, f64, Option<super::book::DepthQuote>) -> D,
-) -> Option<((EntryBooks, i64, i64, i64), [D; 2])> {
+) -> Option<PricedPair<D>> {
     let generation = |book: &crate::state::L2Snapshot| {
         (book.updated_ms, book.received_ms, book.kucoin_pro, book.kucoin_pro_sequence, book.oldest_source_ms())
     };
@@ -585,7 +593,11 @@ pub(super) fn priced_pair_from<B: std::ops::Deref<Target = crate::state::L2Snaps
             sell, buy, update_a.min(update_b).min(time_a).min(time_b),
         );
         return (time_a.abs_diff(time_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64)
-            .then_some((prices, [depth_a, depth_b]));
+            .then_some(PricedPair {
+                prices,
+                received_ms: [time_a, time_b],
+                exit_depth: [depth_a, depth_b],
+            });
     }
     None
 }
@@ -2718,13 +2730,16 @@ mod l2_gate_tests {
             }
             books.get(key)
         };
-        let ((quotes, sell, buy, oldest), exits) = priced_pair_from(
+        let PricedPair {
+            prices: (quotes, sell, buy, oldest), received_ms, exit_depth: exits,
+        } = priced_pair_from(
             read, [a, b], true, 1.0, 10_000, Some(30.0), super::super::book::exit_depth,
         ).unwrap();
         let levels = serde_json::to_value(exits).unwrap();
         assert_eq!(levels[0]["best_price"], 100.0);
         assert_eq!(levels[1]["best_price"], 101.0);
         assert_eq!(oldest, 9_901);
+        assert_eq!(received_ms, [9_901, 9_903]);
         assert_eq!(reads_b, 2);
         assert_eq!((sell, buy), (9_901, 9_903));
         assert_eq!((quotes.entry_a.vwap, quotes.entry_b.vwap), (99.0, 102.0));

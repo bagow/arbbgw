@@ -74,6 +74,9 @@ pub(super) fn validate(
     }
     // Fresh quotes cannot restore continuity across a stalled reservation.
     // All candidates in this batch share the scan's original timestamp.
+    // A book near expiry can age out during pricing or serialization,
+    // even while the scan itself remains inside the dispatch deadline.
+    checked.check_book_age(utils::now_ms())?;
     check_confirmation_age(scan_started, Instant::now())?;
     Ok((checked.quote_ms, detail, checked.exposure(s)))
 }
@@ -105,6 +108,7 @@ fn check_confirmation_age(scan_started: Instant, now: Instant) -> Result<(), &'s
 struct EntryCheck {
     quote_ms: i64,
     updated_ms: [i64; 2],
+    received_ms: [i64; 2],
     fee_rates: [f64; 2],
     exit_depth: [Option<book::ExitDepth>; 2],
     structural_reserve_pct: f64,
@@ -113,6 +117,17 @@ struct EntryCheck {
 }
 
 impl EntryCheck {
+    fn check_book_age(&self, finished_ms: i64) -> Result<(), &'static str> {
+        // Use the two snapshots actually priced. A newer book in the
+        // cache cannot extend the validity of the earlier valuation.
+        let oldest = self.updated_ms[0].min(self.updated_ms[1])
+            .min(self.received_ms[0]).min(self.received_ms[1]);
+        if !scanner::observation_is_current(self.quote_ms, finished_ms, oldest) {
+            return Err("rejected_commit_books_expired");
+        }
+        Ok(())
+    }
+
     // A sell limit is a floor. A better short VWAP can increase the
     // notional even when the spread has narrowed since preparation.
     fn exposure(&self, s: &TradeSignal) -> f64 {
@@ -146,7 +161,9 @@ fn check_books(
 ) -> Result<EntryCheck, &'static str> {
     let reserve =
         scanner_common::required_depth_usd(profile.trade_volume, profile.min_depth_percent);
-    let ((books, sell_ms, buy_ms, _), exit_depth) = scanner::priced_pair_from(
+    let scanner::PricedPair {
+        prices: (books, sell_ms, buy_ms, _), received_ms, exit_depth,
+    } = scanner::priced_pair_from(
         |key| ctx.l2_books.get(key),
         [
             &utils::exchange_pair_key(&s.exchange_a, &s.pair),
@@ -219,6 +236,7 @@ fn check_books(
     Ok(EntryCheck {
         quote_ms: now,
         updated_ms: if s.is_a_higher { [sell_ms, buy_ms] } else { [buy_ms, sell_ms] },
+        received_ms,
         fee_rates: [fa, fb],
         exit_depth,
         structural_reserve_pct,
@@ -415,6 +433,38 @@ mod tests {
             signal.funding_capture.then_some((0.005, 0.0)),
             10_100,
         ).map(|_| ())
+    }
+
+    #[test]
+    fn commit_expires_the_exact_exchange_and_receipt_clocks_after_pricing() {
+        for short_a in [true, false] {
+            for by_receipt in [true, false] {
+                let (ctx, s, profile) = fixture(short_a);
+                let high = usize::from(!short_a);
+                // Both books qualify at 10_100. A 1 ms stall reaches
+                // the inclusive age limit, a 2 ms stall exceeds it.
+                if by_receipt {
+                    ctx.l2_books.get_mut("high:TEST").unwrap().received_ms = 9_351;
+                    ctx.l2_books.get_mut("low:TEST").unwrap().received_ms = 9_700;
+                } else {
+                    ctx.l2_books.get_mut("high:TEST").unwrap().transaction_ms = 9_351;
+                }
+                let check = check_books(
+                    &ctx, &s, &profile, SIZE_RULES, (0.0005, 0.0006), s.spread, None, 10_100,
+                ).unwrap();
+                let data = serde_json::to_value(&check).unwrap();
+                assert_eq!(data["received_ms"][high], if by_receipt { 9_351 } else { 10_000 });
+                assert_eq!(data["received_ms"][1 - high], if by_receipt { 9_700 } else { 10_000 });
+                assert_eq!(data["updated_ms"][high], if by_receipt { 10_000 } else { 9_351 });
+                assert_eq!(check.check_book_age(10_101), Ok(()));
+                let mut replacement = ctx.l2_books.get_mut("high:TEST").unwrap();
+                replacement.received_ms = 10_102;
+                replacement.transaction_ms = 10_102;
+                drop(replacement);
+                assert_eq!(check.check_book_age(10_102), Err("rejected_commit_books_expired"));
+                assert_eq!(check.check_book_age(10_099), Err("rejected_commit_books_expired"));
+            }
+        }
     }
 
     #[test]
