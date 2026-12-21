@@ -783,11 +783,11 @@ fn binance_candidate_depth_purpose(
 
 /// Select the same candidates and priority tiers for depth and private preflight.
 /// Recurring refreshes must not starve a route with a complete L1 budget.
-fn prioritize_candidate_preflight(
-    candidates: &mut Vec<(&shared::SpreadRow, &settings::TradingSettings, u8)>,
+fn prioritize_candidate_preflight<'a>(
+    candidates: &mut Vec<(&'a shared::SpreadRow, &settings::TradingSettings, u8)>,
     ctx: &state::EngineContext,
     ts: &settings::TechnicalSettings,
-) {
+) -> Vec<(&'a shared::SpreadRow, f64)> {
     use engine::scanner_common as risk;
     // Rank once per row, including a one-element queue. The original
     // public ranking is separate. Only this local queue has four tiers.
@@ -826,7 +826,8 @@ fn prioritize_candidate_preflight(
             += excess as u64;
         candidates.truncate(CANDIDATE_PREFLIGHT_LIMIT);
     }
-    for &(row, _, priority) in candidates.iter() {
+    let mut confirming = Vec::new();
+    for &(row, profile, priority) in candidates.iter() {
         if priority >= 2 {
             // Count observations, not entries. These are the books available
             // before a prewarm request, independently of shadow retention.
@@ -843,11 +844,21 @@ fn prioritize_candidate_preflight(
                 log_depth_wait(row, priority, check, ctx);
                 "candidate_full_l1_waiting_pro_total"
             } else {
+                // Reuse the same freshness and Pro checks. A pending observation
+                // can influence private preparation only within a full EMA tie.
+                if priority == 2 && candidates.len() > 1
+                    && row.spread > risk::FUNDING_CAPTURE_MAX_BASIS_PCT
+                {
+                    if let Some(qty) = engine::scanner::confirming_ema_quantity(row, profile, ts, ctx, now) {
+                        confirming.push((row, qty));
+                    }
+                }
                 "candidate_full_l1_fresh_books_total"
             };
             *ctx.scanner_status.entry(metric.to_owned()).or_insert(0) += 1;
         }
     }
+    confirming
 }
 
 fn both_books_requested(wanted: &std::collections::HashSet<String>, row: &shared::SpreadRow) -> bool {
@@ -942,16 +953,16 @@ fn ema_warm_priority(
 }
 
 #[derive(Clone, Copy)]
-enum PreflightQueue {
+enum PreflightQueue<'a> {
     PublicBooks,
-    Full,
+    Full(&'a [(&'a shared::SpreadRow, f64)]),
 }
 
 /// Break ties after the subscription set is fixed. Full preparation shares
 /// a one-second interval across all pairs, longer than the confirmation window.
 fn rank_ema_preflight_ties(
     candidates: &mut [(&shared::SpreadRow, &settings::TradingSettings, u8)],
-    queue: PreflightQueue,
+    queue: PreflightQueue<'_>,
     active_profiles: usize,
     ctx: &state::EngineContext,
     ts: &settings::TechnicalSettings,
@@ -965,17 +976,19 @@ fn rank_ema_preflight_ties(
     let ema_only = |row: &shared::SpreadRow| {
         row.spread > engine::scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT
     };
+    let first = candidates[0].0;
+    let mut first_tick_cost = false;
     for peers in candidates.chunk_by_mut(|(a, _, left), (b, _, right)| {
         left == right && matches!(*left, 1 | 2) && ema_only(a) && ema_only(b)
     }) {
         if peers.len() < 2 {
             continue;
         }
-        // Freeze each estimate once. The stable sort preserves the existing
-        // price order within both groups, including the fallback candidates.
-        peers.sort_by_cached_key(|(row, profile, _)| {
-            let Some(grids) = prewarm_grids(row, ctx, now) else { return false };
-            let Some(qty) = prewarm_quantity(row, profile, &grids, ts, now) else { return false };
+        // Freeze each estimate once. Preserve tick-cost precedence and the
+        // original order among peers with the same confirmation status.
+        peers.sort_by_cached_key(|(row, profile, tier)| {
+            let Some(grids) = prewarm_grids(row, ctx, now) else { return (false, true) };
+            let Some(qty) = prewarm_quantity(row, profile, &grids, ts, now) else { return (false, true) };
             let fee = |venue: &str| match queue {
                 PreflightQueue::PublicBooks => {
                     engine::utils::get_exchange_fee(venue, &row.pair, ts.default_fee_rate, ctx)
@@ -983,16 +996,25 @@ fn rank_ema_preflight_ties(
                 // Only delay a private check if the tick cost already exceeds
                 // the buffer even with no charge on any unconfirmed venue.
                 // These lower bounds are never used to qualify an entry.
-                PreflightQueue::Full => engine::managed::cached_entry_fee(
+                PreflightQueue::Full(_) => engine::managed::cached_entry_fee(
                     venue, &row.pair, ctx, now, profile.max_holding_time_ms,
                 ).unwrap_or(0.0),
             };
-            ema_warm_priority(
+            let tick_cost = ema_warm_priority(
                 profile, engine::scanner_common::direction_starts_at(&row.direction, &row.exchange_a),
                 qty, ts.vol_tolerance_pct, [grids[0].2, grids[1].2],
                 [fee(&row.exchange_a), fee(&row.exchange_b)],
-            ) == WarmPriority::TickCost
+            ) == WarmPriority::TickCost;
+            first_tick_cost |= tick_cost && std::ptr::eq(*row, first);
+            let confirming = matches!(queue, PreflightQueue::Full(active)
+                if !tick_cost && *tier == 2 && active.iter().any(|&(r, q)| std::ptr::eq(r, *row) && q == qty));
+            (tick_cost, !confirming)
         });
+    }
+    if matches!(queue, PreflightQueue::Full(_)) && !std::ptr::eq(first, candidates[0].0) {
+        let key = if first_tick_cost { "candidate_full_tick_reorders_total" }
+            else { "candidate_full_confirmation_reorders_total" };
+        *ctx.scanner_status.entry(key.into()).or_insert(0) += 1;
     }
 }
 
@@ -1860,7 +1882,7 @@ async fn main() -> Result<()> {
                             *t_e_ctx.scanner_status.entry("candidate_preflight_grid_tradifi_total".into())
                                 .or_insert(0) += tradifi_grids;
                         }
-                        prioritize_candidate_preflight(&mut preflights, &t_e_ctx, &ts);
+                        let confirming = prioritize_candidate_preflight(&mut preflights, &t_e_ctx, &ts);
                         for &(row, _, _) in &preflights {
                             wanted.insert(format!("{}:{}", row.exchange_a, row.pair));
                             wanted.insert(format!("{}:{}", row.exchange_b, row.pair));
@@ -1880,13 +1902,9 @@ async fn main() -> Result<()> {
                                     .or_insert(0) += 1;
                             }
                             rank_ema_preflight_ties(
-                                full.to_mut(), PreflightQueue::Full, active_profiles,
+                                full.to_mut(), PreflightQueue::Full(&confirming), active_profiles,
                                 &t_e_ctx, &ts, now_ms as i64,
                             );
-                            if !std::ptr::eq(full[0].0, preflights[0].0) {
-                                *t_e_ctx.scanner_status.entry("candidate_full_tick_reorders_total".into())
-                                    .or_insert(0) += 1;
-                            }
                         }
                         for &(row, _, priority) in books.iter() {
                             if !binance_depth_prewarm_scheduled
@@ -4446,6 +4464,69 @@ mod diagnostic_l2_tests {
     }
 
     #[test]
+    fn full_preflight_favors_the_observed_lot_only_among_equal_ema_candidates() {
+        let ctx = state::EngineContext::default();
+        let now = engine::utils::now_ms();
+        let ts = settings::TechnicalSettings {
+            vol_tolerance_pct: 15.0, default_fee_rate: 0.0005, binance_min_notional: 5.05,
+            ..Default::default()
+        };
+        let p = settings::TradingSettings {
+            trade_volume: 6.0, min_entry_spread: 1.0, min_structural_deviation: 0.35,
+            min_depth_percent: 500.0, hard_stop_percent: 0.4, slippage_percent: 0.05, ..profile()
+        };
+        let market = |pair: &str, bid: f64, size: f64, reserve: f64| {
+            for venue in ["kucoin", "binance"] {
+                let key = format!("{venue}:{pair}");
+                ctx.specifications.insert(key.clone(), engine::specification::Specification {
+                    fetched_ms: now, quantity_step: 1.0, price_tick: 0.0001,
+                    min_quantity: 1.0, max_quantity: 500.0, min_notional: 5.0,
+                });
+                ctx.multipliers.insert(key.clone(), 1.0);
+                ctx.tick_sizes.insert(key, 0.0001);
+            }
+            shared::SpreadRow {
+                pair: pair.into(), direction: "binance>kucoin".into(),
+                bid_a: 0.5219, ask_a: 0.522, bid_b: bid, ask_b: bid + 0.0001,
+                price_a: 0.522, price_b: bid, ask_size_a_usd: 0.522 * 100.0,
+                bid_size_b_usd: bid * size, source_ms_a: now, source_ms_b: now,
+                spread: (bid - 0.522) / 0.522 * 100.0,
+                structural_spread: reserve, structural_min: 0.15, structural_max: 3.0,
+                structural_verified: true, has_structural_spread: true, ..unstable_row()
+            }
+        };
+        // Both pass L1. Only READY was priced successfully in the preceding
+        // scan. THIN can win on first price while losing its edge at 11 units.
+        let thin = market("THINUSDT", 0.535, 2.0, 1.83);
+        let ready = market("READYUSDT", 0.533, 100.0, 0.90);
+        for row in [&thin, &ready] {
+            let grids = prewarm_grids(row, &ctx, now).unwrap();
+            assert_eq!(prewarm_quantity(row, &p, &grids, &ts, now), Some(11.0));
+        }
+        let mut initial = vec![(&thin, &p, 1), (&ready, &p, 1)];
+        assert!(prioritize_candidate_preflight(&mut initial, &ctx, &ts).is_empty());
+        assert_eq!((initial[0].2, initial[1].2), (2, 2));
+        let active = [(&ready, 11.0)];
+        let full = PreflightQueue::Full(&active);
+        let promoted = |task: PreflightQueue<'_>, profiles, tiers: [u8; 2]| {
+            let mut queue = [(&thin, &p, tiers[0]), (&ready, &p, tiers[1])];
+            rank_ema_preflight_ties(&mut queue, task, profiles, &ctx, &ts, now);
+            std::ptr::eq(queue[0].0, &ready)
+        };
+        assert!(!promoted(PreflightQueue::PublicBooks, 1, [2, 2]));
+        assert!(!promoted(PreflightQueue::Full(&[]), 1, [2, 2]));
+        assert!(!promoted(PreflightQueue::Full(&[(&ready, 12.0)]), 1, [2, 2]));
+        assert!(!promoted(PreflightQueue::Full(&[(&ready, 11.0), (&thin, 11.0)]), 1, [2, 2]));
+        assert!(!promoted(full, 2, [2, 2]));
+        for tiers in [[1, 1], [3, 3], [3, 2], [2, 1]] {
+            assert!(!promoted(full, 1, tiers));
+        }
+        assert!(promoted(full, 1, [2, 2]));
+        assert_eq!(*ctx.scanner_status.get("candidate_full_confirmation_reorders_total").unwrap(), 1);
+        assert!(!ctx.scanner_status.contains_key("candidate_full_tick_reorders_total"));
+    }
+
+    #[test]
     fn preflight_tick_cost_only_breaks_ties_between_pure_ema_routes() {
         let ctx = state::EngineContext::default();
         let now = engine::utils::now_ms();
@@ -4499,7 +4580,7 @@ mod diagnostic_l2_tests {
         assert_eq!(mixed[0].0.pair, slx.pair);
         let full = |other: &shared::SpreadRow, tiers: [u8; 2], profiles| {
             let mut queue = [(&slx, &p, tiers[0]), (other, &p, tiers[1])];
-            rank_ema_preflight_ties(&mut queue, PreflightQueue::Full, profiles, &ctx, &ts, now);
+            rank_ema_preflight_ties(&mut queue, PreflightQueue::Full(&[]), profiles, &ctx, &ts, now);
             std::ptr::eq(queue[0].0, other)
         };
         // The public fallback would put SLX last. It is not evidence that

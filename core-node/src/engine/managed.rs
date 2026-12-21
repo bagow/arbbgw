@@ -2175,6 +2175,30 @@ fn exit_quantity(
     observed.map(|actual| actual.min(owned)).unwrap_or(owned)
 }
 
+// Only an unambiguous, filled entry can make a delayed empty account
+// response inconclusive. Keep every account cap on retries and residuals.
+fn first_exit_entry_ms(t: &ManagedTrade, orders: &[JournalOrder], leg: &str) -> Option<i64> {
+    let mut matching = orders.iter().filter(|o| o.leg == leg);
+    let entry = matching.next()?;
+    let s = &t.plan.signal;
+    let (venue, buy) = match leg {
+        "A" => (&s.exchange_a, !s.is_a_higher),
+        "B" => (&s.exchange_b, s.is_a_higher),
+        _ => return None,
+    };
+    (matching.next().is_none()
+        && entry.trade_id == t.id
+        && &entry.exchange == venue
+        && entry.request.pair == s.pair
+        && entry.request.is_buy == buy
+        && !entry.request.reduce_only
+        && entry.observation.state.terminal()
+        && entry.observation.filled_quantity > 0.0
+        && entry.observation.validate(&entry.request).is_ok()
+        && entry.updated_ms >= t.created_ms)
+        .then_some(entry.updated_ms)
+}
+
 // This guard only applies after all previous order outcomes are terminal.
 // It must never delay the first attempt, a partial fill or the other leg.
 fn last_rejected_exit(orders: &[JournalOrder], leg: &str) -> Option<i64> {
@@ -2475,6 +2499,7 @@ async fn manage(
                 step,
                 if a_leg { !s.is_a_higher } else { s.is_a_higher },
                 t.created_ms + 10_000,
+                first_exit_entry_ms(&t, &orders, leg),
             )
         } else {
             None
@@ -3943,6 +3968,66 @@ mod transport_tests {
         b.observation.state = OrderState::Cancelled;
         b.observation.filled_quantity = close;
         [a, b]
+    }
+
+    #[test]
+    fn delayed_empty_position_cannot_suppress_one_side_of_the_first_exit() {
+        use crate::engine::{account_monitor::observed_remaining, exchanges::traits::PositionInfo};
+        use crate::state::PositionSnapshot;
+
+        let ctx = EngineContext::default();
+        let created_ms = now_ms() - 10_369;
+        for long in [true, false] {
+            let mut plan = crate::engine::journal::tests::plan();
+            plan.signal.exchange_a = "binance".into();
+            plan.signal.exchange_b = "kucoin".into();
+            plan.signal.is_a_higher = long;
+            let t = ManagedTrade {
+                id: 42, state: "OPEN".into(), reason: None, created_ms, plan,
+            };
+            let mut entry = request(&t, "B", 10.0, 1.1, false);
+            entry.updated_ms = created_ms + 302;
+            entry.observation = OrderObservation {
+                order_id: Some("fill".into()), state: OrderState::Filled,
+                filled_quantity: 10.0, average_price: Some(1.1), fee: None,
+            };
+            let close = |orders: &[JournalOrder], started: i64, size: Option<f64>| {
+                ctx.managed_positions.insert("kucoin".into(), PositionSnapshot {
+                    requested_ms: created_ms + started,
+                    received_ms: created_ms + 10_020,
+                    positions: size.into_iter().map(|size| PositionInfo {
+                        symbol: "TESTUSDT".into(), size, entry_price: 1.1, unrealized_pnl: 0.0,
+                        realized_pnl: 0.0, accumulated_fee: 0.0, accumulated_funding: 0.0,
+                    }).collect(),
+                });
+                let observed = observed_remaining(
+                    &ctx, "kucoin", "TESTUSDT", 1.0, long, created_ms + 10_000,
+                    first_exit_entry_ms(&t, orders, "B"),
+                );
+                exit_quantity(orders, "B", 1.0, aggregate(orders, "B").remaining(), observed)
+            };
+            let initial = std::slice::from_ref(&entry);
+            // A 9,970 ms positions request can straddle the fill and the
+            // ten-second grace period. A later request still proves zero.
+            let qty = close(initial, 50, None);
+            assert_eq!(qty, 10.0);
+            assert_eq!(close(initial, 302, None), 0.0);
+            assert_eq!(close(initial, 10_001, None), 0.0);
+            let sign = if long { 1.0 } else { -1.0 };
+            assert_eq!(close(initial, 50, Some(7.0 * sign)), 7.0);
+            assert_eq!(close(initial, 50, Some(12.0 * sign)), 10.0);
+            assert_eq!(close(initial, 50, Some(-sign)), 0.0);
+            let mut exit = request(&t, "B", qty, 1.0, true);
+            assert!(exit.request.reduce_only && exit.request.is_buy != long);
+            exit.observation = entry.observation.clone();
+            exit.observation.state = OrderState::Cancelled;
+            exit.observation.filled_quantity = 3.0;
+            let mut orders = [entry, exit];
+            assert_eq!(close(&orders, 50, None), 0.0);
+            assert_eq!(close(&orders, 50, Some(10.0 * sign)), 7.0);
+            orders[1].observation.filled_quantity = 10.0;
+            assert_eq!(close(&orders, 50, Some(10.0 * sign)), 0.0);
+        }
     }
 
     #[tokio::test]

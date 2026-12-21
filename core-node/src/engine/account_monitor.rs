@@ -25,15 +25,31 @@ pub fn observed_remaining(
     multiplier: f64,
     entry_buy: bool,
     not_before_ms: i64,
+    first_exit_entry_ms: Option<i64>,
 ) -> Option<f64> {
     let snapshot = ctx.managed_positions.get(exchange)?;
-    if now_ms() - snapshot.received_ms > 15_000 || snapshot.received_ms < not_before_ms {
+    let now = now_ms();
+    if now.saturating_sub(snapshot.received_ms) > 15_000 || snapshot.received_ms < not_before_ms {
         return None;
     }
-    let signed = snapshot
+    let mut matching = snapshot
         .positions
         .iter()
         .filter(|p| symbols_match(&p.symbol, pair))
+        .peekable();
+    // An empty response can arrive after the grace period even though the
+    // request raced the opening fill. Never discard an explicit position
+    // (including the opposite side) or a zero after a prior exit attempt.
+    if first_exit_entry_ms.is_some_and(|confirmed| {
+        snapshot.requested_ms > 0
+            && snapshot.requested_ms < confirmed
+            && confirmed <= not_before_ms
+            && snapshot.received_ms <= now
+    }) && matching.peek().is_none()
+    {
+        return None;
+    }
+    let signed = matching
         .map(|p| base_quantity(exchange, p.size, multiplier))
         .sum::<f64>();
     Some(if entry_buy {
@@ -53,6 +69,7 @@ pub fn start(j: Journal, http: Client, keys: Arc<ExchangeKeys>, ctx: Arc<EngineC
                     continue;
                 }
                 let conn = get_connector(ex).expect("Known managed connector");
+                let requested_ms = now_ms();
                 let positions = match conn.fetch_positions(&http, &keys).await {
                     Ok(p) => p,
                     Err(_) => {
@@ -70,6 +87,7 @@ pub fn start(j: Journal, http: Client, keys: Arc<ExchangeKeys>, ctx: Arc<EngineC
                 ctx.managed_positions.insert(
                     ex.into(),
                     PositionSnapshot {
+                        requested_ms,
                         received_ms,
                         positions: positions.clone(),
                     },

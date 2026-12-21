@@ -218,8 +218,39 @@ impl ConfirmedSignal {
     }
 }
 
+fn confirmation_key(profile: &str, pair: &str, direction: &str, funding: bool) -> String {
+    format!("{profile}:{pair}:{direction}:{funding}")
+}
+
 fn confirmation_route(signal: &TradeSignal) -> String {
-    format!("{}:{}:{}:{}", signal.profile_id, signal.pair, signal.direction, signal.funding_capture)
+    confirmation_key(&signal.profile_id, &signal.pair, &signal.direction, signal.funding_capture)
+}
+
+/// Scheduling hint for a fresh pair of books only. The scanner still prices
+/// the current generations and owns all changes to the confirmation clock.
+pub(crate) fn confirming_ema_quantity(
+    row: &SpreadRow, profile: &TradingSettings, ts: &TechnicalSettings,
+    ctx: &EngineContext, now: i64,
+) -> Option<f64> {
+    confirming_quantity_in(ENTRY_CONFIRMATIONS.get()?, row, profile, ts, ctx, now)
+}
+
+fn confirming_quantity_in(
+    confirmations: &DashMap<String, PendingConfirmation>,
+    row: &SpreadRow, profile: &TradingSettings, ts: &TechnicalSettings,
+    ctx: &EngineContext, now: i64,
+) -> Option<f64> {
+    let key = confirmation_key(&profile.id, &row.pair, &row.direction, false);
+    let pending = confirmations.get(&key)?;
+    if !(0..=MAX_CONFIRMATION_GAP_MS).contains(&now.saturating_sub(pending.state.last_seen_ms)) {
+        return None;
+    }
+    let fee = |ex| get_exchange_fee(ex, &row.pair, ts.default_fee_rate, ctx);
+    let fees = ordered_fees(
+        super::scanner_common::direction_starts_at(&row.direction, &row.exchange_a),
+        fee(&row.exchange_a), fee(&row.exchange_b),
+    );
+    Some(pending.matching(profile, ts, Some(fees))?.quantity)
 }
 
 /// The funding credit has to pay for the actual unwind, including both
@@ -2198,6 +2229,37 @@ mod l2_gate_tests {
             assert!(!observation_is_current(10_250, 10_252, oldest));
             assert!(!observation_is_current(10_250, 10_249, oldest));
         }
+    }
+
+    #[test]
+    fn private_preflight_hint_only_tracks_a_continuous_matching_ema_window() {
+        let ctx = EngineContext::default();
+        let profile = TradingSettings::default();
+        let ts = TechnicalSettings { default_fee_rate: 0.0005, ..Default::default() };
+        let row = test_route(1_000);
+        let confirmations = DashMap::new();
+        let pending = || PendingConfirmation {
+            state: advance_entry_confirmation(None, 1_000, 2.1, 990, 995, 11.0).0,
+            profile: profile.clone(), technical: ts.clone(), ema_fees: Some([0.0005, 0.0006]),
+        };
+        let hint = |row: &SpreadRow, at| {
+            confirming_quantity_in(&confirmations, row, &profile, &ts, &ctx, at)
+        };
+        let key = |funding| confirmation_key(&profile.id, &row.pair, &row.direction, funding);
+        confirmations.insert(key(true), pending());
+        assert_eq!(hint(&row, 1_010), None);
+        confirmations.insert(key(false), pending());
+        assert_eq!(hint(&row, 999), None);
+        assert_eq!(hint(&row, 1_250), Some(11.0));
+        assert_eq!(hint(&row, 1_251), None);
+        let reverse = SpreadRow { direction: "kucoin>binance".into(), ..row.clone() };
+        assert_eq!(hint(&reverse, 1_010), None);
+        let changed = TechnicalSettings { default_fee_rate: 0.0007, ..ts.clone() };
+        assert_eq!(confirming_quantity_in(&confirmations, &row, &profile, &changed, &ctx, 1_010), None);
+        confirmations.insert(key(false), PendingConfirmation {
+            ema_fees: Some([0.0004, 0.0006]), ..pending()
+        });
+        assert_eq!(hint(&row, 1_010), None);
     }
 
     #[test]

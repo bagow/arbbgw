@@ -194,6 +194,7 @@ pub struct FundingInfo {
 
 #[derive(Clone)]
 pub struct PositionSnapshot {
+    pub requested_ms: i64,
     pub received_ms: i64,
     pub positions: Vec<crate::engine::exchanges::traits::PositionInfo>,
 }

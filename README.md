@@ -29,6 +29,8 @@ The default strategy uses an executable L2 spread, a verified EMA structural bas
 
 ### Candidate selection and execution
 
+When two fully priced EMA candidates compete for private preparation, the engine can favor a lot already undergoing confirmation. This tie-break applies only within a single active profile, above the funding basis ceiling and after the tick-cost ranking. It requires fresh execution books, including KuCoin Pro where applicable, the same route, settings, fee estimates and quantity, and a prior qualifying observation at most 250 ms old. A simultaneous first observation retains its original order. The scanner still checks current depth and the entire confirmation window. `candidate_full_confirmation_reorders_total` counts changes to the first candidate from this tie-break.
+
 The reservation transaction checks the profile's exposure limit again on the final books. It retains the largest of the original reservation, the two current VWAP notionals and the two IOC notionals. If that amount exceeds the remaining budget, the transaction rolls back both send intents before ownership or dispatch. A better sell fill can still change the actual notional after the last quote.
 
 The execution plan keeps the authenticated taker rates used for entry and the original request timestamps. When an open position survives a restart and a venue has an empty fee cache, exit valuation can use that plan's rate within its original lifetime. Both legs must match the profile, instrument and venue order. Missing, invalid and expired estimates retain the conservative fallback. Saved rates never populate the entry cache. Confirmed commissions always take priority. Exit decisions include the two estimates in `mark_fee_rates`.
@@ -147,6 +149,8 @@ Trade states are `ENTRY → OPEN → CLOSING → CLOSED`; `RECONCILING` means an
 `vps-api.db` contains profiles, technical settings, and the persistent kill switch. SQLite WAL is enabled: back up databases through SQLite's backup API, not by copying only the main `.db` file.
 
 Net PnL is actual price PnL minus actual fees and funding. `VERIFIED` means evidence was reconciled; pending or legacy rows must not be reported as exact results. Wallet-balance changes are not trading PnL.
+
+The position monitor records both request and receipt times. Before the first reduce-only exit on a leg, an empty response to a request that began before the confirmed entry can arrive after the ten-second grace period. In that case the journal's confirmed remaining quantity still governs the exit. A later request showing zero, an explicit opposite position, a smaller observed balance or an earlier exit attempt on that leg retains the existing account limits.
 
 The scanner and the final pre-commit check price the displayed depth of each entry side separately. Each side must cover the configured reserve in USDT and the corresponding number of coins at its own entry VWAP.
 
