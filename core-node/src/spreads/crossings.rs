@@ -24,19 +24,31 @@ fn restored(key: &str) -> [i64; 2] {
     RESTORED.get().and_then(|rows| rows.get(key)).copied().unwrap_or_default()
 }
 
-fn both_vetoed(prior: [i64; 2], live: [i64; 2], now: i64) -> bool {
-    prior.into_iter().zip(live).all(|(saved, recent)| {
-        let stamp = saved.max(recent);
-        stamp > 0 && now.saturating_sub(stamp) <= WINDOW_MS
-    })
+fn both_vetoed_through(prior: [i64; 2], live: [i64; 2], now: i64) -> Option<i64> {
+    let first = prior[0].max(live[0]).min(prior[1].max(live[1]));
+    let last = first.saturating_add(WINDOW_MS);
+    (first > 0 && now <= last).then_some(last)
+}
+
+/// Only two actual vetoes lower public priority. A shorter observation
+/// window can delay a recovery, but cannot create or prolong a veto.
+fn public_deadline(prior: [i64; 2], entry: Option<&EmaEntry>, now: i64) -> Option<i64> {
+    let live = entry.map(EmaEntry::crossings).unwrap_or_default();
+    let last = both_vetoed_through(prior, live, now)?;
+    let Some(since) = entry.map(|e| e.observed_since).filter(|t| t.is_finite() && *t > 0.0)
+    else { return Some(i64::MAX) };
+    Some(last.max(((since * 1000.0).ceil() as i64).saturating_add(WINDOW_MS)))
+}
+
+/// Estimate from a single snapshot, for public depth ranking only.
+pub(crate) fn public_blocked_through(key: &str, now: i64) -> Option<i64> {
+    let live = STRUCTURAL_EMA.get().and_then(|rows| rows.get(key));
+    public_deadline(restored(key), live.as_deref(), now)
 }
 
 /// History and public depth ranking only. Missing evidence never verifies a direction.
 pub(crate) fn both_directions_blocked(key: &str, now: i64) -> bool {
-    let live = STRUCTURAL_EMA.get()
-        .and_then(|rows| rows.get(key).map(|slot| slot.crossings()))
-        .unwrap_or_default();
-    both_vetoed(restored(key), live, now)
+    public_blocked_through(key, now).is_some()
 }
 
 impl EmaEntry {
@@ -290,12 +302,28 @@ mod tests {
     #[test]
     fn scheduling_needs_two_unexpired_vetoes_from_either_source() {
         let now = WINDOW_MS + 1_000;
+        let both_vetoed = |prior, live, at| both_vetoed_through(prior, live, at).is_some();
         assert!(!both_vetoed([0, 0], [0, 0], now));
         assert!(!both_vetoed([now, 0], [now, 0], now));
         assert!(both_vetoed([1_000, now], [0, 0], now));
         assert!(!both_vetoed([1_000, now], [0, 0], now + 1));
         assert!(both_vetoed([1_000, 0], [0, now], now));
         assert!(both_vetoed([999, 0], [now, now], now));
+    }
+
+    #[test]
+    fn public_deadline_accounts_for_the_live_coverage_and_never_extends_a_veto() {
+        let now = WINDOW_MS + 1_000;
+        let mut entry = EmaEntry::new(1.0, 0.2, -0.2);
+        let prior = [1_000, now];
+        assert_eq!(public_deadline(prior, None, now), Some(i64::MAX));
+        assert_eq!(public_deadline(prior, Some(&entry), now), Some(now));
+        entry.observed_since = 80.0;
+        assert_eq!(public_deadline(prior, Some(&entry), now), Some(WINDOW_MS + 80_000));
+        assert_eq!(public_deadline(prior, Some(&entry), now + 1), None);
+        assert_eq!(public_deadline([0, now], Some(&entry), now), None);
+        assert_eq!(both_vetoed_through([999, now], [2_000, 1_000], now), Some(now + 1_000));
+        assert_eq!(both_vetoed_through([i64::MAX; 2], [0; 2], now), Some(i64::MAX));
     }
 
     #[test]

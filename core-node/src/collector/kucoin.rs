@@ -67,20 +67,26 @@ struct ContractUniverse {
 
 impl ContractUniverse {
     /// A partial response must not tear down live pricing for open positions.
-    /// Confirm a pure removal once. New symbols and changed multipliers still
-    /// require an immediate rebuild. Missing symbols already have zero turnover.
-    fn needs_rebuild(&self, next: &Self, pending_removal: &mut bool) -> bool {
+    /// Rebuild for a pure removal only when every symbol missing now was
+    /// also absent from the previous valid list. Missing symbols already
+    /// have zero turnover. New symbols and changed units take effect at once.
+    fn needs_rebuild(&self, next: &Self, pending: &mut HashSet<String>) -> bool {
         if self == next {
-            *pending_removal = false;
+            pending.clear();
             return false;
         }
         let removed_only = next.symbol_map.len() < self.symbol_map.len()
             && next.symbol_map.iter().all(|(key, value)| self.symbol_map.get(key) == Some(value));
-        if removed_only && !*pending_removal {
-            *pending_removal = true;
-            return false;
+        if !removed_only {
+            return true;
         }
-        true
+        let missing: HashSet<_> = self.symbol_map.keys()
+            .filter(|key| !next.symbol_map.contains_key(*key))
+            .cloned()
+            .collect();
+        let confirmed = missing.is_subset(pending);
+        *pending = missing;
+        confirmed
     }
 }
 
@@ -430,7 +436,7 @@ async fn handler(
         }
     });
 
-    let mut pending_removal = false;
+    let mut pending_removals = HashSet::new();
     loop {
         tokio::select! {
             child = children.join_next() => {
@@ -445,8 +451,8 @@ async fn handler(
             )) => {
                 match fetch_contract_universe(&http, price_map, ctx, contracts_due).await {
                     Ok(refreshed) => {
-                        if !universe.needs_rebuild(&refreshed, &mut pending_removal) {
-                            if pending_removal {
+                        if !universe.needs_rebuild(&refreshed, &mut pending_removals) {
+                            if !pending_removals.is_empty() {
                                 warn!("[kucoin] Awaiting confirmation of removed contracts");
                             }
                             continue;
@@ -1725,7 +1731,7 @@ mod tests {
         let active = parse(0.001, 1_000);
         assert_eq!(current_grid(&ctx, key, 1_000).unwrap().1, 0.001);
         let changed = parse(0.01, 61_000);
-        let mut pending = false;
+        let mut pending = HashSet::new();
         assert!(active.needs_rebuild(&changed, &mut pending));
         assert!(current_grid(&ctx, key, 61_000).is_none());
         assert_eq!(*ctx.multipliers.get(key).unwrap(), 0.01);
@@ -1767,7 +1773,7 @@ mod tests {
 
         let missing = json!({"code":"200000","data":[b]});
         let partial = parse(StatusCode::OK, &missing, 310_000).unwrap();
-        let mut pending = false;
+        let mut pending = HashSet::new();
         assert!(!active.needs_rebuild(&partial, &mut pending));
         assert_eq!(stamp(), 0);
         assert!(current_grid(&ctx, key, 310_000).is_none());
@@ -1810,7 +1816,7 @@ mod tests {
         let active = parse(json!([a, b]), 1_000);
         prices.get_mut("kucoin").unwrap().get_mut("AUSDT").unwrap().bid = 22.0;
         let partial = parse(json!([b]), 2_000);
-        let mut pending = false;
+        let mut pending = HashSet::new();
         assert!(!active.needs_rebuild(&partial, &mut pending));
         {
             let venue = prices.get("kucoin").unwrap();
@@ -1824,8 +1830,37 @@ mod tests {
         assert!(!active.needs_rebuild(&partial, &mut pending));
         assert!(active.needs_rebuild(&partial, &mut pending));
         let changed = parse(json!([{"symbol":"BUSDTM","multiplier":2}]), 4_000);
-        pending = false;
+        pending.clear();
         assert!(active.needs_rebuild(&changed, &mut pending));
+    }
+
+    #[test]
+    fn removing_different_contracts_never_confirms_an_unrelated_omission() {
+        use crate::engine::specification::current_grid;
+        let prices = PriceMap::default();
+        let ctx = EngineContext::default();
+        let parse = |symbols: &[&str], now| {
+            let contracts: Vec<_> = symbols.iter().map(|symbol| linear_contract(symbol)).collect();
+            let payload = json!({"code":"200000", "data":contracts});
+            parse_contract_universe(StatusCode::OK, &payload, &prices, &ctx, now).unwrap()
+        };
+        let (a, b, c) = ("AUSDTM", "BUSDTM", "CUSDTM");
+        let active = parse(&[a, b, c], 1_000);
+        let mut pending = HashSet::new();
+        assert!(!active.needs_rebuild(&parse(&[b, c], 61_000), &mut pending));
+        assert!(!active.needs_rebuild(&parse(&[a, c], 121_000), &mut pending));
+        assert!(current_grid(&ctx, "kucoin:AUSDT", 121_000).is_some());
+        assert!(current_grid(&ctx, "kucoin:BUSDT", 121_000).is_none());
+        assert_eq!(prices.get("kucoin").unwrap()["BUSDT"].volume_updated_ms, 0);
+        // B is now confirmed but A only just disappeared again. Do not
+        // tear down the stream for A until its absence is confirmed too.
+        assert!(!active.needs_rebuild(&parse(&[c], 181_000), &mut pending));
+        // A returns. The remaining omission B is confirmed on its own.
+        assert!(active.needs_rebuild(&parse(&[c, a], 241_000), &mut pending));
+
+        let mut pending = HashSet::new();
+        assert!(!active.needs_rebuild(&parse(&[a, c], 301_000), &mut pending));
+        assert!(active.needs_rebuild(&parse(&[a, c, "DUSDTM"], 361_000), &mut pending));
     }
 
     #[test]

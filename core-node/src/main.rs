@@ -64,6 +64,10 @@ fn retain_ranked_public_route(
         tracing::info!("[depth] Public width watch pair={} direction={} spread_pct={:.5}",
             row.pair, row.direction, row.spread);
         *ctx.scanner_status.entry("public_l2_width_nominations_total".into()).or_insert(0) += 1;
+    } else if priority == WarmPriority::ExpiringCrossing {
+        tracing::info!("[depth] Public watch before crossing expiry pair={} spread_pct={:.5}",
+            row.pair, row.spread);
+        *ctx.scanner_status.entry("public_l2_expiring_crossing_nominations_total".into()).or_insert(0) += 1;
     }
     ctx.public_l2_warm_rows.insert(
         key,
@@ -887,6 +891,7 @@ fn publish_wanted(ctx: &state::EngineContext, wanted: std::collections::HashSet<
 enum WarmPriority {
     TickCost,
     Crossed,
+    ExpiringCrossing,
     WidthWatch,
     Ordinary,
     Funding,
@@ -1012,15 +1017,18 @@ fn public_crossing_priority(
     row: &shared::SpreadRow,
     priority: WarmPriority,
     now: i64,
-    both_blocked: impl FnOnce(&str, i64) -> bool,
+    blocked_through: impl FnOnce(&str, i64) -> Option<i64>,
 ) -> WarmPriority {
     if priority != WarmPriority::Ordinary || stable_warm_route(row) {
         return priority;
     }
-    if both_blocked(&public_crossing_key(row), now) {
-        WarmPriority::Crossed
-    } else {
-        priority
+    // Both vetoes still apply. Give a verified route a head start only
+    // if one direction could recover within the minimum public lease.
+    match blocked_through(&public_crossing_key(row), now) {
+        Some(last) if row.structural_verified && last < now.saturating_add(PUBLIC_L2_WARM_RETENTION_MS)
+            => WarmPriority::ExpiringCrossing,
+        Some(_) => WarmPriority::Crossed,
+        None => priority,
     }
 }
 
@@ -2029,7 +2037,7 @@ async fn main() -> Result<()> {
                                     })
                                     .max_by(f64::total_cmp)?;
                                 let priority = public_crossing_priority(
-                                    row, priority, now_ms as i64, spreads::crossings::both_directions_blocked,
+                                    row, priority, now_ms as i64, spreads::crossings::public_blocked_through,
                                 );
                                 if wide {
                                     // Never take a fallback slot for a crossed or tick-infeasible watch.
@@ -2047,7 +2055,9 @@ async fn main() -> Result<()> {
                             .filter(|(_, _, priority)| *priority == WarmPriority::TickCost)
                             .count() as u64;
                         let crossed_rows = public_warm_rows.iter()
-                            .filter(|(_, _, priority)| *priority == WarmPriority::Crossed)
+                            .filter(|(_, _, priority)| matches!(
+                                *priority, WarmPriority::Crossed | WarmPriority::ExpiringCrossing
+                            ))
                             .count() as u64;
                         rank_public_warm_routes(&mut public_warm_rows);
                         prune_invalid_public_grids(&t_e_ctx, &real_profiles, &ts, now_ms as i64);
@@ -3814,17 +3824,52 @@ mod diagnostic_l2_tests {
             assert_eq!(public_crossing_priority(&row, Ordinary, 123, |key, now| {
                 assert_eq!(key, "MOVRUSDT|binance|kucoin");
                 assert_eq!(now, 123);
-                true
+                Some(123)
             }), Crossed);
-            assert_eq!(public_crossing_priority(&row, Ordinary, 124, |_, _| false), Ordinary);
+            assert_eq!(public_crossing_priority(&row, Ordinary, 124, |_, _| None), Ordinary);
             std::mem::swap(&mut row.exchange_a, &mut row.exchange_b);
         }
         for tier in [Funding, TickCost] {
             assert_eq!(public_crossing_priority(&row, tier, 123, |_, _| unreachable!()), tier);
         }
         row.structural_verified = true;
+        let edge = 123 + PUBLIC_L2_WARM_RETENTION_MS;
+        assert_eq!(public_crossing_priority(&row, Ordinary, 123, |_, _| Some(edge)), Crossed);
+        assert_eq!(public_crossing_priority(&row, Ordinary, 123, |_, _| Some(edge - 1)), ExpiringCrossing);
+        assert_eq!(public_crossing_priority(&row, Ordinary, 123, |_, _| Some(123)), ExpiringCrossing);
         row.has_structural_spread = true;
         assert_eq!(public_crossing_priority(&row, Ordinary, 123, |_, _| unreachable!()), Ordinary);
+    }
+
+    #[test]
+    fn expiring_crossing_can_replace_a_higher_margin_fallback_but_cannot_claim_the_spare() {
+        use WarmPriority::*;
+        let ctx = state::EngineContext::default();
+        let next = unstable_row();
+        let fallback: Vec<_> = (0..16).map(|i| shared::SpreadRow {
+            pair: format!("F{i}USDT"), ..unstable_row()
+        }).collect();
+        let select = |now, priority| {
+            let mut rows: Vec<_> = fallback.iter().map(|r| (r, 1.0, Crossed)).collect();
+            rows.push((&next, -0.8, priority));
+            rank_public_warm_routes(&mut rows);
+            let mut wanted = std::collections::HashSet::new();
+            refresh_public_warm_routes(
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, &[], now,
+            );
+            wanted
+        };
+        assert!(Crossed < ExpiringCrossing && ExpiringCrossing < WidthWatch);
+        let first = select(1_000, Crossed);
+        assert_eq!(first.len(), 30);
+        assert!(!first.contains("binance:MOVRUSDT"));
+        assert_eq!(select(10_999, ExpiringCrossing), first);
+        let rotated = select(11_000, ExpiringCrossing);
+        assert_eq!(rotated.len(), 30);
+        assert!(rotated.contains("binance:MOVRUSDT") && rotated.contains("kucoin:MOVRUSDT"));
+        assert_eq!(select(11_001, ExpiringCrossing), rotated);
+        assert_eq!(*ctx.scanner_status.get("public_l2_expiring_crossing_nominations_total").unwrap(), 1);
+        assert!(!ctx.scanner_status.contains_key("public_l2_reserve_fills_total"));
     }
 
     #[test]
