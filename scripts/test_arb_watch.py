@@ -622,6 +622,58 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(totals["ONE_SIDED"], 1)
             self.assertEqual(totals["wins"], 0)
 
+    def test_entry_prices_must_still_coexist_when_second_venue_updates(self):
+        for change in ("price", "size"):
+            with self.subTest(change=change):
+                a = self.next_quote_analysis()
+                first = copy.deepcopy(self.samples[6])
+                first["book_b"] = self.samples[5]["book_b"]
+                a.sample(first, self.profile)
+                second = copy.deepcopy(self.samples[7])
+                if change == "price":
+                    second["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+                else:
+                    second["book_a"]["bids"][0][1] = 1e-6
+                    second["book_a"]["bids"] = second["book_a"]["bids"][:1]
+                a.sample(second, self.profile)
+                for lane in ("ema_next", "tight_next"):
+                    self.assertNotIn((lane, "TESTUSDT"), a.forward.open)
+                    totals = a.forward.totals[lane]
+                    self.assertEqual(totals["ENTRY_NOT_JOINT"], 1)
+                    self.assertEqual(totals["net_usdt"], 0)
+
+    def test_exit_prices_seen_separately_cannot_confirm_profit(self):
+        a = self.next_quote_analysis()
+        a.sample(self.samples[6], self.profile)
+        target = copy.deepcopy(self.samples[7])
+        target["book_a"].update(bids=[[100, 2]], asks=[[100.01, 2]])
+        a.sample(target, self.profile)
+        first = self.next_books(target)
+        first["book_a"] = target["book_a"]
+        a.sample(first, self.profile)
+        second = self.next_books(target, 200)
+        second["book_b"].update(bids=[[99, 2]], asks=[[99.01, 2]])
+        a.sample(second, self.profile)
+        for lane in ("ema_next", "tight_next"):
+            totals = a.forward.totals[lane]
+            self.assertEqual(totals["wins"], 0)
+            self.assertEqual(totals["EXIT_NOT_JOINT"], 1)
+            self.assertEqual(totals["net_usdt"], 0)
+
+    def test_confirmation_detects_rollback_from_intermediate_update(self):
+        for clock in ("updated_ms", "received_ms"):
+            with self.subTest(clock=clock):
+                a = self.next_quote_analysis()
+                decision = self.samples[5]
+                for elapsed in (80, 160):
+                    partial = self.next_books(decision, elapsed)
+                    partial["book_b"] = decision["book_b"]
+                    a.sample(partial, self.profile)
+                second = self.next_books(decision, 230)
+                second["book_a"][clock] = decision["book_a"][clock] + 120
+                a.sample(second, self.profile)
+                self.assertEqual(a.forward.totals["ema_next"]["NO_ENTRY_QUOTE"], 1)
+
     def test_separate_venue_updates_can_complete_at_250_ms(self):
         a = self.next_quote_analysis()
         first = copy.deepcopy(self.samples[6])

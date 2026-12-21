@@ -108,7 +108,7 @@ def trial_event(sample, config, *, confirmation_stage=False):
 
 
 def check_next_quote(entry, sample, config, first=None):
-    """Use the first post-decision quote on each venue, by both clocks."""
+    """Require both first quotes and simultaneous full size on the confirming row."""
     books = replay.books_for_route(sample, entry["route"])
     now = sample["recorded_ms"]
     elapsed = now - entry["recorded_ms"]
@@ -116,6 +116,7 @@ def check_next_quote(entry, sample, config, first=None):
         return "NO_ENTRY_QUOTE"
     if first is None:
         first = {}
+    joint = True
     for leg, book, side in zip("ab", books, (not entry["is_a_higher"], entry["is_a_higher"])):
         if not isinstance(book, dict):
             return "NO_ENTRY_QUOTE"
@@ -127,14 +128,13 @@ def check_next_quote(entry, sample, config, first=None):
         # Ambiguous future timestamps cannot confirm paper execution either.
         if max(updated, received) > now:
             return "NO_ENTRY_QUOTE"
-        if leg in first:
-            # A rolled-back quote cannot price an exit on the confirming row.
-            if received < first[leg][0] or updated < first[leg][1]:
+        previous = first.get(leg)
+        if previous is not None:
+            if received < previous["received_ms"] or updated < previous["updated_ms"]:
                 return "NO_ENTRY_QUOTE"
-            continue
-        if (min(received, updated) <= entry["recorded_ms"]
-                or received <= entry.get("book_" + leg + "_received_ms", 0)
-                or updated <= entry["book_" + leg + "_updated_ms"]):
+        elif (min(received, updated) <= entry["recorded_ms"]
+              or received <= entry.get("book_" + leg + "_received_ms", 0)
+              or updated <= entry["book_" + leg + "_updated_ms"]):
             continue
         if not replay.valid_book(book, now):
             return "NO_ENTRY_QUOTE"
@@ -142,12 +142,20 @@ def check_next_quote(entry, sample, config, first=None):
         quote = replay.quote(book["asks" if side else "bids"], entry["quantity"], side)
         hit = quote is not None and (quote["worst"] <= cap * (1 + 1e-12) if side
                                      else quote["worst"] >= cap * (1 - 1e-12))
-        first[leg] = (received, updated, hit)
+        # A first miss is final. A first hit cannot substitute for a later
+        # price or size that disappeared while the other venue caught up.
+        state = first.setdefault(leg, dict(first_ms=received, hit=hit))
+        state.update(received_ms=received, updated_ms=updated)
+        joint &= hit
     if len(first) < 2:
         return "WAIT" if elapsed < 250 else "NO_ENTRY_QUOTE"
-    if abs(first["a"][0] - first["b"][0]) > config["max_book_skew_ms"]:
+    if any(abs(first["a"][clock] - first["b"][clock]) > config["max_book_skew_ms"]
+           for clock in ("first_ms", "received_ms")):
         return "NO_ENTRY_QUOTE"
-    return ("NO_FILL", "ONE_SIDED", "REACHABLE")[sum(hit for _, _, hit in first.values())]
+    hits = sum(state["hit"] for state in first.values())
+    if hits < 2:
+        return "ONE_SIDED" if hits else "NO_FILL"
+    return "REACHABLE" if joint else "ENTRY_NOT_JOINT"
 
 
 def exit_limits(entry, sample):
@@ -299,6 +307,7 @@ class Forward:
                 elif check != "WAIT":
                     self.close(key, now, {"NO_ENTRY_QUOTE": "NO_EXIT_QUOTE",
                                          "NO_FILL": "EXIT_MISSED",
+                                         "ENTRY_NOT_JOINT": "EXIT_NOT_JOINT",
                                          "ONE_SIDED": "EXIT_ONE_SIDED"}[check])
                 continue
             if pos.get("pending_fill"):

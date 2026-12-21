@@ -356,6 +356,20 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("0.7057 | — | 0.993 | нет оценки выхода более 750 мс | —", paper)
         self.assertIn("0.7001 | 0.6524 | 0.993 | цель | +0.01100000", paper)
 
+    def test_prices_only_seen_separately_have_their_own_incomplete_count(self):
+        now = self.state["as_of_ms"]
+        row = dict(lane="profile", pair="TESTUSDT", entry_ms=now-200, end_ms=now,
+                   outcome="ENTRY_NOT_JOINT", entry_gross_pct=1.1, net_usdt=None)
+        analysis = self.state["analysis"]
+        analysis["paper_closed"] = [row, dict(row, outcome="EXIT_NOT_JOINT")]
+        analysis["paper_totals"]["profile"].update(incomplete=4, ONE_SIDED=1,
+                                                   ENTRY_NOT_JOINT=1, EXIT_NOT_JOINT=2)
+        live, paper = results.render(self.state, now).split("## Виртуальные сделки")
+        self.assertNotIn("TESTUSDT", live)
+        self.assertIn("одна доступная сторона 1, цены только по отдельности 3", paper)
+        for action in ("входа", "выхода"):
+            self.assertIn(f"цены {action} на весь объём видны только по отдельности | —", paper)
+
     def test_mark_estimated_metadata_only_for_the_affected_model(self):
         now = self.state["as_of_ms"]
         row = dict(lane="tight_next", pair="DOSUSDT", entry_ms=now-316, end_ms=now,
