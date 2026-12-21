@@ -113,6 +113,8 @@ struct EmaEntry {
     pending: Option<[LiveSuffix; 3]>,
     observed_since: f64,
     last_ts: f64,
+    // Last evidence on each venue, in canonical order. Zero until first observed.
+    source_ms: [i64; 2],
     sigma_last_ts: f64,
 }
 
@@ -125,7 +127,26 @@ impl EmaEntry {
             pending: Some([LiveSuffix::default(); 3]),
             observed_since: stamp,
             last_ts: stamp,
+            source_ms: [0; 2],
             sigma_last_ts: stamp,
+        }
+    }
+
+    // Re-reading a cached quote advances the EMA clock, but cannot bridge a
+    // missing interval on either exchange. Keep the original wall-clock check.
+    fn coverage_gap(&self, now: f64, sources: [i64; 2]) -> f64 {
+        let mut gap = now - self.last_ts;
+        for (previous, current) in self.source_ms.into_iter().zip(sources) {
+            if previous > 0 {
+                gap = gap.max(current.saturating_sub(previous) as f64 / 1_000.0);
+            }
+        }
+        gap
+    }
+
+    fn record_sources(&mut self, sources: [i64; 2]) {
+        for (previous, current) in self.source_ms.iter_mut().zip(sources) {
+            *previous = (*previous).max(current);
         }
     }
 
@@ -205,6 +226,7 @@ impl EmaEntry {
         // live premium can shorten its directional window.
         // Completing a REST request is not a new market observation.
         self.last_ts = self.last_ts.max(live.last_ts);
+        self.record_sources(live.source_ms);
         true
     }
 }
@@ -674,6 +696,15 @@ pub fn compute_spreads_with_rechecks(
                 let exec_21 = ((data2.bid + data2.ask) / (data1.bid + data1.ask) - 1.0) * 100.0; // sell 2, buy 1
 
                 let ema_key = format!("{}|{}|{}", sym, name1, name2);
+                let source_ms_a = exact_source_ms_a
+                    .unwrap_or((data_a.last_updated as i64).saturating_mul(1_000));
+                let source_ms_b = exact_source_ms_b
+                    .unwrap_or((data_b.last_updated as i64).saturating_mul(1_000));
+                let sources = if is_a_first {
+                    [source_ms_a, source_ms_b]
+                } else {
+                    [source_ms_b, source_ms_a]
+                };
                 let close_cross_cost = crate::engine::scanner_common::close_cross_cost_pct(
                     (data1.bid, data1.ask), (data2.bid, data2.ask),
                 );
@@ -694,10 +725,8 @@ pub fn compute_spreads_with_rechecks(
                         ask_size_a_usd: data_a.ask_size,
                         bid_size_b_usd: data_b.bid_size,
                         ask_size_b_usd: data_b.ask_size,
-                        source_ms_a: exact_source_ms_a
-                            .unwrap_or((data_a.last_updated as i64).saturating_mul(1_000)),
-                        source_ms_b: exact_source_ms_b
-                            .unwrap_or((data_b.last_updated as i64).saturating_mul(1_000)),
+                        source_ms_a,
+                        source_ms_b,
                         vol_a: data_a.vol,
                         vol_b: data_b.vol,
                         funding_a,
@@ -737,8 +766,8 @@ pub fn compute_spreads_with_rechecks(
                     }
                     let Some(history) = ema_map.get(&ema_key).map(|entry| *entry) else { continue };
                     let premium = if price_a_first == is_a_first { history.premium_12 } else { history.premium_21 };
-                    let gap = now_f64 - history.last_ts;
-                    if (0.0..=MAX_HISTORY_GAP_SECS).contains(&gap)
+                    let gap = history.coverage_gap(now_f64, sources);
+                    if now_f64 >= history.last_ts && (0.0..=MAX_HISTORY_GAP_SECS).contains(&gap)
                         && (gap <= 5.0 || historically_verified.contains(&ema_key))
                         && premium.ema.is_finite() && premium.persistent(history.observed_since, now_f64)
                     {
@@ -755,7 +784,7 @@ pub fn compute_spreads_with_rechecks(
                             .entry(ema_key.clone())
                             .or_insert_with(|| EmaEntry::new(now_f64, exec_12, exec_21).restart(&ema_key))
                     });
-                    let gap = now_f64 - entry.last_ts;
+                    let gap = entry.coverage_gap(now_f64, sources);
                     if gap > 5.0 {
                         if gap > MAX_HISTORY_GAP_SECS {
                             historically_verified.remove(&ema_key);
@@ -769,6 +798,7 @@ pub fn compute_spreads_with_rechecks(
                         );
                     }
                     entry.observe(now_f64, exec_12, exec_21, ts.ema_tau_secs);
+                    entry.record_sources(sources);
                     *entry
                 };
 
@@ -1026,6 +1056,9 @@ pub(crate) fn warmup_with_diagnostics(
         }
         historical.premium_12.ema = warm_12;
         historical.premium_21.ema = warm_21;
+        // A matched close covers both venues through this boundary. An
+        // overlapping live tick may cover a later instant on just one side.
+        historical.record_sources([(last * 1_000.0) as i64; 2]);
 
         let mut slot = ema_map.entry(key.clone()).or_insert_with(|| historical.restart(&key));
         // The live feed may have restarted while this history was processed.
@@ -1987,6 +2020,68 @@ mod quality_tests {
         }
         assert_eq!(q.count, 1);
     }
+
+    #[test]
+    fn cached_rereads_do_not_bridge_a_gap_on_either_venue() {
+        let ctx = EngineContext::default();
+        let ts = TechnicalSettings { spread_threshold: 0.5, ..Default::default() };
+        let entries = STRUCTURAL_EMA.get_or_init(DashMap::new);
+        let verified = VERIFIED_KEYS.get_or_init(DashSet::new);
+        let history = HISTORICALLY_VERIFIED_KEYS.get_or_init(DashSet::new);
+        for (pair, historical, gap_ms, binance_first, expected) in [
+            ("TESTLIVEBOUNDARYUSDT", false, 5_000, true, true),
+            ("TESTBINANCEGAPUSDT", false, 5_001, true, false),
+            ("TESTKUCOINGAPUSDT", false, 5_001, false, false),
+            ("TESTSHORTGAPUSDT", true, 5_001, true, true),
+            ("TESTHISTORYBOUNDARYUSDT", true, 1_800_000, false, true),
+            ("TESTHISTORYGAPUSDT", true, 1_800_001, false, false),
+        ] {
+            let prices = test_prices(pair, 0.0, 0.0);
+            let key = format!("{pair}|binance|kucoin");
+            let at = crate::engine::utils::now_ms() - 10;
+            let prior = at - gap_ms;
+            let stamp = prior as f64 / 1_000.0;
+            let mut entry = EmaEntry::new(stamp - 86_400.0, 1.0, -1.0);
+            // Same two quotes sampled twice, two seconds apart. The wall
+            // gap alone and the older of the current sources both pass.
+            for wall in [stamp, stamp + 2.0] {
+                entry.observe(wall, 1.0, -1.0, ts.ema_tau_secs);
+                entry.record_sources([prior; 2]);
+            }
+            entries.insert(key.clone(), entry);
+            verified.insert(key.clone());
+            if historical {
+                history.insert(key.clone());
+            }
+            let [b, k] = if binance_first { [at, at - 250] } else { [at - 250, at] };
+            crate::collector::binance::publish_depth_ticker(
+                &mut prices.get_mut("binance").unwrap(), pair, (101.0, 1.0), (101.01, 1.0), b,
+            );
+            assert!(crate::collector::kucoin::apply_depth_ticker(
+                &mut prices.get_mut("kucoin").unwrap(), pair, &[(99.99, 1.0)], &[(100.0, 1.0)], k,
+            ));
+            for _ in 0..2 {
+                let rows = compute_spreads(&prices, 0.0, &ts, &ctx);
+                assert_eq!(rows[0].structural_verified, expected, "{pair}");
+                assert_eq!(history.contains(&key), historical && expected, "{pair}");
+                assert_eq!(entries.get(&key).unwrap().source_ms, [b, k], "{pair}");
+            }
+        }
+    }
+
+    #[test]
+    fn matched_close_bridges_only_the_covered_part_of_a_live_gap() {
+        let mut history = EmaEntry::new(10_000.0, 1.0, -1.0);
+        history.record_sources([10_000_000; 2]);
+        let mut live = EmaEntry::new(10_001.0, -1.0, 1.0);
+        live.record_sources([9_999_000, 10_000_500]);
+        assert!(history.merge_live(live, 86_400.0));
+        assert_eq!(history.source_ms, [10_000_000, 10_000_500]);
+        assert_eq!(history.premium_12.last_nonpositive, Some(10_001.0));
+        assert_eq!(history.coverage_gap(11_800.5, [11_800_000, 11_800_500]), 1_800.0);
+        assert!(history.coverage_gap(11_800.5, [11_800_001, 11_800_500]) > 1_800.0);
+    }
+
     #[test]
     fn observation_gap_requires_new_continuous_history() {
         let mut q = ObservationQuality::default();

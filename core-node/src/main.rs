@@ -1132,7 +1132,8 @@ fn refresh_public_warm_routes(
         }
         keep
     });
-    let mut limit = (public_warm_slots(ctx, wanted, now) + overlap).min(PUBLIC_L2_WARM_PAIR_LIMIT);
+    let slots = public_warm_slots(ctx, wanted, now);
+    let mut limit = (slots + overlap).min(PUBLIC_L2_WARM_PAIR_LIMIT);
     // Bound actual nominations, including leases retained through a transient
     // absence. Check before eviction so a rejected watch cannot empty a slot.
     let room_for = |priority| {
@@ -1142,24 +1143,31 @@ fn refresh_public_warm_routes(
     // An ordinary rotation starts a ten-second hold for the entire cohort.
     // While fallback routes would fill the tail, leave the last vacancy for
     // a verified spread in its profile range or a time-sensitive funding lead.
-    // Never evict to make room. Preserve handoffs and smaller capacity limits.
-    if overlap == 0 && limit == PUBLIC_L2_WARM_PAIR_LIMIT && leases.len() < limit
-        && ranked.iter().filter(|(_, _, p)| *p >= WarmPriority::Ordinary).take(limit).count() < limit
-    {
-        if leases.len() + 1 == limit {
-            for &(row, _, priority) in ranked {
-                if (priority == WarmPriority::Funding || (priority == WarmPriority::Ordinary
-                    && in_range.iter().any(|r| std::ptr::eq(*r, row))))
-                    && eligible(row)
-                    && !leases.contains_key(&format!("{}:{}:{}", row.exchange_a, row.exchange_b, row.pair))
-                    && retain_ranked_public_route(ctx, row, priority, now)
-                {
-                    tracing::info!("[depth] Public reserve filled pair={} direction={} spread_pct={:.5}",
-                        row.pair, row.direction, row.spread);
-                    *ctx.scanner_status.entry("public_l2_reserve_fills_total".into()).or_insert(0) += 1;
-                    break;
-                }
+    // Test capacity before adding overlaps. A handoff keeps its lease but
+    // disappears from ranked, so only the uncovered places need contenders.
+    let uncovered = limit - overlap;
+    let reserve = slots == PUBLIC_L2_WARM_PAIR_LIMIT && leases.len() < limit
+        && ranked.iter().filter(|(_, _, p)| *p >= WarmPriority::Ordinary)
+            .take(uncovered).count() < uncovered;
+    let fill_reserve = || {
+        for &(row, _, priority) in ranked {
+            if (priority == WarmPriority::Funding || (priority == WarmPriority::Ordinary
+                && in_range.iter().any(|r| std::ptr::eq(*r, row))))
+                && eligible(row)
+                && !leases.contains_key(&format!("{}:{}:{}", row.exchange_a, row.exchange_b, row.pair))
+                && retain_ranked_public_route(ctx, row, priority, now)
+            {
+                tracing::info!("[depth] Public reserve filled pair={} direction={} spread_pct={:.5}",
+                    row.pair, row.direction, row.spread);
+                *ctx.scanner_status.entry("public_l2_reserve_fills_total".into()).or_insert(0) += 1;
+                break;
             }
+        }
+    };
+    let multiple_vacancies = leases.len() + 1 < limit;
+    if reserve {
+        if !multiple_vacancies {
+            fill_reserve();
         }
         // Keep the existing replacement and hold rules active at fifteen.
         if leases.len() < limit {
@@ -1245,6 +1253,11 @@ fn refresh_public_warm_routes(
         if eligible(row) && room_for(*priority) {
             retain_ranked_public_route(ctx, row, *priority, now);
         }
+    }
+    // Two qualifying leads can arrive together when several leases expire.
+    // Let the second use the last place in this scan, before its quote changes.
+    if reserve && multiple_vacancies && leases.len() == limit {
+        fill_reserve();
     }
     for lease in leases.iter() {
         wanted.insert(format!("{}:{}", lease.row.exchange_a, lease.row.pair));
@@ -3803,6 +3816,112 @@ mod diagnostic_l2_tests {
         let leads = [(&next, 0.8, Ordinary), spike, low];
         assert_eq!(select(25_299, &leads, &[&next, &ctr]), filled);
         assert!(select(25_300, &leads, &[&next, &ctr]).contains("kucoin:NEXTUSDT"));
+        assert_eq!(*ctx.scanner_status.get("public_l2_reserve_fills_total").unwrap(), 1);
+    }
+
+    fn public_spread_burst() -> shared::SpreadRow {
+        let mut row = shared::SpreadRow {
+            pair: "SPIKEUSDT".into(), has_structural_spread: true, structural_spread: 0.8,
+            structural_min: 0.01, structural_max: 1.6, ..unstable_row()
+        };
+        row.spread = (row.bid_a - row.ask_b) / row.ask_b * 100.0;
+        assert!(stable_warm_route(&row));
+        assert!((profile().min_entry_spread..=profile().max_entry_spread).contains(&row.spread));
+        row
+    }
+
+    #[test]
+    fn public_reserve_survives_a_brief_mandatory_handoff() {
+        use WarmPriority::*;
+        let rows: Vec<_> = (0..16).map(|i| shared::SpreadRow {
+            pair: format!("F{i:02}USDT"), ..unstable_row()
+        }).collect();
+        let spike = public_spread_burst();
+        for during_handoff in [false, true] {
+            let ctx = state::EngineContext::default();
+            let select = |now, mandatory: bool, burst: bool| {
+                let mut wanted = std::collections::HashSet::new();
+                if mandatory {
+                    wanted.extend(["binance:F00USDT".to_owned(), "kucoin:F00USDT".to_owned()]);
+                }
+                let mut ranked: Vec<_> = rows.iter().skip(usize::from(mandatory))
+                    .map(|r| (r, 0.1, Crossed)).collect();
+                let mut in_range = Vec::new();
+                if burst {
+                    ranked.push((&spike, -0.3, Ordinary));
+                    in_range.push(&spike);
+                }
+                rank_public_warm_routes(&mut ranked);
+                refresh_public_warm_routes(
+                    &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &ranked, &in_range, now,
+                );
+                wanted
+            };
+            let before = select(1_000, false, false);
+            assert_eq!(before.len(), 30);
+            assert_eq!(select(1_001, true, false), before);
+            let filled = select(1_002, during_handoff, true);
+            assert!(before.is_subset(&filled) && both_books_requested(&filled, &spike));
+            assert_eq!(filled.len(), 32);
+            assert_eq!(select(1_003, false, false), filled);
+            assert_eq!(ctx.public_l2_warm_rows.get("kucoin:binance:F00USDT").unwrap().expires_ms, 61_000);
+            assert_eq!(*ctx.scanner_status.get("public_l2_reserve_fills_total").unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn public_handoff_counts_only_uncovered_places_and_preserves_reduced_capacity() {
+        use WarmPriority::*;
+        let rows: Vec<_> = (0..16).map(|i| shared::SpreadRow {
+            pair: format!("P{i}USDT"), ..unstable_row()
+        }).collect();
+        for (extra, priority) in [(0, Ordinary), (22, Crossed)] {
+            let ctx = state::EngineContext::default();
+            assert!(retain_public_warm_route(&ctx, &rows[0], 1_000));
+            let ranked: Vec<_> = rows[1..].iter().enumerate()
+                .map(|(i, r)| (r, -(i as f64), priority)).collect();
+            let select = |now, n| {
+                let mut wanted = std::collections::HashSet::from([
+                    "binance:P0USDT".to_owned(), "kucoin:P0USDT".to_owned(),
+                ]);
+                wanted.extend((0..n).map(|i| format!("binance:OWNED{i}")));
+                refresh_public_warm_routes(
+                    &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &ranked, &[], now,
+                );
+                wanted
+            };
+            // Either 15 ordinary routes need all 15 places, or the real
+            // capacity is already 15 before counting the retained handoff.
+            let full = select(1_001, extra);
+            assert!(rows.iter().all(|row| both_books_requested(&full, row)));
+            assert!(!ctx.scanner_status.contains_key("public_l2_reserve_fills_total"));
+            let reduced = select(1_002, 23);
+            assert!(reduced.contains("binance:OWNED22"));
+            assert!(rows[..15].iter().all(|row| both_books_requested(&reduced, row)));
+            assert!(!reduced.contains("kucoin:P15USDT"));
+            assert!(ctx.public_l2_warm_rows.contains_key("kucoin:binance:P0USDT"));
+        }
+    }
+
+    #[test]
+    fn public_handoff_can_admit_two_qualifying_leads_in_one_scan() {
+        use WarmPriority::*;
+        let ctx = state::EngineContext::default();
+        for i in 0..14 {
+            let row = shared::SpreadRow { pair: format!("P{i}USDT"), ..unstable_row() };
+            assert!(retain_public_warm_route(&ctx, &row, 1_000));
+        }
+        let mut wanted = std::collections::HashSet::from([
+            "binance:P0USDT".to_owned(), "kucoin:P0USDT".to_owned(),
+        ]);
+        let urgent = shared::SpreadRow { pair: "URGENTUSDT".into(), ..unstable_row() };
+        let spike = public_spread_burst();
+        let ranked = [(&urgent, 0.1, Funding), (&spike, -0.1, Ordinary)];
+        refresh_public_warm_routes(
+            &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &ranked, &[&spike], 1_001,
+        );
+        assert_eq!(wanted.len(), 32);
+        assert!(both_books_requested(&wanted, &urgent) && both_books_requested(&wanted, &spike));
         assert_eq!(*ctx.scanner_status.get("public_l2_reserve_fills_total").unwrap(), 1);
     }
 

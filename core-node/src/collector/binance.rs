@@ -86,25 +86,50 @@ const MAX_DEPTH_ROUTE_LAG_DRIFT_MS: i64 = 250;
 static MARKET_ROUTE_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static HEALTH_REST_FALLBACK_SUCCESS: AtomicU64 = AtomicU64::new(0);
 static HEALTH_REST_FALLBACK_FAILURE: AtomicU64 = AtomicU64::new(0);
-static TICKER_SOURCE_MS: std::sync::OnceLock<dashmap::DashMap<String, i64>> =
-    std::sync::OnceLock::new();
+#[derive(Clone, Copy)]
+struct TickerVersion {
+    source_ms: i64,
+    update_id: i64,
+}
 
-fn ticker_source_map() -> &'static dashmap::DashMap<String, i64> {
-    TICKER_SOURCE_MS.get_or_init(dashmap::DashMap::new)
+fn ticker_source_map() -> &'static dashmap::DashMap<String, TickerVersion> {
+    static SOURCES: std::sync::OnceLock<dashmap::DashMap<String, TickerVersion>> =
+        std::sync::OnceLock::new();
+    SOURCES.get_or_init(dashmap::DashMap::new)
 }
 
 pub(crate) fn ticker_source_ms(pair: &str) -> Option<i64> {
-    ticker_source_map().get(pair).map(|stamp| *stamp)
+    ticker_source_map().get(pair).map(|version| version.source_ms)
 }
 
-pub(crate) fn record_ticker_source_ms(pair: &str, source_ms: i64) {
-    if source_ms <= 0 {
-        return;
+// All callers hold the Binance price lock. WS, REST and the L2 top must
+// agree on a single order. A newer ID can resolve a millisecond tie but
+// cannot renew the exchange time or move the source clock backwards.
+fn advance_ticker_version(pair: &str, version: TickerVersion) -> bool {
+    use dashmap::mapref::entry::Entry;
+    if version.source_ms <= 0 || version.update_id < 0 {
+        return false;
     }
-    ticker_source_map()
-        .entry(pair.to_string())
-        .and_modify(|current| *current = (*current).max(source_ms))
-        .or_insert(source_ms);
+    match ticker_source_map().entry(pair.to_owned()) {
+        Entry::Occupied(mut entry) => {
+            let previous = entry.get();
+            if version.source_ms < previous.source_ms
+                || (previous.update_id > 0 && version.update_id <= previous.update_id)
+            {
+                return false;
+            }
+            entry.insert(version);
+        }
+        Entry::Vacant(slot) => {
+            slot.insert(version);
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn record_ticker_source_ms(pair: &str, source_ms: i64) {
+    advance_ticker_version(pair, TickerVersion { source_ms, update_id: 0 });
 }
 
 fn dynamic_rotation_is_due(session_elapsed: Duration, last_rotation_elapsed: Duration) -> bool {
@@ -196,8 +221,7 @@ impl<const N: usize> DynamicRotations<N> {
     }
 }
 
-/// Publish an L2 top only if it cannot rewind an already newer discovery tick.
-/// Called with the venue price lock held by both WS and REST depth publishers.
+#[cfg(test)]
 pub(crate) fn publish_depth_ticker(
     venue: &mut std::collections::HashMap<String, TickerData>,
     pair: &str,
@@ -205,18 +229,28 @@ pub(crate) fn publish_depth_ticker(
     ask: (f64, f64),
     source_ms: i64,
 ) {
-    if source_ms <= 0 || ticker_source_ms(pair).is_some_and(|current| current > source_ms) {
-        return;
-    }
     if let Some(ticker) = venue.get_mut(pair) {
-        ticker.bid = bid.0;
-        ticker.ask = ask.0;
-        ticker.price = (bid.0 + ask.0) / 2.0;
-        ticker.bid_size = bid.0 * bid.1;
-        ticker.ask_size = ask.0 * ask.1;
-        ticker.last_updated = (source_ms / 1_000) as u64;
-        record_ticker_source_ms(pair, source_ms);
+        publish_top(ticker, pair, bid, ask, TickerVersion { source_ms, update_id: 0 });
     }
+}
+
+fn publish_top(
+    ticker: &mut TickerData,
+    pair: &str,
+    bid: (f64, f64),
+    ask: (f64, f64),
+    version: TickerVersion,
+) -> bool {
+    if !advance_ticker_version(pair, version) {
+        return false;
+    }
+    ticker.bid = bid.0;
+    ticker.ask = ask.0;
+    ticker.price = (bid.0 + ask.0) / 2.0;
+    ticker.bid_size = bid.0 * bid.1;
+    ticker.ask_size = ask.0 * ask.1;
+    ticker.last_updated = (version.source_ms / 1_000) as u64;
+    true
 }
 
 /// All full-book writers, including REST prewarm, share the same ordering
@@ -230,12 +264,17 @@ pub(crate) fn publish_depth_book(
     let (Some(&bid), Some(&ask)) = (book.bids.first(), book.asks.first()) else {
         return false;
     };
-    let source_ms = book.oldest_source_ms();
+    let version = TickerVersion {
+        source_ms: book.oldest_source_ms(),
+        update_id: book.binance_update_id,
+    };
     if !crate::state::store_newer_book(books, format!("binance:{pair}"), book) {
         return false;
     }
     if let Some(mut venue) = prices.get_mut("binance") {
-        publish_depth_ticker(&mut venue, pair, bid, ask, source_ms);
+        if let Some(ticker) = venue.get_mut(pair) {
+            publish_top(ticker, pair, bid, ask, version);
+        }
     }
     true
 }
@@ -1013,8 +1052,16 @@ async fn handler(
 
 #[derive(Deserialize)]
 struct BinanceBookTicker {
-    #[serde(rename = "E", alias = "time", default)]
-    event_ms: i64,
+    #[serde(rename = "st")]
+    market_type: Option<i64>,
+    #[serde(rename = "E")]
+    event_ms: Option<i64>,
+    #[serde(rename = "T")]
+    transaction_ms: Option<i64>,
+    #[serde(rename = "time")]
+    rest_ms: Option<i64>,
+    #[serde(rename = "u", alias = "lastUpdateId", default)]
+    update_id: i64,
     #[serde(rename = "s", alias = "symbol")]
     symbol: String,
     #[serde(rename = "b", alias = "bidPrice")]
@@ -1043,13 +1090,21 @@ fn apply_book_ticker(
     // Receipt time can be newer than an in-flight depth snapshot even
     // when the discovery quote predates it. Never advance the exchange
     // clock from an undated WS or REST row.
-    let event_ms = ticker.event_ms;
+    let (event_ms, transaction_ms) = match (ticker.event_ms, ticker.transaction_ms, ticker.rest_ms) {
+        (Some(event), Some(transaction), None) => (event, transaction),
+        (None, None, Some(time)) => (time, time),
+        _ => return false,
+    };
     if !ticker.symbol.ends_with("USDT")
-        || event_ms <= 0
-        || !(0..=2_000).contains(&(received_ms - event_ms))
+        || ticker.market_type.is_some_and(|kind| kind != 1)
+        || ticker.update_id <= 0
+        || ![event_ms, transaction_ms].into_iter().all(|ms| {
+            ms > 0 && (0..=2_000).contains(&received_ms.saturating_sub(ms))
+        })
     {
         return false;
     }
+    let source_ms = event_ms.min(transaction_ms);
     // While a fresh execution-depth stream owns a candidate, its top of book
     // is authoritative for discovery too. The all-symbol REST/WS ticker can be
     // internally older despite a later response/event timestamp; allowing it
@@ -1072,37 +1127,31 @@ fn apply_book_ticker(
         Ok(value) if value.is_finite() && value > bid => value,
         _ => return false,
     };
-    let bid_quantity = ticker.bid_quantity.parse::<f64>().unwrap_or(0.0);
-    let ask_quantity = ticker.ask_quantity.parse::<f64>().unwrap_or(0.0);
-    if !bid_quantity.is_finite()
-        || !ask_quantity.is_finite()
-        || bid_quantity < 0.0
-        || ask_quantity < 0.0
+    let (Ok(bid_quantity), Ok(ask_quantity)) = (
+        ticker.bid_quantity.parse::<f64>(),
+        ticker.ask_quantity.parse::<f64>(),
+    ) else {
+        return false;
+    };
+    if bid_quantity <= 0.0 || ask_quantity <= 0.0
+        || !(bid * bid_quantity).is_finite() || !(ask * ask_quantity).is_finite()
+        || !(bid + ask).is_finite()
     {
         return false;
     }
-    // Second-precision ordering allowed an older WS/REST quote from the same
-    // second to overwrite a newer one. Preserve exact exchange ordering so a
-    // transient cross-exchange spread cannot be manufactured locally.
-    if ticker_source_ms(&ticker.symbol).is_some_and(|current| current >= event_ms) {
+    let mut new_ticker = TickerData::default();
+    let existing = venue.get_mut(&ticker.symbol);
+    let insert = existing.is_none();
+    let entry = existing.unwrap_or(&mut new_ticker);
+    if entry.last_updated > (source_ms / 1_000) as u64 || !publish_top(
+        entry, &ticker.symbol, (bid, bid_quantity), (ask, ask_quantity),
+        TickerVersion { source_ms, update_id: ticker.update_id },
+    ) {
         return false;
     }
-    let event_secs = (event_ms / 1000) as u64;
-    if venue
-        .get(&ticker.symbol)
-        .is_some_and(|current| current.last_updated > event_secs)
-    {
-        return false;
+    if insert {
+        venue.insert(ticker.symbol, new_ticker);
     }
-    let mid = (bid + ask) / 2.0;
-    record_ticker_source_ms(&ticker.symbol, event_ms);
-    let entry = venue.entry(ticker.symbol).or_default();
-    entry.bid = bid;
-    entry.ask = ask;
-    entry.price = mid;
-    entry.bid_size = bid * bid_quantity;
-    entry.ask_size = ask * ask_quantity;
-    entry.last_updated = event_secs;
     true
 }
 
@@ -2621,7 +2670,7 @@ mod tests {
             },
         )]);
         let payload: BookTickerPayload = serde_json::from_value(serde_json::json!({
-            "E": 1_000_000,
+            "E": 1_000_000, "T": 999_998, "u": 10,
             "s": symbol,
             "b": "100.0",
             "B": "2.0",
@@ -2635,13 +2684,19 @@ mod tests {
         };
         assert!(apply_book_ticker(&mut venue, ticker, 1_000_100, None));
         let updated = &venue[symbol];
+        assert_eq!(ticker_source_ms(symbol), Some(999_998));
+        assert_eq!(updated.last_updated, 999);
         assert_eq!(updated.vol, 42.0);
         assert_eq!(updated.volume_updated_ms, 123_456);
         assert_eq!(updated.bid, 100.0);
         assert_eq!(updated.ask, 101.0);
 
         let stale = BinanceBookTicker {
-            event_ms: 900_000,
+            market_type: None,
+            event_ms: None,
+            transaction_ms: None,
+            rest_ms: Some(900_000),
+            update_id: 900_000,
             symbol: symbol.into(),
             bid: "99".into(),
             ask: "100".into(),
@@ -2650,6 +2705,79 @@ mod tests {
         };
         assert!(!apply_book_ticker(&mut venue, stale, 1_000_100, None));
         assert_eq!(venue[symbol].bid, 100.0);
+    }
+
+    #[test]
+    fn discovery_orders_rest_ws_and_depth_ties_without_renewing_time() {
+        let pair = "TESTDISCOVERYTIEUSDT";
+        let prices = PriceMap::default();
+        prices.insert("binance".into(), HashMap::new());
+        let books = L2OrderbookMap::default();
+        let ws = |e, t, u| serde_json::json!({
+            "s": pair, "E": e, "T": t, "u": u,
+            "b":"0.015815", "B":"123", "a":"0.015824", "A":"456"
+        });
+        let accept = |row: serde_json::Value, at| {
+            apply_book_ticker(
+                &mut prices.get_mut("binance").unwrap(),
+                serde_json::from_value(row).unwrap(), at, Some(&books),
+            )
+        };
+        assert!(accept(ws(10_000, 10_000, 753), 10_144));
+        // Different update IDs and bid prices in the same millisecond.
+        let rest = serde_json::json!({
+            "symbol":pair, "time":10_000, "lastUpdateId":810,
+            "bidPrice":"0.015816", "bidQty":"101", "askPrice":"0.015824", "askQty":"456"
+        });
+        assert!(accept(rest.clone(), 10_624));
+        assert!(!accept(rest, 10_625));
+        assert!(!accept(ws(10_625, 10_624, 810), 10_626));
+        assert!(!accept(ws(10_625, 10_624, 809), 10_626));
+        assert!(!accept(ws(10_625, 9_999, 811), 10_626));
+        assert_eq!(ticker_source_ms(pair), Some(10_000));
+        assert_eq!(prices.get("binance").unwrap()[pair].bid, 0.015816);
+        assert!(publish_depth_book(&books, &prices, pair, L2Snapshot {
+            kucoin_pro: false, kucoin_pro_sequence: 0,
+            binance_update_id: 820, binance_transaction_ms: 10_630,
+            bids: vec![(0.015817, 1.0)], asks: vec![(0.015824, 1.0)],
+            updated_ms: 10_633, received_ms: 10_640,
+        }));
+        // Expiring the execution book cannot lower the discovery sequence.
+        assert!(!accept(ws(11_500, 11_499, 819), 11_510));
+        assert_eq!(ticker_source_ms(pair), Some(10_630));
+        assert_eq!(prices.get("binance").unwrap()[pair].bid, 0.015817);
+        assert!(accept(ws(11_500, 11_499, 821), 11_510));
+        assert_eq!(ticker_source_ms(pair), Some(11_499));
+    }
+
+    #[test]
+    fn invalid_discovery_versions_and_empty_quotes_never_advance_the_clock() {
+        let pair = "TESTDISCOVERYBADUSDT";
+        let mut venue = HashMap::new();
+        let raw = serde_json::json!({
+            "s":pair, "E":9_950, "T":9_910, "u":31, "st":1,
+            "b":"99", "B":"2", "a":"100", "A":"3"
+        });
+        for field in ["E", "T", "u"] {
+            let mut item = raw.clone();
+            item.as_object_mut().unwrap().remove(field);
+            assert!(!apply_book_ticker(&mut venue, serde_json::from_value(item).unwrap(), 10_000, None));
+        }
+        for (field, invalid) in [
+            ("E", serde_json::json!(10_001)), ("T", serde_json::json!(7_999)),
+            ("T", serde_json::json!(10_001)), ("u", serde_json::json!(0)),
+            ("st", serde_json::json!(2)),
+            ("time", serde_json::json!(9_950)), ("A", serde_json::json!("0")),
+            ("B", serde_json::json!("unknown")), ("B", serde_json::json!("1e308")),
+        ] {
+            let mut item = raw.clone();
+            item[field] = invalid;
+            assert!(!apply_book_ticker(&mut venue, serde_json::from_value(item).unwrap(), 10_000, None));
+        }
+        assert!(venue.is_empty());
+        assert_eq!(ticker_source_ms(pair), None);
+        assert!(apply_book_ticker(&mut venue, serde_json::from_value(raw).unwrap(), 10_000, None));
+        assert_eq!(ticker_source_ms(pair), Some(9_910));
     }
 
     #[test]
@@ -2663,7 +2791,7 @@ mod tests {
             },
         )]);
         let raw = serde_json::json!({
-            "s": symbol, "b": "99.99", "B": "1", "a": "100.01", "A": "1"
+            "s": symbol, "b": "99.99", "B": "1", "a": "100.01", "A": "1", "u": 10
         });
         for key in ["E", "time"] {
             for stamp in [None, Some(0), Some(-1)] {
@@ -2692,7 +2820,7 @@ mod tests {
             "bidQty": "2.0",
             "askPrice": "101.0",
             "askQty": "3.0",
-            "time": 1_000_000
+            "time": 1_000_000, "lastUpdateId": 10
         }))
         .unwrap();
         let mut venue = std::collections::HashMap::from([(
@@ -2724,7 +2852,11 @@ mod tests {
             },
         )]);
         let delayed = BinanceBookTicker {
-            event_ms: 1_001_900,
+            market_type: None,
+            event_ms: Some(1_001_900),
+            transaction_ms: Some(1_001_890),
+            rest_ms: None,
+            update_id: 1_001_900,
             symbol: symbol.into(),
             bid: "90".into(),
             ask: "91".into(),
@@ -2741,7 +2873,11 @@ mod tests {
         let symbol = "SAMESECONDUSDT";
         let mut venue = std::collections::HashMap::new();
         let newer = BinanceBookTicker {
-            event_ms: 1_000_900,
+            market_type: None,
+            event_ms: None,
+            transaction_ms: None,
+            rest_ms: Some(1_000_900),
+            update_id: 1_000_900,
             symbol: symbol.into(),
             bid: "100".into(),
             ask: "101".into(),
@@ -2751,7 +2887,11 @@ mod tests {
         assert!(apply_book_ticker(&mut venue, newer, 1_001_000, None));
 
         let older = BinanceBookTicker {
-            event_ms: 1_000_100,
+            market_type: None,
+            event_ms: None,
+            transaction_ms: None,
+            rest_ms: Some(1_000_100),
+            update_id: 1_000_901,
             symbol: symbol.into(),
             bid: "90".into(),
             ask: "91".into(),
@@ -2789,7 +2929,11 @@ mod tests {
             },
         )]);
         let ticker = BinanceBookTicker {
-            event_ms: 1_000_100,
+            market_type: None,
+            event_ms: None,
+            transaction_ms: None,
+            rest_ms: Some(1_000_100),
+            update_id: 1_000_100,
             symbol: "HUSDT".into(),
             bid: "0.06199".into(),
             ask: "0.06200".into(),
@@ -2825,7 +2969,11 @@ mod tests {
         );
         let mut venue = std::collections::HashMap::new();
         let ticker = BinanceBookTicker {
-            event_ms: 1_001_000,
+            market_type: None,
+            event_ms: None,
+            transaction_ms: None,
+            rest_ms: Some(1_001_000),
+            update_id: 1_001_000,
             symbol: symbol.into(),
             bid: "102".into(),
             ask: "103".into(),
