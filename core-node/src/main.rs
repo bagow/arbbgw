@@ -641,6 +641,7 @@ fn funding_watch(
 enum Preparation {
     Full,
     FeesOnly,
+    EmaFeesOnly,
     Skip,
 }
 
@@ -667,30 +668,47 @@ fn preparation_for_profile(
     if watch.prepare && current.prepare {
         return Preparation::Full;
     }
-    let ema_ready = row.spread >= profile.min_entry_spread * DISCOVERY_PREWARM_RATIO
+    let ema_range = row.spread >= profile.min_entry_spread * DISCOVERY_PREWARM_RATIO
         && row.spread <= profile.max_entry_spread
         && risk::directional_structural_regime_is_stable(
             row.structural_verified, row.has_structural_spread,
             row.structural_min, row.structural_max,
-        )
-        && risk::configured_structural_reserve(
-            profile.min_structural_deviation, row.structural_verified, row.structural_spread,
-        ).is_some_and(|reserve| {
-            let fee = |exchange| engine::utils::get_exchange_fee(exchange, &row.pair, default_fee, ctx);
-            risk::prewarm_execution_budget(
-                row.spread, profile.min_entry_spread, profile.max_entry_spread,
-                reserve, profile.min_structural_deviation,
-                l1_break_even_pct(row, fee(&row.exchange_a), fee(&row.exchange_b)),
-                DISCOVERY_PREWARM_RATIO,
-            ).is_some()
-        });
-    if ema_ready {
-        Preparation::Full
-    } else if watch.check_fees_only && current.check_fees_only {
+        );
+    let fallback = if watch.check_fees_only && current.check_fees_only {
         Preparation::FeesOnly
-    } else {
-        Preparation::Skip
+    } else { Preparation::Skip };
+    if !ema_range {
+        return fallback;
     }
+    let Some(reserve) = risk::configured_structural_reserve(
+        profile.min_structural_deviation, row.structural_verified, row.structural_spread,
+    ) else { return fallback; };
+    let fits = |a, b| {
+        risk::prewarm_execution_budget(
+            row.spread, profile.min_entry_spread, profile.max_entry_spread,
+            reserve, profile.min_structural_deviation, l1_break_even_pct(row, a, b),
+            DISCOVERY_PREWARM_RATIO,
+        ).is_some()
+    };
+    let fee = |exchange| engine::utils::get_exchange_fee(exchange, &row.pair, default_fee, ctx);
+    if fits(fee(&row.exchange_a), fee(&row.exchange_b)) {
+        return Preparation::Full;
+    }
+    // The caller already checked turnover, enabled venues and the exact lot.
+    // Only spend idle capacity inside the profile's actual spread window.
+    if row.spread < profile.min_entry_spread || row.spread <= risk::FUNDING_CAPTURE_MAX_BASIS_PCT
+        || fallback != Preparation::Skip
+    {
+        return fallback;
+    }
+    // Test whether cheaper unknown fees could change *preparation*. Retain
+    // any known leg, the entire baseline and expected IOC slippage. These
+    // lower bounds never leave this function or price an order.
+    let cached = |ex| engine::utils::cached_taker_fee(ex, &row.pair, ctx, now);
+    let (a, b) = (cached(&row.exchange_a), cached(&row.exchange_b));
+    if (a.is_none() || b.is_none()) && fits(a.unwrap_or(0.0), b.unwrap_or(0.0)) {
+        Preparation::EmaFeesOnly
+    } else { Preparation::Skip }
 }
 
 /// The book archive requires both sides, so it cannot explain a missing
@@ -1723,6 +1741,7 @@ async fn main() -> Result<()> {
                         let mut unavailable_grids = 0u64;
                         let mut tradifi_grids = 0u64;
                         let mut fee_probes = Vec::new();
+                        let mut ema_fee_probes = Vec::new();
                         let mut binance_depth_prewarm_scheduled = false;
                         let mut kucoin_depth_prewarm_scheduled = false;
                         for &(row, watch, priority) in &ranked {
@@ -1742,6 +1761,7 @@ async fn main() -> Result<()> {
                                 continue;
                             }
                             let mut fee_profile = None;
+                            let mut ema_fee_profile = None;
                             let wanted_profile = real_profiles.iter().find(|profile| {
                                 if !profile.is_active || profile.strategy_type != "ema"
                                     || profile.disabled_exchanges.contains(&row.exchange_a)
@@ -1760,12 +1780,18 @@ async fn main() -> Result<()> {
                                         fee_profile = Some(profile.leverage);
                                         false
                                     }
+                                    Preparation::EmaFeesOnly => {
+                                        ema_fee_profile = Some(profile.leverage);
+                                        false
+                                    }
                                     Preparation::Skip => false,
                                 }
                             });
                             let Some(wanted_profile) = wanted_profile else {
                                 if let Some(leverage) = fee_profile {
                                     fee_probes.push((row, leverage));
+                                } else if let Some(leverage) = ema_fee_profile {
+                                    ema_fee_probes.push((row, leverage));
                                 }
                                 continue;
                             };
@@ -1853,8 +1879,17 @@ async fn main() -> Result<()> {
                                 leverage as f64, 0, CandidateTask::ProbeFees,
                                 t_http.clone(), t_keys.clone(), t_e_ctx.clone(),
                             )
-                        }) {
-                            schedule(CandidateTask::RenewFees);
+                        }) && !schedule(CandidateTask::RenewFees) {
+                            // Fee discovery must yield to all existing checks.
+                            for (row, leverage) in ema_fee_probes {
+                                if engine::managed::prewarm_candidate(
+                                    &row.exchange_a, &row.exchange_b, &row.pair,
+                                    leverage as f64, 0, CandidateTask::ProbeEmaFees,
+                                    t_http.clone(), t_keys.clone(), t_e_ctx.clone(),
+                                ) {
+                                    break;
+                                }
+                            }
                         }
 
                         // Keep a bounded public L2 head start for the best
@@ -2977,8 +3012,54 @@ mod diagnostic_l2_tests {
         // 0.05% EMA + 0.18% prewarm deviation + 0.30% equal-notional floor.
         // The remaining 0.0006 percentage points cover only the cheaper short.
         row.spread = 0.5306;
-        assert_eq!(prepare(&row), Preparation::Skip);
+        // The known price still fails full preparation. Unknown fees can
+        // only qualify for the last, rate-only slot.
+        assert_eq!(prepare(&row), Preparation::EmaFeesOnly);
         row.direction = "binance>kucoin".into();
+        assert_eq!(prepare(&row), Preparation::Full);
+    }
+
+    #[test]
+    fn ema_fee_lookup_only_when_an_unknown_leg_can_change_preparation() {
+        let ctx = state::EngineContext::default();
+        let now = engine::utils::now_ms();
+        let p = settings::TradingSettings {
+            min_entry_spread: 1.0, min_structural_deviation: 0.35, ..profile()
+        };
+        let row = shared::SpreadRow {
+            pair: "DOSUSDT".into(), direction: "binance>kucoin".into(),
+            has_structural_spread: true, structural_spread: 1.003,
+            structural_min: 0.01, structural_max: 2.0, spread: 1.38719, ..unstable_row()
+        };
+        let prepare = |r: &shared::SpreadRow| {
+            preparation_for_profile(r, &p, FundingWatch::default(), &ctx, 0.0005, now)
+        };
+        assert_eq!(prepare(&row), Preparation::EmaFeesOnly);
+        for rejected in [
+            shared::SpreadRow { structural_verified: false, ..row.clone() },
+            shared::SpreadRow { has_structural_spread: false, ..row.clone() },
+            shared::SpreadRow { spread: 0.99, structural_spread: 0.65, ..row.clone() },
+            shared::SpreadRow { spread: 5.01, ..row.clone() },
+            // No room after the baseline, 40% deviation and 4x slippage.
+            shared::SpreadRow { spread: 1.22, ..row.clone() },
+        ] {
+            assert_eq!(prepare(&rejected), Preparation::Skip);
+        }
+        let put = |venue: &str, rate, at| {
+            let key = engine::utils::exchange_pair_key(venue, &row.pair);
+            ctx.fee_rates.insert(key.clone(), rate);
+            ctx.fee_updated_ms.insert(key, at);
+        };
+        // A known expensive leg alone rules out even a free peer.
+        put("binance", 0.001, now);
+        assert_eq!(prepare(&row), Preparation::Skip);
+        put("binance", 0.0005, now);
+        assert_eq!(prepare(&row), Preparation::EmaFeesOnly);
+        put("kucoin", 0.0006, now);
+        assert_eq!(prepare(&row), Preparation::Skip);
+        put("kucoin", 0.0002, now - engine::utils::FEE_TTL_MS - 1);
+        assert_eq!(prepare(&row), Preparation::EmaFeesOnly);
+        put("kucoin", 0.0002, now);
         assert_eq!(prepare(&row), Preparation::Full);
     }
 

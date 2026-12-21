@@ -7,6 +7,7 @@ use super::{
     journal::{aggregate, EntryReservation, Journal, JournalOrder, ManagedTrade, Plan},
     orders::{OrderObservation, OrderRequest, OrderState},
     real::ExchangeKeys,
+    scanner::ConfirmedSignal,
     utils::now_ms,
 };
 use crate::state::{EngineContext, PriceMap};
@@ -392,16 +393,26 @@ fn preflight_fee_coverage_ms(entry_ms: i64, now: i64, retry_at: i64) -> i64 {
 pub(crate) enum CandidateTask {
     Full,
     ProbeFees,
+    ProbeEmaFees,
     RenewFees,
 }
 
 impl CandidateTask {
     fn fee_coverage(self, holding: i64, now: i64, retry_at: i64) -> i64 {
         match self {
-            Self::ProbeFees => 0,
+            Self::ProbeFees | Self::ProbeEmaFees => 0,
             Self::Full | Self::RenewFees => {
                 preflight_fee_coverage_ms(entry_fee_coverage_ms(holding), now, retry_at)
             }
+        }
+    }
+
+    fn fee_metric(self) -> Option<&'static str> {
+        match self {
+            Self::Full => None,
+            Self::ProbeFees => Some("funding_fee_probes_total"),
+            Self::ProbeEmaFees => Some("ema_fee_probes_total"),
+            Self::RenewFees => Some("candidate_fee_renewals_total"),
         }
     }
 
@@ -448,7 +459,8 @@ async fn actual_taker_fee(
         return Err(format!("Invalid {exchange}:{pair} taker fee"));
     }
     ctx.fee_rates.insert(cache_key.clone(), value);
-    ctx.fee_updated_ms.insert(cache_key, now_ms());
+    // Transport time must not extend coverage past the requested window.
+    ctx.fee_updated_ms.insert(cache_key, now);
     Ok(value)
 }
 
@@ -1097,9 +1109,19 @@ pub(crate) fn prewarm_candidate(
         return false;
     }
     let coverage = match task {
-        CandidateTask::ProbeFees => 0,
+        CandidateTask::ProbeFees | CandidateTask::ProbeEmaFees => 0,
         _ => entry_fee_coverage_ms(max_holding_ms),
     };
+    // A fee-only job may have finished between ranking and this reservation.
+    // A fresh pair of rates needs no request, even without leverage or orders.
+    if task == CandidateTask::ProbeEmaFees {
+        let now = now_ms();
+        if [exchange_a, exchange_b].iter().all(|ex| {
+            super::utils::cached_taker_fee(ex, pair, &ctx, now).is_some()
+        }) {
+            return false;
+        }
+    }
     let ready = candidate_is_prepared(exchange_a, exchange_b, pair, leverage, coverage, &ctx);
     // Only use the idle renewal pass for a pair still ready for admission.
     // A regular job skips any pair that is already prepared.
@@ -1209,23 +1231,18 @@ pub(crate) fn prewarm_candidate(
             }
             _ => Err("connector unavailable".to_string()),
         };
-        match result {
-            Ok(()) if fees_only => {
-                let metric = if task == CandidateTask::RenewFees {
-                    "candidate_fee_renewals_total"
-                } else {
-                    "funding_fee_probes_total"
-                };
+        match (result, task.fee_metric()) {
+            (Ok(()), Some(metric)) => {
                 *ctx.scanner_status.entry(metric.into()).or_insert(0) += 1;
             }
-            Ok(()) => tracing::info!(
+            (Ok(()), None) => tracing::info!(
                 "[managed] Candidate prewarm ready for {} {}-{} in {}ms",
                 pair,
                 exchange_a,
                 exchange_b,
                 now_ms().saturating_sub(started_ms),
             ),
-            Err(error) => tracing::warn!(
+            (Err(error), _) => tracing::warn!(
                 "[managed] Candidate prewarm incomplete for {} {}-{}: {}",
                 pair,
                 exchange_a,
@@ -1425,8 +1442,8 @@ fn entry_poll_delay(
     })
 }
 
-pub fn propose(
-    signals: Vec<TradeSignal>,
+pub(crate) fn propose(
+    signals: Vec<ConfirmedSignal>,
     settings: Vec<TradingSettings>,
     prices: PriceMap,
     http: Client,
@@ -1454,7 +1471,7 @@ pub fn propose(
     });
 }
 async fn enter(
-    signals: Vec<TradeSignal>,
+    signals: Vec<ConfirmedSignal>,
     settings: Vec<TradingSettings>,
     prices: &PriceMap,
     http: &Client,
@@ -1465,7 +1482,8 @@ async fn enter(
     scan_started: std::time::Instant,
 ) -> anyhow::Result<()> {
     // Existing unowned positions must be reconciled, not silently absorbed by a new trade.
-    for mut s in signals.into_iter().take(3) {
+    for confirmed in signals.into_iter().take(3) {
+        let s = &confirmed.signal;
         let entry_clock = std::time::Instant::now();
         record_entry_decision(ctx, "signal_received");
         if ctx.is_killed.load(Ordering::Acquire) {
@@ -1542,7 +1560,7 @@ async fn enter(
         // account snapshots are refreshed independently. Any missing or stale
         // prerequisite fails closed instead of turning a fleeting edge into a
         // seconds-long REST transaction.
-        if !entry_prepared(ctx, &s, &p) {
+        if !entry_prepared(ctx, s, &p) {
             record_entry_decision(ctx, "rejected_candidate_not_prepared");
             continue;
         }
@@ -1552,18 +1570,16 @@ async fn enter(
             record_entry_decision(ctx, "rejected_existing_position");
             continue;
         }
-        let fee_key_a = super::utils::exchange_pair_key(&s.exchange_a, &s.pair);
-        let fee_key_b = super::utils::exchange_pair_key(&s.exchange_b, &s.pair);
-        let (fee_a, fee_b) = match (
-            ctx.fee_rates.get(&fee_key_a).map(|value| *value),
-            ctx.fee_rates.get(&fee_key_b).map(|value| *value),
-        ) {
-            (Some(a), Some(b)) => (a, b),
-            _ => {
-                record_entry_decision(ctx, "rejected_fee_cache");
+        // A fee renewal can finish while this task waits to run. Repricing
+        // only the last quote cannot validate the previous EMA observations.
+        let (fee_a, fee_b) = match confirmed.entry_fees(ctx) {
+            Ok(rates) => rates,
+            Err(reason) => {
+                record_entry_decision(ctx, reason);
                 continue;
             }
         };
+        let mut s = confirmed.signal;
         let (available_a, available_b) = match (
             ctx.margin_balances.get(&s.exchange_a).map(|value| *value),
             ctx.margin_balances.get(&s.exchange_b).map(|value| *value),
@@ -2765,6 +2781,11 @@ mod transport_tests {
         assert!(!fee_covers_window(stamp, now + 100, required(now + 100)));
         assert!(fee_covers_window(now + 200, now + 500, entry));
         assert_eq!(CandidateTask::ProbeFees.fee_coverage(holding, now, retry), 0);
+        assert_eq!(CandidateTask::ProbeEmaFees.fee_coverage(holding, now, retry), 0);
+        assert!(CandidateTask::ProbeEmaFees.fees_only());
+        assert_eq!(CandidateTask::ProbeEmaFees.fee_metric(), Some("ema_fee_probes_total"));
+        assert_eq!(CandidateTask::ProbeFees.fee_metric(), Some("funding_fee_probes_total"));
+        assert_eq!(CandidateTask::Full.fee_metric(), None);
         assert_eq!(CandidateTask::Full.fee_coverage(holding, now, retry), required(now));
         assert!(CandidateTask::RenewFees.fees_only());
         assert!(!CandidateTask::Full.fees_only());

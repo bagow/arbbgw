@@ -193,13 +193,28 @@ fn ordered_fees(short_a: bool, a: f64, b: f64) -> [f64; 2] {
     if short_a { [a, b] } else { [b, a] }
 }
 
-fn priced_fees_match(ctx: &EngineContext, signal: &TradeSignal, expected: [f64; 2]) -> bool {
-    let fee = |exchange| {
-        let key = super::utils::exchange_pair_key(exchange, &signal.pair);
-        ctx.fee_rates.get(&key).map(|value| *value)
-    };
-    fee(&signal.exchange_a).zip(fee(&signal.exchange_b))
-        .is_some_and(|(a, b)| ordered_fees(signal.is_a_higher, a, b) == expected)
+/// Only the in-memory handoff needs the two rates that qualified the EMA window.
+/// The journal separately records the fees used at reservation.
+pub(crate) struct ConfirmedSignal {
+    pub(super) signal: TradeSignal,
+    ema_fees: Option<[f64; 2]>,
+}
+
+impl ConfirmedSignal {
+    /// Read each rate once, after readiness, and return those exact values
+    /// in A/B order for pricing. Funding keeps its own settlement checks.
+    pub(super) fn entry_fees(&self, ctx: &EngineContext) -> Result<(f64, f64), &'static str> {
+        let s = &self.signal;
+        let fee = |exchange| {
+            let key = super::utils::exchange_pair_key(exchange, &s.pair);
+            ctx.fee_rates.get(&key).map(|value| *value).ok_or("rejected_fee_cache")
+        };
+        let (a, b) = (fee(&s.exchange_a)?, fee(&s.exchange_b)?);
+        if !s.funding_capture && self.ema_fees != Some(ordered_fees(s.is_a_higher, a, b)) {
+            return Err("rejected_confirmation_fee_change");
+        }
+        Ok((a, b))
+    }
 }
 
 fn confirmation_route(signal: &TradeSignal) -> String {
@@ -738,14 +753,14 @@ fn scannable_routes<'a>(
 }
 
 /// Core logic of token analysis: translates bare `SpreadRow` into ready-to-execute `TradeSignal`.
-pub fn generate_signals(
+pub(crate) fn generate_signals(
     spreads: &[SpreadRow],
     prices: &PriceMap,
     profiles: &[TradingSettings],
     keys: &ExchangeKeys,
     e_ctx: &EngineContext,
     ts: &TechnicalSettings,
-) -> Vec<TradeSignal> {
+) -> Vec<ConfirmedSignal> {
     let mut ranked = Vec::new();
     let mut emitted_pairs = HashSet::new();
     let mut l2_pending_rows = 0u64;
@@ -1392,7 +1407,9 @@ pub fn generate_signals(
             confirmations.remove(&route_key);
             // A refresh may have finished between pricing and readiness.
             // Start over if its actual rates differ from the priced rates.
-            if ema_fees.is_some_and(|fees| !priced_fees_match(e_ctx, &signal, fees)) {
+            let confirmed = ConfirmedSignal { signal, ema_fees };
+            let signal = &confirmed.signal;
+            if !signal.funding_capture && confirmed.entry_fees(e_ctx).is_err() {
                 confirmation_rule_resets += 1;
                 continue;
             }
@@ -1414,7 +1431,7 @@ pub fn generate_signals(
                 );
             }
             signals_after_preflight += u64::from(after_preflight);
-            signals.push(signal);
+            signals.push(confirmed);
         } else {
             confirmation_preflight_deferrals += u64::from(action == ConfirmationAction::Deferred);
             confirmations.insert(route_key, PendingConfirmation {
@@ -1429,7 +1446,7 @@ pub fn generate_signals(
     confirmations.retain(|key, _| observed_confirmation_keys.contains(key));
     let funding_capture_signals = signals
         .iter()
-        .filter(|signal| signal.funding_capture)
+        .filter(|confirmed| confirmed.signal.funding_capture)
         .count();
     // Candidate-depth fetches finish asynchronously and publish their own
     // counts and last latency or age measurements. Preserve them until
@@ -2064,12 +2081,68 @@ mod l2_gate_tests {
         for (venue, fee) in [("kucoin", 0.0006), ("binance", 0.0005)] {
             ctx.fee_rates.insert(crate::engine::utils::exchange_pair_key(venue, &signal.pair), fee);
         }
-        assert!(priced_fees_match(&ctx, &signal, expected));
         let key = crate::engine::utils::exchange_pair_key("kucoin", &signal.pair);
+        let confirmed = ConfirmedSignal { signal, ema_fees: Some(expected) };
+        assert_eq!(confirmed.entry_fees(&ctx), Ok((0.0006, 0.0005)));
         ctx.fee_rates.insert(key.clone(), 0.0007);
-        assert!(!priced_fees_match(&ctx, &signal, expected));
+        assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_confirmation_fee_change"));
         ctx.fee_rates.remove(&key);
-        assert!(!priced_fees_match(&ctx, &signal, expected));
+        assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_fee_cache"));
+    }
+
+    #[test]
+    fn fee_renewal_after_emit_can_invalidate_the_middle_of_an_ema_window() {
+        use crate::engine::scanner_common::{directional_ioc_break_even_pct, entry_execution_budget};
+        let ctx = EngineContext::default();
+        let mut signal = crate::engine::journal::tests::plan().signal;
+        signal.exchange_a = "binance".into();
+        signal.exchange_b = "kucoin".into();
+        signal.is_a_higher = true;
+        let a = crate::engine::utils::exchange_pair_key("binance", &signal.pair);
+        let b = crate::engine::utils::exchange_pair_key("kucoin", &signal.pair);
+        ctx.fee_rates.insert(a.clone(), 0.0004);
+        ctx.fee_rates.insert(b.clone(), 0.0006);
+        let clears = |spread, sell_fee| {
+            let cost = directional_ioc_break_even_pct(sell_fee, 0.0006, true, spread);
+            entry_execution_budget(spread, 1.0, 5.0, 0.86, 0.35, cost).is_some()
+        };
+        let mut previous = None;
+        for (now, spread) in [(1_000, 1.52), (1_250, 1.50), (1_500, 1.52)] {
+            assert!(clears(spread, 0.0004));
+            let (state, full) = advance_entry_confirmation(previous, now, spread, now, now, 6.0);
+            assert_eq!(full, now == 1_500);
+            previous = Some(state);
+        }
+        let confirmed = ConfirmedSignal { signal, ema_fees: Some([0.0004, 0.0006]) };
+        assert_eq!(confirmed.entry_fees(&ctx), Ok((0.0004, 0.0006)));
+        ctx.fee_rates.insert(a.clone(), 0.0005);
+        assert!(clears(1.52, 0.0005));
+        assert!(!clears(1.50, 0.0005));
+        assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_confirmation_fee_change"));
+        // The same sum on different venues does not preserve the checked rates.
+        ctx.fee_rates.insert(b, 0.0005);
+        assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_confirmation_fee_change"));
+    }
+
+    #[test]
+    fn only_a_funding_capture_can_enter_without_confirmed_ema_fees() {
+        let ctx = EngineContext::default();
+        let mut confirmed = ConfirmedSignal {
+            signal: crate::engine::journal::tests::plan().signal,
+            ema_fees: None,
+        };
+        let signal = &confirmed.signal;
+        let a = crate::engine::utils::exchange_pair_key(&signal.exchange_a, &signal.pair);
+        let b = crate::engine::utils::exchange_pair_key(&signal.exchange_b, &signal.pair);
+        ctx.fee_rates.insert(a.clone(), 0.0005);
+        ctx.fee_rates.insert(b, 0.0006);
+        assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_confirmation_fee_change"));
+        confirmed.signal.funding_capture = true;
+        assert_eq!(confirmed.entry_fees(&ctx), Ok((0.0005, 0.0006)));
+        ctx.fee_rates.insert(a.clone(), 0.0004);
+        assert_eq!(confirmed.entry_fees(&ctx), Ok((0.0004, 0.0006)));
+        ctx.fee_rates.remove(&a);
+        assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_fee_cache"));
     }
 
     fn deferred_observation() -> EntryConfirmation {

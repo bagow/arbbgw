@@ -122,21 +122,29 @@ pub fn get_exchange_fee(
     } else {
         default_fee
     };
+    cached_taker_fee(exchange, pair, e_ctx, now_ms()).unwrap_or(fallback)
+}
+
+/// An estimate used for discovery must never masquerade as an account quote.
+pub(crate) fn cached_taker_fee(
+    exchange: &str,
+    pair: &str,
+    e_ctx: &crate::state::EngineContext,
+    now: i64,
+) -> Option<f64> {
     let key = exchange_pair_key(exchange, pair);
-    let now = now_ms();
     let fresh = e_ctx
         .fee_updated_ms
         .get(&key)
-        .is_some_and(|stamp| now >= *stamp && now - *stamp <= FEE_TTL_MS);
+        .is_some_and(|stamp| *stamp > 0 && now >= *stamp && now - *stamp <= FEE_TTL_MS);
     if !fresh {
-        return fallback;
+        return None;
     }
     e_ctx
         .fee_rates
         .get(&key)
         .map(|v| *v)
         .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 0.01)
-        .unwrap_or(fallback)
 }
 
 /// Static liquidity ranking for exchanges.
@@ -275,6 +283,26 @@ mod tests {
     #[test]
     fn exchange_pair_key_is_stable() {
         assert_eq!(exchange_pair_key("gate", "BTCUSDT"), "gate:BTCUSDT");
+    }
+
+    #[test]
+    fn fee_discovery_distinguishes_zero_from_unknown_or_expired_rates() {
+        let ctx = crate::state::EngineContext::default();
+        let key = "kucoin:DOSUSDT";
+        let at = 1_000;
+        let rate = |now| cached_taker_fee("kucoin", "DOSUSDT", &ctx, now);
+        assert_eq!(rate(at), None);
+        ctx.fee_rates.insert(key.into(), 0.0);
+        assert_eq!(rate(at), None);
+        ctx.fee_updated_ms.insert(key.into(), at);
+        assert_eq!(rate(at - 1), None);
+        assert_eq!(rate(at), Some(0.0));
+        assert_eq!(rate(at + FEE_TTL_MS), Some(0.0));
+        assert_eq!(rate(at + FEE_TTL_MS + 1), None);
+        for invalid in [f64::NAN, -0.001, 0.011] {
+            ctx.fee_rates.insert(key.into(), invalid);
+            assert_eq!(rate(at), None);
+        }
     }
 
     #[test]
