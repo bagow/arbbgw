@@ -1,4 +1,5 @@
 use crate::engine::real::ExchangeKeys;
+use crate::engine::scanner_common::intra_spread_within_limit;
 use crate::engine::utils::{
     cooldown_active, get_exchange_fee, local_timestamp_is_fresh, now_ms, now_secs,
 };
@@ -947,20 +948,10 @@ pub(crate) fn generate_signals(
                 .get(exchange)
                 .and_then(|map| map.get(&row.pair).map(|data| (data.bid, data.ask)))
         };
-        match (top_of_book(&row.exchange_a), top_of_book(&row.exchange_b)) {
-            (Some((bid_a, ask_a)), Some((bid_b, ask_b))) => {
-                let intra_a = (ask_a - bid_a) / bid_a.max(1e-12) * 100.0;
-                let intra_b = (ask_b - bid_b) / bid_b.max(1e-12) * 100.0;
-                if intra_a > ts.intra_spread_max_pct || intra_b > ts.intra_spread_max_pct {
-                    window_ticker += price_row;
-                    if worth_diag {
-                        tracing::debug!("[scanner] REJECT {} spread={:.4}% -> intra_spread too wide ({:.2}%/{:.2}% > max {:.2}%)", row.pair, row.spread, intra_a, intra_b, ts.intra_spread_max_pct);
-                    }
-                    continue;
-                }
-            }
-            _ => {
-                window_ticker += price_row;
+        let widths_ok = || {
+            let (Some((bid_a, ask_a)), Some((bid_b, ask_b))) =
+                (top_of_book(&row.exchange_a), top_of_book(&row.exchange_b))
+            else {
                 if worth_diag {
                     tracing::debug!(
                         "[scanner] REJECT {} spread={:.4}% -> no price data for {}/{}",
@@ -970,10 +961,22 @@ pub(crate) fn generate_signals(
                         row.exchange_b
                     );
                 }
-                continue;
+                return false;
+            };
+            let valid = intra_spread_within_limit(bid_a, ask_a, ts.intra_spread_max_pct)
+                && intra_spread_within_limit(bid_b, ask_b, ts.intra_spread_max_pct);
+            if !valid && worth_diag {
+                tracing::debug!(
+                    "[scanner] REJECT {} spread={:.4}% -> intra_spread invalid or too wide (bid/ask {bid_a}/{ask_a} and {bid_b}/{ask_b}, max {}%)",
+                    row.pair, row.spread, ts.intra_spread_max_pct,
+                );
             }
+            valid
+        };
+        if !widths_ok() {
+            window_ticker += price_row;
+            continue;
         }
-
 
         // Discovery quotes only nominate candidates. Do not create an order
         // signal until both venues have a fresh executable-depth snapshot. In
@@ -1064,31 +1067,9 @@ pub(crate) fn generate_signals(
 
         // Re-check the intra-book width against the freshest top of book: a
         // concurrent venue update may have widened it since the first check.
-        match (top_of_book(&row.exchange_a), top_of_book(&row.exchange_b)) {
-            (Some((bid_a, ask_a)), Some((bid_b, ask_b))) => {
-                let intra_a = (ask_a - bid_a) / bid_a.max(1e-12) * 100.0;
-                let intra_b = (ask_b - bid_b) / bid_b.max(1e-12) * 100.0;
-                if intra_a > ts.intra_spread_max_pct || intra_b > ts.intra_spread_max_pct {
-                    window_ticker += price_row;
-                    if worth_diag {
-                        tracing::debug!("[scanner] REJECT {} spread={:.4}% -> intra_spread too wide ({:.2}%/{:.2}% > max {:.2}%)", row.pair, row.spread, intra_a, intra_b, ts.intra_spread_max_pct);
-                    }
-                    continue;
-                }
-            }
-            _ => {
-                window_ticker += price_row;
-                if worth_diag {
-                    tracing::debug!(
-                        "[scanner] REJECT {} spread={:.4}% -> no price data for {}/{}",
-                        row.pair,
-                        row.spread,
-                        row.exchange_a,
-                        row.exchange_b
-                    );
-                }
-                continue;
-            }
+        if !widths_ok() {
+            window_ticker += price_row;
+            continue;
         }
 
         let min_age_secs = ts.min_listing_age_days * 24 * 3600;

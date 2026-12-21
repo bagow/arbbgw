@@ -56,6 +56,14 @@ def row(**updates):
 
 
 class CandidateClassificationTests(unittest.TestCase):
+    def test_inclusive_ask_ceiling_and_invalid_books(self):
+        for side in "AB":
+            for ask, ok in ((0.31061, True), (0.31062, True), (0.31063, False),
+                            (0.31, False), (0.30, False), (float("inf"), False)):
+                with self.subTest(side=side, ask=ask):
+                    sample = row(**{"bid" + side: 0.31, "ask" + side: ask})
+                    self.assertEqual(classify(sample, {}, CONFIG)["intra_gate"], ok)
+
     def test_full_candidate_reserves_fees_and_expected_slippage(self):
         result = classify(
             row(), {"binance:ONEUSDT": 0.0005, "kucoin:ONEUSDT": 0.0006}, CONFIG

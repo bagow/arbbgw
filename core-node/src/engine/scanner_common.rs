@@ -247,6 +247,24 @@ pub fn hard_stop_entry_is_compatible(
                 > -hard_stop_percent + 2.0 * entry_slippage_limit_per_leg_pct)
 }
 
+/// Inclusive, bid-relative width limit used by discovery and both scanner
+/// reads. Computing a percentage from rounded quotes can exceed the limit
+/// even when the ask is exactly at the highest permitted price.
+#[inline]
+pub(crate) fn intra_spread_within_limit(bid: f64, ask: f64, limit_pct: f64) -> bool {
+    if !bid.is_finite()
+        || !ask.is_finite()
+        || !limit_pct.is_finite()
+        || bid <= 0.0
+        || ask <= bid
+        || limit_pct <= 0.0
+    {
+        return false;
+    }
+    let max_ask = bid * (1.0 + limit_pct / 100.0);
+    max_ask.is_finite() && ask <= max_ask
+}
+
 /// Sum the two half-widths relative to each venue's midpoint. Use the
 /// same arithmetic for discovery and both levels of execution checks.
 pub(crate) fn close_cross_cost_pct(a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -553,6 +571,28 @@ pub fn check_listing_age(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intra_spread_accepts_the_exact_init_limit_and_nothing_above() {
+        // INITUSDT, KuCoin. The 62-tick width is exactly 0.20% of the bid.
+        let accepted = |ask| intra_spread_within_limit(0.31000, ask, 0.2);
+        assert!(accepted(0.31061));
+        assert!(accepted(0.31062));
+        assert!(!accepted(f64::from_bits(0.31062_f64.to_bits() + 1)));
+        assert!(!accepted(0.31063));
+    }
+
+    #[test]
+    fn intra_spread_rejects_invalid_quotes_limits_and_overflow() {
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            assert!(!intra_spread_within_limit(invalid, 0.31062, 0.2));
+            assert!(!intra_spread_within_limit(0.31000, invalid, 0.2));
+            assert!(!intra_spread_within_limit(0.31000, 0.31062, invalid));
+        }
+        assert!(!intra_spread_within_limit(0.31000, 0.31000, 0.2));
+        assert!(!intra_spread_within_limit(0.31000, 0.30999, 0.2));
+        assert!(!intra_spread_within_limit(f64::MAX * 0.75, f64::MAX, 100.0));
+    }
 
     #[test]
     fn ioc_break_even_uses_expected_cost_not_price_limit_ceiling() {

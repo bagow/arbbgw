@@ -507,7 +507,8 @@ pub fn compute_spreads_with_rechecks(
     ctx: &EngineContext,
     profiles: &[TradingSettings],
 ) -> (Vec<SpreadRow>, Vec<(String, String, String)>, Vec<WidthWatch>) {
-    use crate::engine::{funding_guard, scanner_common::FUNDING_CAPTURE_MAX_BASIS_PCT};
+    use crate::engine::funding_guard;
+    use crate::engine::scanner_common::{intra_spread_within_limit, FUNDING_CAPTURE_MAX_BASIS_PCT};
     use std::sync::atomic::{AtomicI64, Ordering};
     static LAST_DIAG: AtomicI64 = AtomicI64::new(0);
 
@@ -554,7 +555,6 @@ pub fn compute_spreads_with_rechecks(
         blacklist.contains(sym) || blacklist.iter().any(|bl| sym.eq_ignore_ascii_case(bl))
     };
     let max_stale = ts.stale_secs.min(5);
-    let max_intra_mult = 1.0 + ts.intra_spread_max_pct / 100.0;
     // A NaN or non-positive tau (a DB value can parse as NaN) would make every
     // EMA NaN; f64::max then launders it into a finite zero reserve. Treat it
     // as no structural evidence instead.
@@ -640,15 +640,17 @@ pub fn compute_spreads_with_rechecks(
                     cnt_invalid_price += 1;
                     continue;
                 }
-                let wide_a = data_a.ask > data_a.bid * max_intra_mult;
-                let wide_b = data_b.ask > data_b.bid * max_intra_mult;
+                let wide_a =
+                    !intra_spread_within_limit(data_a.bid, data_a.ask, ts.intra_spread_max_pct);
+                let wide_b =
+                    !intra_spread_within_limit(data_b.bid, data_b.ask, ts.intra_spread_max_pct);
                 let width_rejected = wide_a || wide_b;
                 if width_rejected {
                     cnt_intra_spread += 1;
                     // A single venue can tighten before the first WS snapshot.
-                    let watch_mult = 1.0 + WIDTH_WATCH_MAX_PCT / 100.0;
                     if profiles.is_empty() || !tau_valid || !crossings_ready || (wide_a && wide_b)
-                        || data_a.ask > data_a.bid * watch_mult || data_b.ask > data_b.bid * watch_mult
+                        || !intra_spread_within_limit(data_a.bid, data_a.ask, WIDTH_WATCH_MAX_PCT)
+                        || !intra_spread_within_limit(data_b.bid, data_b.ask, WIDTH_WATCH_MAX_PCT)
                         || data_a.vol <= 0.0 || data_b.vol <= 0.0
                         || data_a.vol < min_v || data_b.vol < min_v
                     {

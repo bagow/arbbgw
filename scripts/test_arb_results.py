@@ -186,9 +186,10 @@ class ResultsTests(unittest.TestCase):
         row = dict(pair="TESTUSDT", direction="kucoin>binance", recorded_ms=now - 123,
                    quantity=270, gross_pct=2.06635, required_pct=1.2712, stop_pct=-0.5,
                    floor_pct=-0.42, stop_net_pct=-0.50969, shortfall_pp=0.08969,
-                   at_or_below_stop=3, reserve_only=0)
+                   at_or_below_stop=3, reserve_only=0, one_tick_net_pct=-0.31312)
         analysis["stop_rejections"] = [row, dict(row, direction="binance>kucoin", at_or_below_stop=1,
-                                                reserve_only=2, stop_net_pct=-0.4201, shortfall_pp=0.0001)]
+                                                reserve_only=2, stop_net_pct=-0.4201, shortfall_pp=0.0001,
+                                                one_tick_net_pct=None)]
         live, rest = results.render(self.state, now).split("## Проверка входов на записанных стаканах")
         books, paper = rest.split("## Виртуальные сделки")
         self.assertNotIn("TESTUSDT", live + paper)
@@ -199,7 +200,9 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("строго выше -0.4200%", books)
         self.assertLess(books.index("binance → kucoin"), books.index("kucoin → binance"))
         self.assertIn(f"{results.stamp_ms(now - 123)} | TESTUSDT | binance → kucoin | "
-                      "1 | 2 | 270 | 2.0663 / 1.2712 | -0.4201 | 0.0001 |", books)
+                      "1 | 2 | 270 | 2.0663 / 1.2712 | -0.4201 | 0.0001 | — |", books)
+        self.assertIn("По одному шагу, %", books)
+        self.assertIn("-0.5097 | 0.0897 | -0.3131 |", books)
 
     def test_min_lot_uses_profile_reserve_and_keeps_snapshot_results_separate(self):
         state = self.state

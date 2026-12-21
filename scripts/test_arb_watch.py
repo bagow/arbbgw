@@ -1272,9 +1272,22 @@ class MonitorTests(unittest.TestCase):
             self.assertGreater(row["required_pct"], 1.05)
             self.assertAlmostEqual(row["stop_net_pct"], -0.08 - fee)
             self.assertAlmostEqual(row["shortfall_pp"], 0.08 + fee - 0.3)
+            # Nearest snapshot, with each spread narrowed to its own tick.
+            fa, fb = (0.0005, 0.0006) if ms == 100100 else (0.0006, 0.0005)
+            self.assertAlmostEqual(row["one_tick_net_pct"], -0.02 - 202.21 * fa - 199.99 * fb)
         a.sample(dict(self.stop_sample(1000), capture_reason="outcome_followup"),
                  dict(profile, slippage_percent=0.04))
         self.assertEqual(a.snapshot()["stop_rejections"], [])
+
+    def test_tick_diagnostic_uses_venue_specific_prices_and_fees(self):
+        sample = dict(spec_a=dict(price_tick=0.01), spec_b=dict(price_tick=0.03))
+        event = dict(is_a_higher=False, entry_a=100, entry_b=102,
+                     fee_a=0.0005, fee_b=0.0006, quantity=7)
+        expected = -0.04 - 199.99 * 0.0005 - 204.03 * 0.0006
+        self.assertAlmostEqual(watch.one_tick_stop_estimate(event, sample), expected)
+        for bad in (None, float("nan"), 0, -0.01, 1e-22, 100):
+            sample["spec_a"]["price_tick"] = bad
+            self.assertIsNone(watch.one_tick_stop_estimate(event, sample))
 
     def test_stop_rejection_boundaries_and_budget(self):
         a = watch.Analysis()

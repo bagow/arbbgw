@@ -786,6 +786,28 @@ class ReplayParityTests(unittest.TestCase):
             },
         }
 
+    def test_inclusive_ticker_width_matches_discovery_in_both_venues_and_replay(self):
+        # Six INIT observations had an exact 0.20% width. Subtracting
+        # the two floats first put that width just above the limit.
+        self.assertGreater((0.31062 - 0.31) / 0.31 * 100, 0.2)
+        for venue in ("A", "B"):
+            for ask, wide in ((0.31061, False), (0.31062, False), (0.31063, True)):
+                with self.subTest(venue=venue, ask=ask):
+                    row = copy.deepcopy(self.sample)
+                    row["spread"].update({"bid" + venue: 0.31, "ask" + venue: ask})
+                    row["book_" + venue.lower()].update(bids=[[0.31, 500]], asks=[[ask, 500]])
+                    # Isolate the width check from all later gates.
+                    row.pop("spec_a")
+                    expected = "intra_spread" if wide else "specification"
+                    for price in (replay.evaluate, replay.diagnose_nomination_sample):
+                        self.assertEqual(price(row, self.profile), (None, expected))
+
+    def test_invalid_width_limit_rejects_replay(self):
+        for limit in (None, float('nan'), float('inf'), -0.1, True):
+            with self.subTest(limit=limit):
+                settings = dict(self.profile, max_intra_spread_pct=limit)
+                self.assertEqual(replay.evaluate(self.sample, settings), (None, "intra_spread"))
+
     def _paper_samples(self):
         rows = []
         for tick in range(8):

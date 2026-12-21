@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 from pathlib import Path
 import sqlite3
 import time
@@ -90,7 +91,10 @@ def classify(row, fees, config):
     ask_a = float(row.get("askA") or 0.0)
     bid_b = float(row.get("bidB") or 0.0)
     ask_b = float(row.get("askB") or 0.0)
-    valid_quotes = min(bid_a, ask_a, bid_b, ask_b) > 0.0
+    valid_quotes = (
+        0.0 < bid_a < ask_a and 0.0 < bid_b < ask_b
+        and math.isfinite(ask_a) and math.isfinite(ask_b)
+    )
     intra_a = (ask_a - bid_a) / bid_a * 100.0 if valid_quotes else None
     intra_b = (ask_b - bid_b) / bid_b * 100.0 if valid_quotes else None
     spread = float(row.get("spread") or 0.0)
@@ -119,10 +123,13 @@ def classify(row, fees, config):
         float(row.get("volA") or 0.0) >= config["min_volume"]
         and float(row.get("volB") or 0.0) >= config["min_volume"]
     )
+    # Keep the percentages for display. Gate at discovery's inclusive
+    # price ceiling to avoid rounding an exact boundary out of the scan.
+    width = config["intra_spread_max_pct"]
     intra_gate = (
-        valid_quotes
-        and intra_a <= config["intra_spread_max_pct"]
-        and intra_b <= config["intra_spread_max_pct"]
+        valid_quotes and type(width) in (int, float) and math.isfinite(width) and width >= 0
+        and ask_a <= bid_a * (1.0 + width / 100.0) < math.inf
+        and ask_b <= bid_b * (1.0 + width / 100.0) < math.inf
     )
     deviation_gate = net_excursion >= config["min_structural_deviation"]
     source_ms_a = int(row.get("sourceMsA") or 0)

@@ -481,7 +481,13 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
             ask = spread.get("ask" + venue, ask)
         if not finite_positive(bid) or not finite_positive(ask) or bid >= ask:
             return None, "discovery_prices"
-        if (ask - bid) / bid * 100 > profile["max_intra_spread_pct"]:
+        # Compare the same inclusive ask ceiling as discovery and both
+        # live rechecks. Subtraction first can reject an exact boundary.
+        width = profile.get("max_intra_spread_pct")
+        if type(width) not in (int, float) or not math.isfinite(width) or width < 0:
+            return None, "intra_spread"
+        ceiling = bid * (1.0 + width / 100.0)
+        if not math.isfinite(ceiling) or ask > ceiling:
             return None, "intra_spread"
 
     spec_a, spec_b = sample.get("spec_a"), sample.get("spec_b")

@@ -410,6 +410,28 @@ def history_reason(spread):
     return "stable" if replay.directional_structural_regime_is_stable(spread) else "invalid_range"
 
 
+def one_tick_stop_estimate(event, sample):
+    """Optimistic unwind at the same entry VWAP with a tick per venue.
+
+    A sell VWAP cannot exceed the highest bid, and a buy VWAP cannot be
+    below the lowest ask. A real uncrossed book on its tick grid must
+    therefore cost at least this much to cross at these entry prices.
+    """
+    ticks = [(sample.get("spec_" + leg) or {}).get("price_tick") for leg in "ab"]
+    if not all(type(t) in (float, int) and replay.finite_positive(t) for t in ticks):
+        return None
+    short_a = event["is_a_higher"]
+    a, b = event["entry_a"], event["entry_b"]
+    fa, fb, q = event["fee_a"], event["fee_b"], event["quantity"]
+    exit_a = a + ticks[0] if short_a else a - ticks[0]
+    exit_b = b - ticks[1] if short_a else b + ticks[1]
+    if exit_a == a or exit_b == b:
+        return None
+    first = replay.initial_liquidation_net_pct(short_a, a, b, exit_a, exit_b, q, fa, fb)
+    second = replay.initial_liquidation_net_pct(not short_a, b, a, exit_b, exit_a, q, fb, fa)
+    return min(first, second) if first is not None and second is not None else None
+
+
 def profile_l1_group(row, config, delta):
     """Compare observed L1 economics independently of the first profile rejection."""
     sp, now = row["spread"], row["recorded_ms"]
@@ -620,7 +642,7 @@ class Analysis:
         if "rank" not in route or rank > route["rank"]:
             route.update(rank=rank, best=dict(audit, recorded_ms=now, reason=reason))
 
-    def record_stop_rejection(self, event, config):
+    def record_stop_rejection(self, event, config, sample=None):
         # Reuse the conservative result over both venue notionals. The VWAP
         # liquidation estimate and the later IOC stop use different inputs.
         net = event["initial_stop_net_pct"]
@@ -641,7 +663,8 @@ class Analysis:
         if "stop_net_pct" not in stats or net > stats["stop_net_pct"]:
             stats.update(recorded_ms=event["recorded_ms"], quantity=event["quantity"],
                          gross_pct=event["gross_pct"], required_pct=event["required_pct"],
-                         stop_net_pct=net, shortfall_pp=floor - net)
+                         stop_net_pct=net, shortfall_pp=floor - net,
+                         one_tick_net_pct=one_tick_stop_estimate(event, sample or {}))
 
     def funding_examples(self):
         def priority(item):
@@ -789,7 +812,7 @@ class Analysis:
         elif not event["hard_stop_pass"]:
             reason = "hard_stop_compatibility"
             if profile_reason == reason:
-                self.record_stop_rejection(event, config)
+                self.record_stop_rejection(event, config, row)
         else:
             reason = event["ioc_rejection"] or "priced"
         self.counters["l2/" + reason] += 1
