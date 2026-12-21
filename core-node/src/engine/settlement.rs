@@ -325,6 +325,7 @@ mod tests {
             reason: Some("FUNDING_CAPTURE_COMPLETE".into()),
             created_ms: 1_000_000,
             plan: Plan {
+                entry_fees: None,
                 funding_deadline_ms: Some(2_030_000),
                 funding_settlement_ms: Some(2_000_000),
                 funding_settlements_ms: None,

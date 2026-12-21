@@ -1,6 +1,7 @@
 //! Order ownership, bounded entries and independent position supervision.
 mod commit_check;
 mod exit_marks;
+mod mark_fees;
 
 use super::{
     exchanges::{get_connector, traits::ExchangeConnector},
@@ -1817,6 +1818,7 @@ async fn enter(
             continue;
         }
         let plan = Plan {
+            entry_fees: mark_fees::snapshot(ctx, &s, [fee_a, fee_b]),
             funding_deadline_ms,
             funding_settlement_ms,
             funding_settlements_ms,
@@ -2331,7 +2333,7 @@ async fn manage(
     // Both valuations refer to one book sample. A journal await between
     // them must not switch the fee basis or the age of the cached rates.
     let mark_fee = |exchange: &str| super::utils::get_exchange_fee(exchange, &s.pair, 0.001, ctx);
-    let (mark_a, mark_b) = (mark_fee(&s.exchange_a), mark_fee(&s.exchange_b));
+    let [mark_a, mark_b] = mark_fees::rates(ctx, &t, quote_ms);
     let entry_fees: f64 = orders
         .iter()
         .map(|o| {
@@ -2463,6 +2465,7 @@ async fn manage(
         "reason": reason, "source": source, "quote_ms": quote_ms,
         "net_pct": exit_net_pct, "worst_pct": worst_exit_net_pct,
         "price_a": exit_prices.map(|(a, _)| a), "price_b": exit_prices.map(|(_, b)| b),
+        "mark_fee_rates": [mark_a, mark_b],
         "worst_a": quotes.map(|(a, _)| a.worst_price),
         "worst_b": quotes.map(|(_, b)| b.worst_price),
         "hard_stop_pct": t.plan.settings.hard_stop_percent, "emergency": emergency,

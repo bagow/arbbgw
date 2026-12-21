@@ -34,7 +34,7 @@ pub(super) fn validate(
         settlements,
         capture_rates,
     }: Prepared,
-) -> Result<(i64, String), &'static str> {
+) -> Result<(i64, String, f64), &'static str> {
     let now = utils::now_ms();
     if ctx.is_killed.load(Ordering::Acquire) || !entry_prepared(ctx, s, profile) {
         return Err("rejected_commit_preflight");
@@ -76,7 +76,7 @@ pub(super) fn validate(
     // Fresh quotes cannot restore continuity across a stalled reservation.
     // All candidates in this batch share the scan's original timestamp.
     check_confirmation_age(scan_started, Instant::now())?;
-    Ok((checked.quote_ms, detail))
+    Ok((checked.quote_ms, detail, checked.exposure(s)))
 }
 
 fn check_commit_tickers(
@@ -110,6 +110,15 @@ struct EntryCheck {
     structural_reserve_pct: f64,
     vwap: Valuation,
     ioc: Valuation,
+}
+
+impl EntryCheck {
+    // A sell limit is a floor. A better short VWAP can increase the
+    // notional even when the spread has narrowed since preparation.
+    fn exposure(&self, s: &TradeSignal) -> f64 {
+        let leg = |i: usize, qty: f64| self.vwap.prices[i].max(self.ioc.prices[i]) * qty;
+        leg(0, s.target_qty_a).max(leg(1, s.target_qty_b))
+    }
 }
 
 #[derive(Debug, PartialEq, serde::Serialize)]
@@ -514,6 +523,7 @@ mod tests {
             assert_eq!(check.updated_ms, times);
             assert_eq!(check.fee_rates, [0.0005, 0.0006]);
             assert_eq!(check.vwap.prices, prices);
+            assert_eq!(check.exposure(&s), 101.3);
             assert_eq!(check.ioc.prices, [s.limit_price_a, s.limit_price_b]);
             assert!(check.vwap.budget_pct > check.ioc.budget_pct && check.ioc.budget_pct > 0.0);
             assert!(check.vwap.worst_pct.unwrap() > check.ioc.worst_pct.unwrap());
@@ -600,7 +610,11 @@ mod tests {
         update(s.entry_a, s.entry_b);
         assert_eq!(evaluate(&ctx, &s, &profile), Ok(()));
         update(0.17001, 0.17250); // Exactly $6.90 on the short leg.
-        assert_eq!(evaluate(&ctx, &s, &profile), Ok(()));
+        let improved = check_books(
+            &ctx, &s, &profile, SIZE_RULES, (0.0005, 0.0006), s.spread, None, 10_100,
+        ).unwrap();
+        assert!(improved.exposure(&s) > s.actual_vol_b_usd);
+        assert!((improved.exposure(&s) - 6.90).abs() < 1e-12);
         update(0.17002, 0.17251); // $6.9004 despite a narrower spread.
         assert_eq!(
             evaluate(&ctx, &s, &profile),

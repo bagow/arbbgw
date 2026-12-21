@@ -20,8 +20,28 @@ const ACCOUNTING_BLOCK_MS: i64 = 7 * 86_400_000;
 /// strategy before it has produced any outcome under the new rules.
 pub const RISK_STRATEGY_REVISION: i64 = 6;
 
+/// Account quotes used by this plan only, in the signal's A/B order.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct EntryFee {
+    pub profile_id: String,
+    pub venue: String,
+    pub pair: String,
+    pub requested_ms: i64,
+    pub rate: f64,
+}
+
+// A damaged optional estimate must not prevent recovery of a position.
+fn read_entry_fees<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<[EntryFee; 2]>, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
+    #[serde(default, deserialize_with = "read_entry_fees", skip_serializing_if = "Option::is_none")]
+    pub(super) entry_fees: Option<[EntryFee; 2]>,
     #[serde(default)]
     pub funding_deadline_ms: Option<i64>,
     /// Settlement whose payment this trade is explicitly capturing. Ordinary
@@ -149,17 +169,19 @@ impl Journal {
         self.reserve_and_claim_entry(plan, orders, Self::test_entry_check, Some).await
     }
     #[cfg(test)]
-    fn test_entry_check(_: &TradeSignal, _: &TradingSettings) -> Result<(i64, String), &'static str> {
-        Ok((super::utils::now_ms(), r#"{"vwap_a":1.0,"vwap_b":1.1}"#.into()))
+    fn test_entry_check(s: &TradeSignal, _: &TradingSettings) -> Result<(i64, String, f64), &'static str> {
+        Ok((super::utils::now_ms(), r#"{"vwap_a":1.0,"vwap_b":1.1}"#.into(),
+            s.actual_vol_a_usd.max(s.actual_vol_b_usd)))
     }
     /// Validate both legs against local market data after staging the writes.
-    /// The callback returns the check time and JSON for the exact books it used.
+    /// The callback returns the check time, JSON and largest one-leg
+    /// notional across VWAP and IOC prices for the exact books it used.
     /// Commit the pair's check and both send intents before returning the owner.
     pub async fn reserve_and_claim_entry<Owner: Send + 'static>(
         &self,
         plan: Plan,
         orders: &[JournalOrder],
-        validate: impl FnOnce(&TradeSignal, &TradingSettings) -> Result<(i64, String), &'static str> + Send + 'static,
+        validate: impl FnOnce(&TradeSignal, &TradingSettings) -> Result<(i64, String, f64), &'static str> + Send + 'static,
         claim: impl FnOnce(i64) -> Option<Owner> + Send + 'static,
     ) -> anyhow::Result<EntryReservation<Owner>> {
         if orders.len() != 2 { anyhow::bail!("Entry reservation requires exactly two orders"); }
@@ -223,10 +245,14 @@ impl Journal {
             }
             if daily_limit>0.0 && daily_pnl+reserved_loss<=-daily_limit { return Ok(EntryReservation::DailyLossLimit(daily_pnl+reserved_loss)); }
             if recent_pair_losses>=PAIR_LOSS_QUARANTINE_THRESHOLD { return Ok(EntryReservation::PairLossQuarantine(recent_pair_losses)); }
-            let exposure_blocked=exposure_limit>0.0 && active_exposure+s.actual_vol_a_usd.max(s.actual_vol_b_usd)>exposure_limit+1e-9;
+            let reserved = s.actual_vol_a_usd.max(s.actual_vol_b_usd);
+            let exceeds_limit = |volume: f64| {
+                !volume.is_finite() || volume <= 0.0
+                    || (exposure_limit > 0.0 && active_exposure + volume > exposure_limit + 1e-9)
+            };
             if unsettled>0 { return Ok(EntryReservation::UnsettledAccounting(unsettled)); }
-            if same>0 || blocked>=max || unresolved>0 || exposure_blocked { return Ok(EntryReservation::Rejected); }
-            tx.execute("INSERT INTO trades(pair,exchange_a,exchange_b,direction,volume,entry_price_a,entry_price_b,entry_spread,entry_time,status,profile_id,structural_spread,accounting_status,commission_cost,funding_cost,highest_spread_reached,strategy_revision) VALUES(?,?,?,?,?,0,0,?,?,'ENTRY',?,?,'PENDING',0,0,0,?)",params![s.pair,s.exchange_a,s.exchange_b,s.direction,s.actual_vol_a_usd.max(s.actual_vol_b_usd),s.spread,now,s.profile_id,s.structural_spread,RISK_STRATEGY_REVISION])?;
+            if same>0 || blocked>=max || unresolved>0 || exceeds_limit(reserved) { return Ok(EntryReservation::Rejected); }
+            tx.execute("INSERT INTO trades(pair,exchange_a,exchange_b,direction,volume,entry_price_a,entry_price_b,entry_spread,entry_time,status,profile_id,structural_spread,accounting_status,commission_cost,funding_cost,highest_spread_reached,strategy_revision) VALUES(?,?,?,?,?,0,0,?,?,'ENTRY',?,?,'PENDING',0,0,0,?)",params![s.pair,s.exchange_a,s.exchange_b,s.direction,reserved,s.spread,now,s.profile_id,s.structural_spread,RISK_STRATEGY_REVISION])?;
             let id=tx.last_insert_rowid();
             tx.execute("INSERT INTO execution_plans(trade_id,plan) VALUES(?,?)",params![id,plan_json])?;
             for (client_id,leg,exchange,request,observation) in &encoded {
@@ -247,7 +273,7 @@ impl Journal {
                 "INSERT INTO execution_events(client_id,trade_id,event,at_ms,detail)
                  VALUES(?,?,'ENTRY_CHECKED',?,?)",
             )?;
-            let (checked_ms, detail_json) = match validate(&s, &settings) {
+            let (checked_ms, detail_json, final_exposure) = match validate(&s, &settings) {
                 Ok(check) => check,
                 Err(reason) => {
                     drop(checked);
@@ -255,6 +281,19 @@ impl Journal {
                     return Ok(EntryReservation::MarketChanged(reason));
                 }
             };
+            // active_exposure predates this transaction's new trade. Do not
+            // count the staged reservation twice or shrink it on repricing.
+            if exceeds_limit(final_exposure) {
+                drop(checked);
+                tx.rollback()?;
+                return Ok(EntryReservation::MarketChanged("rejected_commit_exposure"));
+            }
+            if final_exposure > reserved
+                && tx.execute("UPDATE trades SET volume=? WHERE id=? AND status='ENTRY'",
+                    params![final_exposure, id])? != 1
+            {
+                return Err(tokio_rusqlite::Error::Other("Missing entry reservation".into()));
+            }
             // Return the RAII guard through the SQLite worker's reply. A failed
             // commit or a dropped receiver releases it without an order replay.
             let owner = claim(id).ok_or_else(|| tokio_rusqlite::Error::Other(
@@ -309,17 +348,34 @@ impl Journal {
     }
     pub async fn active(&self) -> anyhow::Result<Vec<ManagedTrade>> {
         let rows=self.db.call(|c| {
-            let mut s=c.prepare("SELECT t.id,t.status,t.close_reason,t.entry_time,p.plan FROM trades t JOIN execution_plans p ON p.trade_id=t.id WHERE t.status NOT IN ('CLOSED','CANCELLED') ORDER BY t.id")?;
-            let rows=s.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?)))?.collect::<Result<Vec<_>,_>>()?;Ok(rows)
+            let mut s = c.prepare(
+                "SELECT t.id,t.status,t.close_reason,t.entry_time,p.plan,
+                        t.profile_id,t.pair,t.exchange_a,t.exchange_b
+                 FROM trades t JOIN execution_plans p ON p.trade_id=t.id
+                 WHERE t.status NOT IN ('CLOSED','CANCELLED') ORDER BY t.id"
+            )?;
+            let rows = s.query_map([], |r| Ok((
+                r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?,
+                r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?,
+            )))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
         }).await?;
         rows.into_iter()
-            .map(|(id, state, reason, created_ms, p)| {
+            .map(|(id, state, reason, created_ms, p, profile, pair, a, b)| {
+                let mut plan: Plan = serde_json::from_str(&p)?;
+                let signal = &plan.signal;
+                if profile.as_deref() != Some(signal.profile_id.as_str())
+                    || pair != signal.pair || a != signal.exchange_a || b != signal.exchange_b
+                {
+                    plan.entry_fees = None;
+                }
                 Ok(ManagedTrade {
                     id,
                     state,
                     reason,
                     created_ms,
-                    plan: serde_json::from_str(&p)?,
+                    plan,
                 })
             })
             .collect()
@@ -890,6 +946,7 @@ pub(super) mod tests {
     use std::sync::Arc;
     pub(in crate::engine) fn plan() -> Plan {
         Plan {
+            entry_fees: None,
             funding_deadline_ms: None,
             funding_settlement_ms: None,
             funding_settlements_ms: None,
@@ -1468,7 +1525,7 @@ pub(super) mod tests {
         let result = j.reserve_and_claim_entry(
             candidate,
             &[b.clone(), a.clone()],
-            move |_, _| Ok((checked_ms, detail.to_owned())),
+            move |_, _| Ok((checked_ms, detail.to_owned(), 11.0)),
             Some,
         ).await.unwrap();
         let EntryReservation::Reserved(id) = result else { panic!("entry reservation failed") };
@@ -1499,6 +1556,114 @@ pub(super) mod tests {
         assert_eq!(payload.as_deref(), Some(detail));
         let check: serde_json::Value = serde_json::from_str(payload.as_ref().unwrap()).unwrap();
         assert_eq!(check["worst_pct"], -0.28);
+    }
+
+    #[tokio::test]
+    async fn mismatched_ledger_identity_disables_only_the_saved_fee_estimate() {
+        let j = setup().await;
+        let mut candidate = plan();
+        let s = &candidate.signal;
+        candidate.entry_fees = Some([&s.exchange_a, &s.exchange_b].map(|venue| EntryFee {
+            venue: venue.clone(),
+            pair: s.pair.clone(),
+            profile_id: s.profile_id.clone(),
+            rate: 0.0005,
+            requested_ms: crate::engine::utils::now_ms(),
+        }));
+        let id = j.reserve(candidate).await.unwrap().unwrap();
+        assert!(j.active().await.unwrap()[0].plan.entry_fees.is_some());
+        j.db.call(move |c| {
+            c.execute("UPDATE trades SET profile_id='other' WHERE id=?", [id])?;
+            Ok(())
+        }).await.unwrap();
+        let rows = j.active().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert!(rows[0].plan.entry_fees.is_none());
+    }
+
+    #[tokio::test]
+    async fn final_vwap_rechecks_aggregate_exposure_before_claiming_orders() {
+        let j = setup().await;
+        // An existing trade has already reserved $11 on this profile.
+        let mut existing = plan();
+        existing.signal.pair = "OTHERUSDT".into();
+        let open_id = j.reserve(existing).await.unwrap().unwrap();
+        j.db.call(move |c| {
+            c.execute("UPDATE trades SET status='OPEN' WHERE id=?", [open_id])?;
+            Ok(())
+        }).await.unwrap();
+
+        let mut candidate = plan();
+        candidate.settings.max_active_trades = 2;
+        candidate.settings.max_total_exposure_usdt = 17.0;
+        candidate.settings.trade_volume = 6.0;
+        let s = &mut candidate.signal;
+        s.target_qty_a = 60.0;
+        s.target_qty_b = 60.0;
+        s.contracts_a = 60.0;
+        s.contracts_b = 60.0;
+        s.tick_a = 0.00001;
+        s.tick_b = 0.00001;
+        s.entry_a = 0.09850;
+        s.entry_b = 0.10000;
+        s.spread = (s.entry_b - s.entry_a) / s.entry_a * 100.0;
+        s.limit_price_a = 0.09854;
+        s.limit_price_b = 0.09995;
+        s.actual_vol_a_usd = s.target_qty_a * s.limit_price_a;
+        s.actual_vol_b_usd = s.target_qty_b * s.entry_b;
+        let mut orders = new_entry_orders();
+        for (order, limit) in orders.iter_mut().zip([s.limit_price_a, s.limit_price_b]) {
+            order.request.quantity = 60.0;
+            order.request.tick_size = 0.00001;
+            order.request.limit_price = limit;
+        }
+        orders[1].request.is_buy = false;
+        // The short improved one tick while the long rose too. Both
+        // prices still meet the profile, but $11 + $6.0006 exceeds $17.
+        let improved = |s: &TradeSignal, _: &TradingSettings| {
+            Ok((10_100, "{}".to_owned(), s.target_qty_b * 0.10001))
+        };
+        let result = j.reserve_and_claim_entry(
+            candidate.clone(), &orders, improved,
+            |_| -> Option<i64> { panic!("failed exposure check must precede claim") },
+        ).await.unwrap();
+        assert_eq!(result, EntryReservation::MarketChanged("rejected_commit_exposure"));
+        let counts: [i64; 4] = j.db.call(|c| {
+            c.query_row(
+                "SELECT (SELECT COUNT(*) FROM trades), (SELECT COUNT(*) FROM execution_plans),
+                        (SELECT COUNT(*) FROM execution_orders), (SELECT COUNT(*) FROM execution_events)",
+                [], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+            ).map_err(Into::into)
+        }).await.unwrap();
+        assert_eq!(counts, [1, 1, 0, 0]);
+
+        // Retrying the same identities exactly at the cap must persist
+        // the raised volume and must not count the staged trade twice.
+        candidate.settings.max_total_exposure_usdt = 17.0006;
+        let EntryReservation::Reserved(id) = j.reserve_and_claim_entry(
+            candidate, &orders, improved, Some,
+        ).await.unwrap() else { panic!("expected reservation at the cap") };
+        let volume: f64 = j.db.call(move |c| {
+            c.query_row("SELECT volume FROM trades WHERE id=?", [id], |r| r.get(0))
+                .map_err(Into::into)
+        }).await.unwrap();
+        assert!((volume - 6.0006).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn final_exposure_never_shrinks_the_reservation_even_without_a_cap() {
+        let j = setup().await;
+        let mut candidate = plan();
+        candidate.settings.max_total_exposure_usdt = 0.0;
+        let EntryReservation::Reserved(id) = j.reserve_and_claim_entry(
+            candidate, &new_entry_orders(), |_, _| Ok((10_100, "{}".into(), 10.99)), Some,
+        ).await.unwrap() else { panic!("unexpected exposure rejection") };
+        let volume: f64 = j.db.call(move |c| {
+            c.query_row("SELECT volume FROM trades WHERE id=?", [id], |r| r.get(0))
+                .map_err(Into::into)
+        }).await.unwrap();
+        assert_eq!(volume, 11.0);
     }
 
     #[tokio::test]
