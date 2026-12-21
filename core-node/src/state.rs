@@ -199,6 +199,21 @@ pub struct PositionSnapshot {
     pub positions: Vec<crate::engine::exchanges::traits::PositionInfo>,
 }
 
+/// One account response. Its age starts at request time, not arrival.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FeeQuote {
+    pub rate: f64,
+    pub requested_ms: i64,
+}
+
+impl FeeQuote {
+    pub(crate) fn rate_for_window(self, now: i64, required_ms: i64) -> Option<f64> {
+        ((0.0..=0.01).contains(&self.rate)
+            && crate::engine::utils::fee_covers_window(self.requested_ms, now, required_ms))
+            .then_some(self.rate)
+    }
+}
+
 #[derive(Clone)]
 pub struct DiagnosticL2Nomination {
     pub row: shared::SpreadRow,
@@ -228,9 +243,8 @@ pub struct EngineContext {
     pub tick_sizes: Arc<DashMap<String, f64>>,
     pub balances: Arc<DashMap<String, f64>>,
     pub balances_updated_ms: Arc<DashMap<String, i64>>,
-    pub fee_rates: Arc<DashMap<String, f64>>,
-    /// Keyed by exchange:pair; fees without a fresh timestamp are never authoritative.
-    pub fee_updated_ms: Arc<DashMap<String, i64>>,
+    /// Keyed by exchange:pair. Readers must distinguish a cold cache from a stale quote.
+    pub(crate) fee_quotes: Arc<DashMap<String, FeeQuote>>,
     /// Latest pre-entry confirmation that a symbol has no resting orders.
     /// Keyed by exchange:pair and refreshed during candidate prewarm, never in
     /// the signal-to-order path.
@@ -287,6 +301,37 @@ pub struct EngineContext {
 }
 
 impl EngineContext {
+    pub(crate) fn fee_quote(&self, key: &str) -> Option<FeeQuote> {
+        self.fee_quotes.get(key).map(|quote| *quote)
+    }
+
+    pub(crate) fn store_fee_quote(&self, key: String, rate: f64, requested_ms: i64) -> bool {
+        use dashmap::mapref::entry::Entry;
+        if requested_ms <= 0 || !(0.0..=0.01).contains(&rate) {
+            return false;
+        }
+        let quote = FeeQuote { rate, requested_ms };
+        match self.fee_quotes.entry(key) {
+            Entry::Occupied(mut entry) => {
+                // A late reply cannot overwrite newer evidence. Equal clocks
+                // are ambiguous unless both represent the very same quote.
+                if requested_ms <= entry.get().requested_ms {
+                    return *entry.get() == quote;
+                }
+                entry.insert(quote);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(quote);
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_fee_quote(&self, key: String, rate: f64, requested_ms: i64) {
+        self.fee_quotes.insert(key, FeeQuote { rate, requested_ms });
+    }
+
     pub(crate) fn entries_halted(&self) -> bool {
         use std::sync::atomic::Ordering;
         self.stopping.load(Ordering::Acquire) || self.is_killed.load(Ordering::Acquire)
@@ -311,8 +356,7 @@ impl Default for EngineContext {
             tick_sizes: Arc::new(DashMap::new()),
             balances: Arc::new(DashMap::new()),
             balances_updated_ms: Arc::new(DashMap::new()),
-            fee_rates: Arc::new(DashMap::new()),
-            fee_updated_ms: Arc::new(DashMap::new()),
+            fee_quotes: Arc::new(DashMap::new()),
             open_orders_clear_ms: Arc::new(DashMap::new()),
             leverage_set: Arc::new(DashMap::new()),
             exchange_cooldown: Arc::new(DashMap::new()),
@@ -348,6 +392,28 @@ impl Default for EngineContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fee_publication_keeps_the_request_time_with_its_rate_across_late_replies() {
+        let ctx = EngineContext::default();
+        let worker = ctx.clone();
+        let key = "binance:TESTUSDT";
+        assert!(ctx.store_fee_quote(key.into(), 0.0005, 1_000));
+        let prior = worker.fee_quote(key).unwrap();
+        assert!(worker.store_fee_quote(key.into(), 0.0007, 1_002));
+        assert!(!ctx.store_fee_quote(key.into(), 0.0004, 1_001));
+        assert!(!ctx.store_fee_quote(key.into(), 0.0004, 1_002));
+        assert!(ctx.store_fee_quote(key.into(), 0.0007, 1_002));
+        assert!(!ctx.store_fee_quote(key.into(), f64::NAN, 1_003));
+        assert!(!ctx.store_fee_quote(key.into(), 0.0004, 0));
+        let latest = worker.fee_quote(key).unwrap();
+        assert_eq!((prior.rate, prior.requested_ms), (0.0005, 1_000));
+        assert_eq!((latest.rate, latest.requested_ms), (0.0007, 1_002));
+        assert_eq!(latest.rate_for_window(1_001, 0), None);
+        let end = 1_002 + crate::engine::utils::FEE_TTL_MS;
+        assert_eq!(latest.rate_for_window(end, 0), Some(0.0007));
+        assert_eq!(latest.rate_for_window(end, 1), None);
+    }
 
     #[test]
     fn shutdown_blocks_admission_without_masking_a_new_risk_halt() {

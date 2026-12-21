@@ -117,12 +117,30 @@ pub fn get_exchange_fee(
     default_fee: f64,
     e_ctx: &crate::state::EngineContext,
 ) -> f64 {
+    exchange_fee_sample(exchange, pair, default_fee, e_ctx, now_ms()).0
+}
+
+/// A fallback has no account timestamp. Capture the effective rate and
+/// its evidence in one read, including for the public shadow recorder.
+pub(crate) fn exchange_fee_sample(
+    exchange: &str,
+    pair: &str,
+    default_fee: f64,
+    e_ctx: &crate::state::EngineContext,
+    now: i64,
+) -> (f64, Option<i64>) {
+    let key = exchange_pair_key(exchange, pair);
+    if let Some(quote) = e_ctx.fee_quote(&key) {
+        if let Some(rate) = quote.rate_for_window(now, 0) {
+            return (rate, Some(quote.requested_ms));
+        }
+    }
     let fallback = if exchange == "kucoin" {
         default_fee.max(KUCOIN_TAKER_FEE_FALLBACK)
     } else {
         default_fee
     };
-    cached_taker_fee(exchange, pair, e_ctx, now_ms()).unwrap_or(fallback)
+    (fallback, None)
 }
 
 pub(crate) fn fee_covers_window(stamp: i64, now: i64, required_ms: i64) -> bool {
@@ -148,18 +166,7 @@ pub(crate) fn cached_taker_fee_for_window(
     required_ms: i64,
 ) -> Option<f64> {
     let key = exchange_pair_key(exchange, pair);
-    let fresh = e_ctx
-        .fee_updated_ms
-        .get(&key)
-        .is_some_and(|stamp| fee_covers_window(*stamp, now, required_ms));
-    if !fresh {
-        return None;
-    }
-    e_ctx
-        .fee_rates
-        .get(&key)
-        .map(|v| *v)
-        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 0.01)
+    e_ctx.fee_quote(&key)?.rate_for_window(now, required_ms)
 }
 
 /// Static liquidity ranking for exchanges.
@@ -307,15 +314,15 @@ mod tests {
         let at = 1_000;
         let rate = |now| cached_taker_fee("kucoin", "DOSUSDT", &ctx, now);
         assert_eq!(rate(at), None);
-        ctx.fee_rates.insert(key.into(), 0.0);
+        ctx.seed_fee_quote(key.into(), 0.0, 0);
         assert_eq!(rate(at), None);
-        ctx.fee_updated_ms.insert(key.into(), at);
+        ctx.seed_fee_quote(key.into(), 0.0, at);
         assert_eq!(rate(at - 1), None);
         assert_eq!(rate(at), Some(0.0));
         assert_eq!(rate(at + FEE_TTL_MS), Some(0.0));
         assert_eq!(rate(at + FEE_TTL_MS + 1), None);
         for invalid in [f64::NAN, -0.001, 0.011] {
-            ctx.fee_rates.insert(key.into(), invalid);
+            ctx.seed_fee_quote(key.into(), invalid, at);
             assert_eq!(rate(at), None);
         }
     }
@@ -326,14 +333,13 @@ mod tests {
         assert_eq!(get_exchange_fee("binance", "BTCUSDT", 0.0005, &ctx), 0.0005);
         assert_eq!(get_exchange_fee("kucoin", "BTCUSDT", 0.0005, &ctx), 0.0006);
 
-        ctx.fee_rates.insert("kucoin:BTCUSDT".into(), 0.0004);
+        ctx.seed_fee_quote("kucoin:BTCUSDT".into(), 0.0004, 0);
         // A rate without a timestamp is not authoritative.
         assert_eq!(get_exchange_fee("kucoin", "BTCUSDT", 0.0005, &ctx), 0.0006);
-        ctx.fee_updated_ms.insert("kucoin:BTCUSDT".into(), now_ms());
+        ctx.seed_fee_quote("kucoin:BTCUSDT".into(), 0.0004, now_ms());
         assert_eq!(get_exchange_fee("kucoin", "BTCUSDT", 0.0005, &ctx), 0.0004);
         // Stale evidence falls back instead of silently lowering break-even.
-        ctx.fee_updated_ms
-            .insert("kucoin:BTCUSDT".into(), now_ms() - FEE_TTL_MS - 1);
+        ctx.seed_fee_quote("kucoin:BTCUSDT".into(), 0.0004, now_ms() - FEE_TTL_MS - 1);
         assert_eq!(get_exchange_fee("kucoin", "BTCUSDT", 0.0005, &ctx), 0.0006);
     }
 

@@ -625,21 +625,17 @@ fn funding_watch(
     // Retain the optimistic fee floor for preparation; only rank by the
     // notional-adjusted economics used for executable funding captures.
     let credit = risk::conservative_funding_credit_pct(raw).unwrap_or_default();
-    let fee = |exchange| engine::utils::get_exchange_fee(exchange, &row.pair, default_fee, ctx);
-    let (fa, fb) = (fee(&row.exchange_a), fee(&row.exchange_b));
+    let fee = |exchange| engine::utils::exchange_fee_sample(exchange, &row.pair, default_fee, ctx, now);
+    let ((fa, stamp_a), (fb, stamp_b)) = (fee(&row.exchange_a), fee(&row.exchange_b));
     watch.score = funding_l1_estimate(row, rates, fa, fb)
         .map_or(f64::NEG_INFINITY, |(terms, [net, _])| terms.ranking_margin(net));
-    // Public probes only need a ranking score. Avoid the fee-cache checks
-    // and leave both private preparation flags disabled.
+    // Public probes only need a ranking score. Leave both private preparation flags disabled.
     if !watch.near {
         return watch;
     }
     // Even ideal zero-width books must pay four fees. Leave room for
     // different leg notionals and let unknown fees be verified once.
-    let fees_known = [&row.exchange_a, &row.exchange_b].iter().all(|ex| {
-        ctx.fee_updated_ms.get(&engine::utils::exchange_pair_key(ex, &row.pair))
-            .is_some_and(|t| now >= *t && now - *t <= engine::utils::FEE_TTL_MS)
-    });
+    let fees_known = stamp_a.is_some() && stamp_b.is_some();
     let above_floor = credit > 0.99 * 200.0 * (fa + fb) + risk::FUNDING_CAPTURE_MIN_PROFIT_PCT;
     watch.prepare = above_floor;
     watch.check_fees_only = !above_floor && !fees_known;
@@ -3036,12 +3032,11 @@ mod diagnostic_l2_tests {
             ctx.funding_rates.insert(key.clone(), state::FundingInfo {
                 rate, next_ts: now + 240_000, fetched_at: now - 1,
             });
-            ctx.fee_rates.insert(key.clone(), fee);
-            ctx.fee_updated_ms.insert(key, now - 1);
+            ctx.seed_fee_quote(key, fee, now - 1);
         }
-        ctx.fee_updated_ms.remove("kucoin:MOVRUSDT");
+        ctx.fee_quotes.remove("kucoin:MOVRUSDT");
         assert!(watch(&row).check_fees_only);
-        ctx.fee_updated_ms.insert("kucoin:MOVRUSDT".into(), now - 1);
+        ctx.seed_fee_quote("kucoin:MOVRUSDT".into(), 0.0006, now - 1);
         let weak = watch(&row);
         assert!(weak.near && !weak.prepare && !weak.probe);
         ctx.funding_rates.get_mut("kucoin:MOVRUSDT").unwrap().rate = 0.008;
@@ -3091,11 +3086,10 @@ mod diagnostic_l2_tests {
             // A confirmed fee increase can also invalidate the old budget.
             for ex in ["kucoin", "binance"] {
                 let key = format!("{ex}:{}", row.pair);
-                ctx.fee_rates.insert(key.clone(), 0.002);
-                ctx.fee_updated_ms.insert(key, now - 1);
+                ctx.seed_fee_quote(key, 0.002, now - 1);
             }
             assert_eq!(prepare(ranked), Preparation::Skip);
-            ctx.fee_updated_ms.clear();
+            ctx.fee_quotes.clear();
 
             // Same schedule, but the latest rate no longer covers the fees.
             ctx.funding_rates.get_mut("kucoin:MOVRUSDT").unwrap().rate = rate_a / 3.0;
@@ -3207,8 +3201,7 @@ mod diagnostic_l2_tests {
         }
         let put = |venue: &str, rate, at| {
             let key = engine::utils::exchange_pair_key(venue, &row.pair);
-            ctx.fee_rates.insert(key.clone(), rate);
-            ctx.fee_updated_ms.insert(key, at);
+            ctx.seed_fee_quote(key, rate, at);
         };
         // A known expensive leg alone rules out even a free peer.
         put("binance", 0.001, now);
@@ -3240,23 +3233,21 @@ mod diagnostic_l2_tests {
             preparation_for_profile(&row, &p, FundingWatch::default(), &ctx, 0.0005, now)
         };
         let boundary = now - engine::utils::FEE_TTL_MS + 610_000;
-        ctx.fee_rates.insert("binance:DOSUSDT".into(), 0.0005);
-        ctx.fee_updated_ms.insert("binance:DOSUSDT".into(), now);
-        ctx.fee_rates.insert("kucoin:DOSUSDT".into(), 0.0006);
-        ctx.fee_updated_ms.insert("kucoin:DOSUSDT".into(), boundary);
+        ctx.seed_fee_quote("binance:DOSUSDT".into(), 0.0005, now);
+        ctx.seed_fee_quote("kucoin:DOSUSDT".into(), 0.0006, boundary);
         assert_eq!(prepare(600_000), Preparation::Skip);
-        ctx.fee_updated_ms.insert("kucoin:DOSUSDT".into(), boundary - 1);
+        ctx.seed_fee_quote("kucoin:DOSUSDT".into(), 0.0006, boundary - 1);
         assert_eq!(prepare(600_000), Preparation::EmaFeesOnly);
         assert_eq!(prepare(300_000), Preparation::Skip);
         // Keep the hourly quote for other readers. One fresh expensive
         // venue can still veto a probe, even assuming a free peer.
         assert_eq!(engine::utils::cached_taker_fee("kucoin", &row.pair, &ctx, now), Some(0.0006));
-        ctx.fee_rates.insert("binance:DOSUSDT".into(), 0.001);
+        ctx.seed_fee_quote("binance:DOSUSDT".into(), 0.001, now);
         assert_eq!(prepare(600_000), Preparation::Skip);
-        ctx.fee_updated_ms.insert("binance:DOSUSDT".into(), boundary - 1);
+        ctx.seed_fee_quote("binance:DOSUSDT".into(), 0.001, boundary - 1);
         assert_eq!(prepare(600_000), Preparation::EmaFeesOnly);
-        ctx.fee_updated_ms.insert("kucoin:DOSUSDT".into(), now);
-        ctx.fee_updated_ms.insert("binance:DOSUSDT".into(), now);
+        ctx.seed_fee_quote("kucoin:DOSUSDT".into(), 0.0006, now);
+        ctx.seed_fee_quote("binance:DOSUSDT".into(), 0.001, now);
         assert_eq!(prepare(600_000), Preparation::Skip);
     }
 
@@ -4650,16 +4641,14 @@ mod diagnostic_l2_tests {
         // The public fallback would put SLX last. It is not evidence that
         // the account pays either rate. Expired rates are also unknown.
         assert!(!full(&ctr, [2; 2], 1));
-        ctx.fee_rates.insert("binance:SLXUSDT".into(), 0.0005);
-        ctx.fee_updated_ms.insert("binance:SLXUSDT".into(), now);
-        ctx.fee_rates.insert("kucoin:SLXUSDT".into(), 0.0006);
-        ctx.fee_updated_ms.insert("kucoin:SLXUSDT".into(), now - engine::utils::FEE_TTL_MS - 1);
+        ctx.seed_fee_quote("binance:SLXUSDT".into(), 0.0005, now);
+        ctx.seed_fee_quote("kucoin:SLXUSDT".into(), 0.0006, now - engine::utils::FEE_TTL_MS - 1);
         assert!(!full(&ctr, [2; 2], 1));
         let cutoff = now - engine::utils::FEE_TTL_MS + 610_000;
-        ctx.fee_updated_ms.insert("kucoin:SLXUSDT".into(), cutoff - 1);
+        ctx.seed_fee_quote("kucoin:SLXUSDT".into(), 0.0006, cutoff - 1);
         assert!(!full(&ctr, [2; 2], 1));
         assert_eq!(rank([2; 2], 1), [("CTRUSDT", 2), ("SLXUSDT", 2)]);
-        ctx.fee_updated_ms.insert("kucoin:SLXUSDT".into(), cutoff);
+        ctx.seed_fee_quote("kucoin:SLXUSDT".into(), 0.0006, cutoff);
         for tier in [1, 2] {
             assert!(full(&ctr, [tier; 2], 1));
             assert!(!full(&ctr, [tier; 2], 2));
@@ -4668,8 +4657,7 @@ mod diagnostic_l2_tests {
         assert!(!full(&ctr, [2, 1], 1));
         assert!(!full(&ctr, [3, 3], 1));
         // A new commission can remove the cost disadvantage immediately.
-        ctx.fee_rates.insert("kucoin:SLXUSDT".into(), 0.0005);
-        ctx.fee_updated_ms.insert("kucoin:SLXUSDT".into(), now);
+        ctx.seed_fee_quote("kucoin:SLXUSDT".into(), 0.0005, now);
         assert_eq!(rank([2; 2], 1), [("SLXUSDT", 2), ("CTRUSDT", 2)]);
         assert!(!full(&ctr, [2; 2], 1));
     }

@@ -17,15 +17,15 @@ pub(super) fn snapshot(
 ) -> Option<[EntryFee; 2]> {
     let capture = |venue: &str, rate: f64| {
         let key = utils::exchange_pair_key(venue, &signal.pair);
-        let requested_ms = *ctx.fee_updated_ms.get(&key)?;
-        if *ctx.fee_rates.get(&key)? != rate || !(0.0..=0.01).contains(&rate) {
+        let quote = ctx.fee_quote(&key)?;
+        if quote.rate != rate || !(0.0..=0.01).contains(&rate) || quote.requested_ms <= 0 {
             return None;
         }
         Some(EntryFee {
             profile_id: signal.profile_id.clone(),
             venue: venue.to_owned(),
             pair: signal.pair.clone(),
-            requested_ms,
+            requested_ms: quote.requested_ms,
             rate,
         })
     };
@@ -57,17 +57,14 @@ pub(super) fn rates(ctx: &EngineContext, trade: &ManagedTrade, now: i64) -> [f64
     });
     let rate = |i: usize| {
         let venue = venues[i];
-        if let Some(current) = utils::cached_taker_fee(venue, &s.pair, ctx, now) {
-            return current;
+        // A single lookup establishes both the rate and whether this venue
+        // is cold. Never revive saved rates over invalid or expired evidence.
+        let key = utils::exchange_pair_key(venue, &s.pair);
+        if let Some(quote) = ctx.fee_quote(&key) {
+            return quote.rate_for_window(now, 0).unwrap_or(0.001);
         }
         if let Some(fees) = saved {
-            // An expired, invalid or partially updated cache is not a cold
-            // start. Never resurrect a superseded quote in those cases.
-            let key = utils::exchange_pair_key(venue, &s.pair);
-            if !ctx.fee_updated_ms.contains_key(&key)
-                && !ctx.fee_rates.contains_key(&key)
-                && fee_covers_window(fees[i].requested_ms, now, 0)
-            {
+            if fee_covers_window(fees[i].requested_ms, now, 0) {
                 return fees[i].rate;
             }
         }
@@ -95,8 +92,7 @@ mod tests {
         plan.signal.exchange_b = "kucoin".into();
         plan.settings.max_holding_time_ms = 600_000;
         for (key, rate) in [A, B].into_iter().zip(RATES) {
-            ctx.fee_rates.insert(key.into(), rate);
-            ctx.fee_updated_ms.insert(key.into(), STAMP);
+            assert!(ctx.store_fee_quote(key.into(), rate, STAMP));
         }
         plan.entry_fees = snapshot(&ctx, &plan.signal, RATES);
         assert!(plan.entry_fees.is_some());
@@ -128,7 +124,39 @@ mod tests {
         assert_eq!(restored, RATES);
         assert!(net(restored) > -0.30);
         assert!(net([0.001; 2]) < -0.40);
-        assert!(cold.fee_rates.is_empty() && cold.fee_updated_ms.is_empty());
+        assert!(cold.fee_quotes.is_empty());
+    }
+
+    #[test]
+    fn cold_to_live_handoff_keeps_the_same_stop_and_tp_on_unchanged_rates() {
+        let (_, plan) = prepared();
+        let trade = recover(&plan);
+        let ctx = EngineContext::default();
+        // Long A, short B. A single fallback to 0.001 on A would trigger a
+        // false stop at the first valuation and miss TP at the second.
+        let outcomes = |[a, b]: [f64; 2]| {
+            let net = |sell: f64, buy: f64| {
+                let pnl = sell - 0.04449 + 0.04533 - buy
+                    - a * (0.04449 + sell) - b * (0.04533 + buy);
+                super::super::exit_percentages(pnl, 0.04449, 0.04533)
+            };
+            let stop = net(0.04448, 0.04536).stop;
+            (super::super::hard_stop_reached(Some(stop), 0.40), net(0.04464, 0.04533).net >= 0.10)
+        };
+        assert_eq!(outcomes([0.001, RATES[1]]), (true, false));
+        let check = || {
+            let observed = rates(&ctx, &trade, OPEN + 200);
+            assert_eq!(observed, RATES);
+            assert_eq!(outcomes(observed), (false, true));
+        };
+        check();
+        assert!(ctx.store_fee_quote(A.into(), RATES[0], OPEN + 20));
+        check();
+        assert!(ctx.store_fee_quote(B.into(), RATES[1], OPEN + 50));
+        assert!(!ctx.store_fee_quote(A.into(), 0.001, OPEN + 10));
+        check();
+        let saved = snapshot(&ctx, &trade.plan.signal, RATES).unwrap();
+        assert_eq!((saved[0].requested_ms, saved[1].requested_ms), (OPEN + 20, OPEN + 50));
     }
 
     #[test]
@@ -177,15 +205,13 @@ mod tests {
         let (_, plan) = prepared();
         let ctx = EngineContext::default();
         let trade = recover(&plan);
-        ctx.fee_rates.insert(A.into(), 0.0009);
+        ctx.seed_fee_quote(A.into(), 0.0009, 0);
         assert_eq!(rates(&ctx, &trade, OPEN), [0.001, RATES[1]]);
-        ctx.fee_updated_ms.insert(A.into(), OPEN);
+        ctx.seed_fee_quote(A.into(), 0.0009, OPEN);
         assert_eq!(rates(&ctx, &trade, OPEN), [0.0009, RATES[1]]);
-        ctx.fee_updated_ms
-            .insert(A.into(), OPEN - utils::FEE_TTL_MS - 1);
+        ctx.seed_fee_quote(A.into(), 0.0009, OPEN - utils::FEE_TTL_MS - 1);
         assert_eq!(rates(&ctx, &trade, OPEN), [0.001, RATES[1]]);
-        ctx.fee_updated_ms.insert(B.into(), OPEN);
-        ctx.fee_rates.insert(B.into(), f64::NAN);
+        ctx.seed_fee_quote(B.into(), f64::NAN, OPEN);
         assert_eq!(rates(&ctx, &trade, OPEN), [0.001; 2]);
         assert!(snapshot(&ctx, &plan.signal, RATES).is_none());
     }

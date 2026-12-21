@@ -133,11 +133,7 @@ pub fn spawn_exchange_maps_publisher(
                 .iter()
                 .map(|entry| (entry.key().clone(), *entry.value()))
                 .collect();
-            let fees_ts_by_symbol: HashMap<String, i64> = e_ctx
-                .fee_updated_ms
-                .iter()
-                .map(|entry| (entry.key().clone(), *entry.value()))
-                .collect();
+            let mut fees_ts_by_symbol = HashMap::new();
             for entry in e_ctx.balances.iter() {
                 balances.insert(entry.key().clone(), *entry.value());
             }
@@ -147,8 +143,9 @@ pub fn spawn_exchange_maps_publisher(
             for entry in e_ctx.positions.iter() {
                 positions.insert(entry.key().clone(), entry.value().clone());
             }
-            for entry in e_ctx.fee_rates.iter() {
-                fees.insert(entry.key().clone(), *entry.value());
+            for entry in e_ctx.fee_quotes.iter() {
+                fees.insert(entry.key().clone(), entry.rate);
+                fees_ts_by_symbol.insert(entry.key().clone(), entry.requested_ms);
             }
             let balances_ts = balances_ts_by_exchange.values().copied().min();
             let positions_ts = positions_ts_by_exchange.values().copied().min();

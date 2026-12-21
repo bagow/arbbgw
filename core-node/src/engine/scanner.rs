@@ -262,9 +262,9 @@ impl ConfirmedSignal {
     /// in A/B order for pricing. Funding keeps its own settlement checks.
     pub(super) fn entry_fees(&self, ctx: &EngineContext) -> Result<(f64, f64), &'static str> {
         let s = &self.signal;
+        let now = now_ms();
         let fee = |exchange| {
-            let key = super::utils::exchange_pair_key(exchange, &s.pair);
-            ctx.fee_rates.get(&key).map(|value| *value).ok_or("rejected_fee_cache")
+            super::utils::cached_taker_fee(exchange, &s.pair, ctx, now).ok_or("rejected_fee_cache")
         };
         let (a, b) = (fee(&s.exchange_a)?, fee(&s.exchange_b)?);
         if !s.funding_capture && self.ema_fees != Some(ordered_fees(s.is_a_higher, a, b)) {
@@ -2422,14 +2422,16 @@ mod l2_gate_tests {
         signal.is_a_higher = false;
         let expected = ordered_fees(true, 0.0005, 0.0006);
         for (venue, fee) in [("kucoin", 0.0006), ("binance", 0.0005)] {
-            ctx.fee_rates.insert(crate::engine::utils::exchange_pair_key(venue, &signal.pair), fee);
+            ctx.seed_fee_quote(crate::engine::utils::exchange_pair_key(venue, &signal.pair), fee, now_ms());
         }
         let key = crate::engine::utils::exchange_pair_key("kucoin", &signal.pair);
         let confirmed = ConfirmedSignal { signal, ema_fees: Some(expected) };
         assert_eq!(confirmed.entry_fees(&ctx), Ok((0.0006, 0.0005)));
-        ctx.fee_rates.insert(key.clone(), 0.0007);
+        ctx.seed_fee_quote(key.clone(), 0.0007, now_ms());
         assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_confirmation_fee_change"));
-        ctx.fee_rates.remove(&key);
+        ctx.seed_fee_quote(key.clone(), 0.0006, now_ms() - super::super::utils::FEE_TTL_MS - 1);
+        assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_fee_cache"));
+        ctx.fee_quotes.remove(&key);
         assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_fee_cache"));
     }
 
@@ -2443,8 +2445,8 @@ mod l2_gate_tests {
         signal.is_a_higher = true;
         let a = crate::engine::utils::exchange_pair_key("binance", &signal.pair);
         let b = crate::engine::utils::exchange_pair_key("kucoin", &signal.pair);
-        ctx.fee_rates.insert(a.clone(), 0.0004);
-        ctx.fee_rates.insert(b.clone(), 0.0006);
+        ctx.seed_fee_quote(a.clone(), 0.0004, now_ms());
+        ctx.seed_fee_quote(b.clone(), 0.0006, now_ms());
         let clears = |spread, sell_fee| {
             let cost = directional_ioc_break_even_pct(sell_fee, 0.0006, true, spread);
             entry_execution_budget(spread, 1.0, 5.0, 0.86, 0.35, cost).is_some()
@@ -2458,12 +2460,12 @@ mod l2_gate_tests {
         }
         let confirmed = ConfirmedSignal { signal, ema_fees: Some([0.0004, 0.0006]) };
         assert_eq!(confirmed.entry_fees(&ctx), Ok((0.0004, 0.0006)));
-        ctx.fee_rates.insert(a.clone(), 0.0005);
+        ctx.seed_fee_quote(a.clone(), 0.0005, now_ms());
         assert!(clears(1.52, 0.0005));
         assert!(!clears(1.50, 0.0005));
         assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_confirmation_fee_change"));
         // The same sum on different venues does not preserve the checked rates.
-        ctx.fee_rates.insert(b, 0.0005);
+        ctx.seed_fee_quote(b, 0.0005, now_ms());
         assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_confirmation_fee_change"));
     }
 
@@ -2477,14 +2479,14 @@ mod l2_gate_tests {
         let signal = &confirmed.signal;
         let a = crate::engine::utils::exchange_pair_key(&signal.exchange_a, &signal.pair);
         let b = crate::engine::utils::exchange_pair_key(&signal.exchange_b, &signal.pair);
-        ctx.fee_rates.insert(a.clone(), 0.0005);
-        ctx.fee_rates.insert(b, 0.0006);
+        ctx.seed_fee_quote(a.clone(), 0.0005, now_ms());
+        ctx.seed_fee_quote(b, 0.0006, now_ms());
         assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_confirmation_fee_change"));
         confirmed.signal.funding_capture = true;
         assert_eq!(confirmed.entry_fees(&ctx), Ok((0.0005, 0.0006)));
-        ctx.fee_rates.insert(a.clone(), 0.0004);
+        ctx.seed_fee_quote(a.clone(), 0.0004, now_ms());
         assert_eq!(confirmed.entry_fees(&ctx), Ok((0.0004, 0.0006)));
-        ctx.fee_rates.remove(&a);
+        ctx.fee_quotes.remove(&a);
         assert_eq!(confirmed.entry_fees(&ctx), Err("rejected_fee_cache"));
     }
 

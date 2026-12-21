@@ -502,8 +502,10 @@ fn capture_row(
     };
     let requested_a = ctx.l2_wanted.contains(&key_a);
     let requested_b = ctx.l2_wanted.contains(&key_b);
-    let fee_a = super::utils::get_exchange_fee(&row.exchange_a, &row.pair, default_fee_rate, ctx);
-    let fee_b = super::utils::get_exchange_fee(&row.exchange_b, &row.pair, default_fee_rate, ctx);
+    let (fee_a, fee_a_updated_ms) =
+        super::utils::exchange_fee_sample(&row.exchange_a, &row.pair, default_fee_rate, ctx, now);
+    let (fee_b, fee_b_updated_ms) =
+        super::utils::exchange_fee_sample(&row.exchange_b, &row.pair, default_fee_rate, ctx, now);
     // Sampling priority only. A positive spread on both the ticker and the
     // displayed top after estimated costs is no assertion of an eligible fill.
     let short_a = super::scanner_common::direction_starts_at(&row.direction, &row.exchange_a);
@@ -550,8 +552,8 @@ fn capture_row(
         spec_b: spec(&key_b),
         fee_a,
         fee_b,
-        fee_a_updated_ms: ctx.fee_updated_ms.get(&key_a).map(|value| *value),
-        fee_b_updated_ms: ctx.fee_updated_ms.get(&key_b).map(|value| *value),
+        fee_a_updated_ms,
+        fee_b_updated_ms,
     };
     Some((encode_record(&record)?, interesting))
 }
@@ -730,8 +732,9 @@ mod tests {
                 min_notional: 5.0,
             },
         );
-        ctx.fee_rates.insert(a.into(), 0.0004);
-        ctx.fee_updated_ms.insert(a.into(), stamp);
+        ctx.seed_fee_quote(a.into(), 0.0004, 1_009);
+        // A fee requested after this sample cannot authenticate its fallback.
+        ctx.seed_fee_quote(b.into(), 0.0001, 1_011);
         let mut current = candidate.clone();
         current.spread = 1.23;
         for (reason, nominated, live) in [
@@ -745,7 +748,7 @@ mod tests {
                 "recorded_ms":1010, "build_sha":option_env!("BUILD_SHA"),
                 "capture_reason":reason, "nomination_ms":nominated, "spread":candidate,
                 "book_a":book_a, "book_b":book_b,
-                "fee_a":0.0004, "fee_b":0.0005, "fee_a_updated_ms":stamp, "fee_b_updated_ms":null,
+                "fee_a":0.0004, "fee_b":0.0005, "fee_a_updated_ms":1009, "fee_b_updated_ms":null,
                 "funding_a":{"rate":-0.001, "next_ts":next_ts}, "funding_b":null,
                 "spec_a":null, "spec_b":{"fetched_ms":990, "quantity_step":0.1, "price_tick":0.001,
                     "min_quantity":1.0, "max_quantity":500.0, "min_notional":5.0}

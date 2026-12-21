@@ -41,11 +41,11 @@ pub(super) fn validate(
         return Err("rejected_commit_preflight");
     }
     for (exchange, fee) in [(&s.exchange_a, fees.0), (&s.exchange_b, fees.1)] {
-        let key = utils::exchange_pair_key(exchange, &s.pair);
         if !order_ws_ready(exchange)
             || (exchange == "binance"
                 && crate::engine::exchanges::binance::check_before_binance_rest().is_err())
-            || ctx.fee_rates.get(&key).map(|value| *value) != Some(fee)
+            || super::cached_entry_fee(exchange, &s.pair, ctx, now, profile.max_holding_time_ms)
+                != Some(fee)
             || (exchange == "kucoin" && !crate::collector::kucoin::pro_depth_is_fresh(&ctx.l2_books, &s.pair, now))
         {
             return Err("rejected_commit_preflight");

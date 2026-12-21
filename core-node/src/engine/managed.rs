@@ -456,8 +456,9 @@ fn fee_renewal_due(ctx: &EngineContext, venues: [&str; 2], pair: &str, holding: 
     );
     venues.into_iter().any(|exchange| {
         let key = super::utils::exchange_pair_key(exchange, pair);
-        ctx.fee_updated_ms.get(&key).is_some_and(|stamp| {
-            fee_covers_window(*stamp, now, coverage) && !fee_covers_window(*stamp, now, through_retry)
+        ctx.fee_quote(&key).is_some_and(|quote| {
+            quote.rate_for_window(now, coverage).is_some()
+                && !fee_covers_window(quote.requested_ms, now, through_retry)
         })
     })
 }
@@ -480,9 +481,9 @@ async fn actual_taker_fee(
     if !value.is_finite() || !(0.0..=0.01).contains(&value) {
         return Err(format!("Invalid {exchange}:{pair} taker fee"));
     }
-    ctx.fee_rates.insert(cache_key.clone(), value);
-    // Transport time must not extend coverage past the requested window.
-    ctx.fee_updated_ms.insert(cache_key, now);
+    if !ctx.store_fee_quote(cache_key, value, now) {
+        return Err(format!("Superseded {exchange}:{pair} taker fee"));
+    }
     Ok(value)
 }
 
@@ -2861,7 +2862,7 @@ mod transport_tests {
                 (expiry - 1, false), (expiry, true), (boundary - 1, true),
                 (boundary, false), (now + 1, false), (now, false),
             ] {
-                ctx.fee_updated_ms.insert(key.clone(), stamp);
+                ctx.seed_fee_quote(key.clone(), 0.0005, stamp);
                 assert_eq!(due(), expected);
             }
         }
@@ -2878,8 +2879,7 @@ mod transport_tests {
         let coverage = entry_fee_coverage_ms(600_000);
         for (ex, rate) in [("binance", 0.0005), ("kucoin", 0.0006)] {
             let key = super::super::utils::exchange_pair_key(ex, pair);
-            ctx.fee_rates.insert(key.clone(), rate);
-            ctx.fee_updated_ms.insert(key.clone(), now);
+            ctx.seed_fee_quote(key.clone(), rate, now);
             ctx.funding_rates.insert(key, crate::state::FundingInfo {
                 rate: 0.0, next_ts: now + 3_600_000, fetched_at: now,
             });
@@ -2889,10 +2889,11 @@ mod transport_tests {
         assert!(ready(coverage));
         for ex in ["binance", "kucoin"] {
             let key = super::super::utils::exchange_pair_key(ex, pair);
-            ctx.fee_updated_ms.insert(key.clone(), now - FEE_TTL_MS + 60_000);
+            let rate = ctx.fee_quote(&key).unwrap().rate;
+            ctx.seed_fee_quote(key.clone(), rate, now - FEE_TTL_MS + 60_000);
             assert!(ready(0));
             assert!(!ready(coverage));
-            ctx.fee_updated_ms.insert(key, now);
+            ctx.seed_fee_quote(key, rate, now);
             assert!(ready(coverage));
         }
     }
@@ -2908,8 +2909,7 @@ mod transport_tests {
         let now = now_ms();
         for (ex, rate) in [("binance", 0.0005), ("kucoin", 0.0006)] {
             let key = super::super::utils::exchange_pair_key(ex, pair);
-            ctx.fee_rates.insert(key.clone(), rate);
-            ctx.fee_updated_ms.insert(key.clone(), now);
+            ctx.seed_fee_quote(key.clone(), rate, now);
             ctx.funding_rates.insert(
                 key,
                 crate::state::FundingInfo {
@@ -2960,22 +2960,21 @@ mod transport_tests {
         assert!(ready());
         for ex in ["binance", "kucoin"] {
             let key = super::super::utils::exchange_pair_key(ex, &plan.signal.pair);
-            let (_, fee) = ctx.fee_rates.remove(&key).unwrap();
+            let (_, fee) = ctx.fee_quotes.remove(&key).unwrap();
             assert!(!ready());
             for invalid in [f64::NAN, -0.0001, 0.0101] {
-                ctx.fee_rates.insert(key.clone(), invalid);
+                ctx.seed_fee_quote(key.clone(), invalid, fee.requested_ms);
                 assert!(!ready());
             }
-            ctx.fee_rates.insert(key.clone(), fee);
+            ctx.fee_quotes.insert(key.clone(), fee);
             assert!(ready());
-            ctx.fee_updated_ms.remove(&key);
+            ctx.seed_fee_quote(key.clone(), fee.rate, 0);
             assert!(!ready());
             // Enough for the shorter hold, but not for a ten-minute hold plus exit.
-            ctx.fee_updated_ms
-                .insert(key.clone(), now_ms() - FEE_TTL_MS + 605_000);
+            ctx.seed_fee_quote(key.clone(), fee.rate, now_ms() - FEE_TTL_MS + 605_000);
             assert!(entry_prepared(&ctx, &plan.signal, &shorter));
             assert!(!ready());
-            ctx.fee_updated_ms.insert(key, now_ms());
+            ctx.seed_fee_quote(key, fee.rate, now_ms());
             assert!(ready());
         }
     }
