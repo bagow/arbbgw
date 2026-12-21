@@ -40,6 +40,7 @@ const DIAGNOSTIC_MIN_VOLUME_RATIO: f64 = 0.75;
 const PUBLIC_L2_WARM_PAIR_LIMIT: usize = 16;
 const WIDTH_WATCH_LIMIT: usize = 2;
 const WIDTH_WATCH_REASON: &str = "public_width_watch";
+const EARLY_WIDTH_WATCH_REASON: &str = "public_early_width_watch";
 const PUBLIC_L2_WARM_RETENTION_MS: i64 = 60_000;
 const PUBLIC_L2_REPLACEMENT_INTERVAL_MS: i64 = 10_000;
 const PUBLIC_L2_REPLACEMENT_MARGIN_PCT: f64 = 0.05;
@@ -60,10 +61,14 @@ fn retain_ranked_public_route(
     if slot >= PUBLIC_L2_WARM_PAIR_LIMIT {
         return false;
     }
-    if priority == WarmPriority::WidthWatch {
-        tracing::info!("[depth] Public width watch pair={} direction={} spread_pct={:.5}",
+    if priority.is_width_watch() {
+        let early = priority == WarmPriority::EarlyWidthWatch;
+        tracing::info!("[depth] Public width watch pair={} direction={} spread_pct={:.5} early={early}",
             row.pair, row.direction, row.spread);
         *ctx.scanner_status.entry("public_l2_width_nominations_total".into()).or_insert(0) += 1;
+        if early {
+            *ctx.scanner_status.entry("public_l2_early_width_nominations_total".into()).or_insert(0) += 1;
+        }
     } else if priority == WarmPriority::ExpiringCrossing {
         tracing::info!("[depth] Public watch before crossing expiry pair={} spread_pct={:.5}",
             row.pair, row.spread);
@@ -73,10 +78,10 @@ fn retain_ranked_public_route(
         key,
         state::DiagnosticL2Nomination {
             row: row.clone(),
-            capture_reason: if priority == WarmPriority::WidthWatch {
-                WIDTH_WATCH_REASON
-            } else {
-                "public_warm"
+            capture_reason: match priority {
+                WarmPriority::EarlyWidthWatch => EARLY_WIDTH_WATCH_REASON,
+                WarmPriority::WidthWatch => WIDTH_WATCH_REASON,
+                _ => "public_warm",
             },
             nominated_ms: now,
             // Stagger expiry across the initial cohort.
@@ -902,10 +907,17 @@ fn publish_wanted(ctx: &state::EngineContext, wanted: std::collections::HashSet<
 enum WarmPriority {
     TickCost,
     Crossed,
+    EarlyWidthWatch,
     ExpiringCrossing,
     WidthWatch,
     Ordinary,
     Funding,
+}
+
+impl WarmPriority {
+    fn is_width_watch(self) -> bool {
+        matches!(self, Self::EarlyWidthWatch | Self::WidthWatch)
+    }
 }
 
 type WarmRoute<'a> = (&'a shared::SpreadRow, f64, WarmPriority);
@@ -1185,9 +1197,19 @@ fn refresh_public_warm_routes(
     let mut limit = (slots + overlap).min(PUBLIC_L2_WARM_PAIR_LIMIT);
     // Bound actual nominations, including leases retained through a transient
     // absence. Check before eviction so a rejected watch cannot empty a slot.
-    let room_for = |priority| {
-        priority != WarmPriority::WidthWatch
-            || leases.iter().filter(|lease| lease.capture_reason == WIDTH_WATCH_REASON).count() < WIDTH_WATCH_LIMIT
+    let room_for = |priority: WarmPriority| {
+        if !priority.is_width_watch() {
+            return true;
+        }
+        let mut count = 0;
+        for lease in leases.iter() {
+            match lease.capture_reason {
+                EARLY_WIDTH_WATCH_REASON if priority == WarmPriority::EarlyWidthWatch => return false,
+                WIDTH_WATCH_REASON | EARLY_WIDTH_WATCH_REASON => count += 1,
+                _ => {}
+            }
+        }
+        count < WIDTH_WATCH_LIMIT
     };
     // An ordinary rotation starts a ten-second hold for the entire cohort.
     // While fallback routes would fill the tail, leave the last vacancy for
@@ -2025,7 +2047,7 @@ async fn main() -> Result<()> {
                                     .iter()
                                     .filter_map(|profile| {
                                         let qty = prewarm_quantity(row, profile, &grids, &ts, now_ms as i64)?;
-                                        if wide && row.spread < profile.min_entry_spread {
+                                        if wide && !spreads::width_watch_spread(profile, row.spread) {
                                             return None;
                                         }
                                         let funding = if wide { None } else {
@@ -2046,7 +2068,7 @@ async fn main() -> Result<()> {
                                         // belong to the same eligible profile.
                                         if lane == WarmPriority::Ordinary
                                             && row.spread >= profile.min_entry_spread
-                                            && stable_warm_route(row)
+                                            && (wide || stable_warm_route(row))
                                         {
                                             range_match = true;
                                         }
@@ -2059,8 +2081,11 @@ async fn main() -> Result<()> {
                                 );
                                 if wide {
                                     // Never take a fallback slot for a crossed or tick-infeasible watch.
+                                    // A width reject never reaches the in-range reserve below.
+                                    let watch = if range_match { WarmPriority::WidthWatch }
+                                        else { WarmPriority::EarlyWidthWatch };
                                     return (priority == WarmPriority::Ordinary)
-                                        .then_some((row, score, WarmPriority::WidthWatch));
+                                        .then_some((row, score, watch));
                                 }
                                 if range_match {
                                     in_range.push(row);
@@ -2085,7 +2110,7 @@ async fn main() -> Result<()> {
                         );
                         let public_l2_warm_pairs = t_e_ctx.public_l2_warm_rows.len();
                         let width_pairs = public_warm_rows.iter().filter(|(row, _, priority)| {
-                            *priority == WarmPriority::WidthWatch
+                            priority.is_width_watch()
                                 && wanted.contains(&format!("{}:{}", row.exchange_a, row.pair))
                                 && wanted.contains(&format!("{}:{}", row.exchange_b, row.pair))
                         }).count() as u64;
@@ -4234,6 +4259,45 @@ mod diagnostic_l2_tests {
         assert_eq!(initial.len(), 4);
         assert_eq!(select(44_000, 0, &[last]), initial);
         assert!(select(44_001, 0, &[last, (&crossed, 0.1, Crossed)]).contains("kucoin:B"));
+    }
+
+    #[test]
+    fn early_width_watch_shares_the_cap_and_leaves_the_reserve_for_a_narrow_spread() {
+        use WarmPriority::*;
+        let ctx = state::EngineContext::default();
+        let route = |name: &str| shared::SpreadRow { pair: name.into(), ..unstable_row() };
+        let (a, b, full, other) = (route("A"), route("B"), route("W"), route("X"));
+        let spike = public_spread_burst();
+        let fallback: Vec<_> = (0..16).map(|i| route(&format!("F{i}"))).collect();
+        let select = |now, leads: &[WarmRoute<'_>]| {
+            let mut rows = leads.to_vec();
+            rows.extend(fallback.iter().map(|r| (r, 1.0, Crossed)));
+            rank_public_warm_routes(&mut rows);
+            let mut wanted = std::collections::HashSet::new();
+            refresh_public_warm_routes(
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], &rows, &[&spike], now,
+            );
+            wanted
+        };
+        let early = (&a, -0.5, EarlyWidthWatch);
+        let second = (&b, -0.6, EarlyWidthWatch);
+        let watch = (&full, -0.7, WidthWatch);
+        let third = (&other, -0.8, WidthWatch);
+        assert!(Crossed < EarlyWidthWatch && EarlyWidthWatch < ExpiringCrossing);
+        let first = select(1_000, &[second, early]);
+        assert!(first.contains("kucoin:A") && !first.contains("kucoin:B"));
+        assert_eq!(first.len(), 30);
+        assert_eq!(select(10_999, &[second, watch]), first);
+        let held = select(11_000, &[second, watch, early]);
+        assert!(held.contains("kucoin:A") && held.contains("kucoin:W"));
+        assert_eq!(held.len(), 30);
+        assert_eq!(select(21_000, &[early, watch, third, second]), held);
+        let filled = select(21_001, &[early, watch, (&spike, -0.9, Ordinary)]);
+        assert!(held.is_subset(&filled) && filled.contains("kucoin:SPIKEUSDT"));
+        assert_eq!(filled.len(), 32);
+        assert_eq!(*ctx.scanner_status.get("public_l2_early_width_nominations_total").unwrap(), 1);
+        assert_eq!(*ctx.scanner_status.get("public_l2_width_nominations_total").unwrap(), 2);
+        assert_eq!(*ctx.scanner_status.get("public_l2_reserve_fills_total").unwrap(), 1);
     }
 
     #[test]

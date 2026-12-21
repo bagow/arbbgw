@@ -350,6 +350,13 @@ const MAX_DISCOVERY_SOURCE_SKEW_MS: i64 = 3_000;
 // width limit remains mandatory on both venues for every discovery row.
 const WIDTH_WATCH_MAX_PCT: f64 = 1.2;
 
+// WS discovery only. Recheck against the profile that actually supplies the
+// common lot and tick budget, since discovery can see several profiles.
+pub(crate) fn width_watch_spread(profile: &TradingSettings, spread: f64) -> bool {
+    (profile.min_entry_spread * DISCOVERY_PREWARM_RATIO..=profile.max_entry_spread)
+        .contains(&spread)
+}
+
 /// Choose the receive-funding side independently of the best executable
 /// price. When they agree, one row can be evaluated by both strategies.
 fn funding_direction(funding_a: f64, funding_b: f64) -> Option<bool> {
@@ -779,7 +786,7 @@ pub fn compute_spreads_with_rechecks(
                             p.is_active && p.strategy_type == "ema"
                                 && !p.disabled_exchanges.contains(name_a)
                                 && !p.disabled_exchanges.contains(name_b)
-                                && (p.min_entry_spread..=p.max_entry_spread).contains(&spread)
+                                && width_watch_spread(p, spread)
                                 && data_a.vol.min(data_b.vol) >= p.min_volume_millions * 1_000_000.0
                         })
                         || !crate::state::turnover_is_fresh(name_a, now_ms, data_a.volume_updated_ms)
@@ -1417,9 +1424,16 @@ mod quality_tests {
         assert!(!watch.has_structural_spread && !watch.structural_verified);
         assert_eq!(discover(&quotes((101.0, 101.5), (99.99, 100.0)), &profile).len(), 1);
         assert_eq!(discover(&quotes(narrow, (98.82, 100.0)), &profile).len(), 1);
+        let early = quotes((100.8, 100.81), wide);
+        let watches = discover(&early, &profile);
+        assert_eq!(watches.len(), 1);
+        assert!(!watches[0].0.has_structural_spread && !watches[0].0.structural_verified);
+        assert!(width_watch_spread(&profile, 0.4));
+        let higher = TradingSettings { min_entry_spread: 2.5, ..profile.clone() };
+        assert!(discover(&early, &higher).is_empty());
         for rejected in [
             quotes((101.0, 101.5), wide), quotes(narrow, (98.8, 100.0)),
-            quotes((100.8, 100.81), wide), quotes((106.0, 106.01), wide),
+            quotes((100.39, 100.4), wide), quotes((106.0, 106.01), wide),
             quotes((99.99, 100.0), (101.0, 101.5)),
         ] {
             assert!(discover(&rejected, &profile).is_empty());
