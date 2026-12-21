@@ -1473,7 +1473,7 @@ pub(crate) fn propose(
     scan_started: std::time::Instant,
 ) {
     if signals.is_empty()
-        || ctx.is_killed.load(Ordering::Acquire)
+        || ctx.entries_halted()
         || ENTRY_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -1505,7 +1505,7 @@ async fn enter(
         let s = &confirmed.signal;
         let entry_clock = std::time::Instant::now();
         record_entry_decision(ctx, "signal_received");
-        if ctx.is_killed.load(Ordering::Acquire) {
+        if ctx.entries_halted() {
             record_entry_decision(ctx, "rejected_kill_switch");
             break;
         }
@@ -1831,7 +1831,7 @@ async fn enter(
         } else {
             false
         };
-        if !authorized || ctx.is_killed.load(Ordering::Acquire) {
+        if !authorized || ctx.entries_halted() {
             record_entry_decision(ctx, "rejected_authorization");
             continue;
         }

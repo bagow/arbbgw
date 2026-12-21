@@ -3,9 +3,11 @@
 //! history coverage or verifies a symbol.
 use super::{EmaEntry, STRUCTURAL_EMA, STRUCTURAL_WINDOW_SECS};
 use crate::engine::utils::now_ms;
+use dashmap::DashMap;
 use rusqlite::OptionalExtension;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::HashMap, sync::OnceLock, time::Duration};
+use tokio::sync::oneshot;
 use tokio_rusqlite::Connection;
 
 const KEY: &str = "ema_crossings_v1";
@@ -114,17 +116,71 @@ async fn save(db: &Connection, rows: &Crossings, now: i64) -> anyhow::Result<()>
     Ok(())
 }
 
-pub(crate) fn start(db: Connection) {
+pub(crate) struct Checkpointer {
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<anyhow::Result<usize>>,
+}
+
+impl Checkpointer {
+    pub(crate) async fn finish(self) -> anyhow::Result<usize> {
+        let _ = self.stop.send(());
+        self.task.await?
+    }
+}
+
+// Keep one writer for periodic and final checkpoints. Even if shutdown
+// arrives during a write, the last snapshot always includes newer ticks.
+async fn checkpoint_loop(
+    db: &Connection,
+    mut rows: Crossings,
+    live: &OnceLock<DashMap<String, EmaEntry>>,
+    mut stop: oneshot::Receiver<()>,
+) -> anyhow::Result<usize> {
+    loop {
+        let finishing = tokio::select! {
+            biased;
+            _ = &mut stop => true,
+            _ = tokio::time::sleep(Duration::from_secs(5)) => false,
+        };
+        if let Some(entries) = live.get() {
+            for entry in entries.iter() {
+                let latest = entry.crossings();
+                let retained = rows.entry(entry.key().clone()).or_default();
+                for (stamp, new) in retained.iter_mut().zip(latest) {
+                    *stamp = (*stamp).max(new);
+                }
+            }
+        } else if !finishing {
+            continue;
+        }
+        let now = now_ms();
+        prune(&mut rows, now);
+        let result = save(db, &rows, now).await;
+        if finishing {
+            return result.map(|()| rows.len());
+        }
+        if let Err(error) = result {
+            tracing::warn!("Failed to checkpoint EMA direction changes: {error}");
+        }
+    }
+}
+
+pub(crate) fn start(db: Connection) -> Checkpointer {
     // Restore in the background. A read failure must never prevent exit
     // supervision or let a new EMA position bypass an unknown direction.
     PENDING.store(true, Ordering::Release);
-    tokio::spawn(async move {
-        let mut rows = loop {
+    let (stop, mut shutdown) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let rows = loop {
             match read(&db, now_ms()).await {
                 Ok(data) => break data,
                 Err(error) => {
                     tracing::error!("EMA entries waiting for direction history: {error}");
-                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    // Never overwrite unread evidence with just the live rows.
+                    tokio::select! {
+                        _ = &mut shutdown => return Err(error),
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    }
                 }
             }
         };
@@ -142,30 +198,59 @@ pub(crate) fn start(db: Connection) {
         PENDING.store(false, Ordering::Release);
         // Keep routes not yet loaded in this process, even if it restarts
         // again during warmup. No SQLite work runs in the market data loop.
-        loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let Some(entries) = STRUCTURAL_EMA.get() else {
-                continue;
-            };
-            for entry in entries.iter() {
-                let latest = entry.crossings();
-                let retained = rows.entry(entry.key().clone()).or_default();
-                for (stamp, new) in retained.iter_mut().zip(latest) {
-                    *stamp = (*stamp).max(new);
-                }
-            }
-            let now = now_ms();
-            prune(&mut rows, now);
-            if let Err(error) = save(&db, &rows, now).await {
-                tracing::warn!("Failed to checkpoint EMA direction changes: {error}");
-            }
-        }
+        checkpoint_loop(&db, rows, &STRUCTURAL_EMA, shutdown).await
     });
+    Checkpointer { stop, task }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn final_checkpoint_includes_late_ticks_and_retains_unloaded_routes() {
+        let db = Connection::open_in_memory().await.unwrap();
+        db.call(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE server_cache(key TEXT PRIMARY KEY, value TEXT, expires_at INTEGER)",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let now = now_ms();
+        let key = "ONE|binance|kucoin";
+        let cold = "TWO|binance|kucoin";
+        let rows = Crossings::from([
+            (key.to_owned(), [0, now - 2_000]),
+            (cold.to_owned(), [now - 3_000, 0]),
+        ]);
+        save(&db, &rows, now).await.unwrap();
+        let live = OnceLock::new();
+        let tick = EmaEntry::new((now - 5) as f64 / 1000.0, -0.02, 0.02);
+        live.get_or_init(DashMap::new).insert(key.to_owned(), tick);
+        let (stop, rx) = oneshot::channel();
+        stop.send(()).unwrap();
+        let count = tokio::time::timeout(
+            Duration::from_secs(2),
+            checkpoint_loop(&db, rows, &live, rx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(count, 2);
+        let saved = read(&db, now_ms()).await.unwrap();
+        assert_eq!(saved[key], [tick.crossings()[0], now - 2_000]);
+        assert_eq!(saved[cold], [now - 3_000, 0]);
+    }
+
+    #[tokio::test]
+    async fn final_checkpoint_reports_a_failed_write_even_before_the_first_tick() {
+        let db = Connection::open_in_memory().await.unwrap();
+        let (stop, rx) = oneshot::channel();
+        stop.send(()).unwrap();
+        assert!(checkpoint_loop(&db, Crossings::new(), &OnceLock::new(), rx).await.is_err());
+    }
 
     #[tokio::test]
     async fn intrabar_crossing_survives_restart_without_seeding_history() {

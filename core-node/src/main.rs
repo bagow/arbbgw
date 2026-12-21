@@ -1367,7 +1367,7 @@ async fn main() -> Result<()> {
     };
     journal.init().await?;
     engine::managed::restore_pair_cooldowns(&journal, &engine_ctx).await?;
-    spreads::crossings::start(profiles_db.clone());
+    let direction_history = spreads::crossings::start(profiles_db.clone());
     let shadow_tx = engine::shadow::start(
         std::path::Path::new(&real_db_path).with_file_name("shadow-books.db"),
     )
@@ -1540,7 +1540,8 @@ async fn main() -> Result<()> {
     engine::startup::prewarm_http(http.clone());
 
     // ── Engine loop (wakes on every WS tick) ─────────────────────────────────
-    {
+    let (stop_scanning, mut stopping) = tokio::sync::oneshot::channel::<()>();
+    let mut scanner = {
         let prices = prices.clone();
         let signal = signal.clone();
         let http = http.clone();
@@ -1560,7 +1561,11 @@ async fn main() -> Result<()> {
             let mut shadow_recorder = engine::shadow::Recorder::default();
             let mut owned_cursors = [0usize; 2];
             loop {
-                signal.notified().await;
+                tokio::select! {
+                    biased;
+                    _ = &mut stopping => break,
+                    _ = signal.notified() => {}
+                }
                 let elapsed = last_run.elapsed();
                 if elapsed < MIN_ENGINE_CYCLE {
                     tokio::time::sleep(MIN_ENGINE_CYCLE - elapsed).await;
@@ -1589,6 +1594,9 @@ async fn main() -> Result<()> {
                     // Read cached settings (no SQL, just RwLock read)
                     let real_profiles = t_real_cache.read().await.clone();
                     let ts = t_ts_cache.read().await.clone();
+                    if t_e_ctx.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
 
                     // Candidate discovery must start before the actual entry threshold so
                     // demand-driven L2 has time to subscribe and receive a fresh book.
@@ -2315,8 +2323,8 @@ async fn main() -> Result<()> {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
-        });
-    }
+        })
+    };
 
     engine::startup::spawn_exchange_maps_publisher(
         prices.clone(),
@@ -2343,11 +2351,54 @@ async fn main() -> Result<()> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr).await.context("HTTP bind failed")?;
     info!("core-node listening on {}", addr);
-    axum::serve(listener, app)
-        .await
-        .context("HTTP server failed")?;
+    let result = tokio::select! {
+        result = async { axum::serve(listener, app).await } => result.context("HTTP server failed"),
+        () = termination_signal() => Ok(()),
+    };
+    // Close admission in memory only. Leave exit supervision running while
+    // the scanner finishes its last observation and the existing writer drains.
+    // The service manager allows five seconds for the entire shutdown.
+    engine_ctx.stopping.store(true, std::sync::atomic::Ordering::Release);
+    let _ = stop_scanning.send(());
+    let drained = match tokio::time::timeout(Duration::from_millis(500), &mut scanner).await {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            tracing::warn!("Scanner stopped with an error: {error}");
+            false
+        }
+        Err(_) => {
+            // Only the discovery loop, never an order or exit task. Await
+            // cancellation so it cannot change the map after our last read.
+            scanner.abort();
+            if tokio::time::timeout(Duration::from_millis(500), scanner).await.is_err() {
+                tracing::error!("Scanner still running at final direction checkpoint");
+            }
+            false
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(1), direction_history.finish()).await {
+        Ok(Ok(n)) if drained => info!("Final EMA direction checkpoint saved for {n} routes"),
+        Ok(Ok(n)) => tracing::warn!("Saved {n} EMA directions after interrupted scan, last tick may be incomplete"),
+        Ok(Err(error)) => tracing::error!("Final EMA direction checkpoint failed: {error}"),
+        Err(_) => tracing::error!("Timed out saving final EMA direction checkpoint"),
+    }
+    result
+}
 
-    Ok(())
+async fn termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                if term.recv().await.is_some() {
+                    return;
+                }
+            }
+            Err(error) => tracing::warn!("SIGTERM listener unavailable: {error}"),
+        }
+    }
+    std::future::pending::<()>().await
 }
 
 #[derive(Deserialize)]
@@ -2554,7 +2605,7 @@ async fn handle_health(
         && accounting_ready
         && private_ready
         && order_ws_ready
-        && !ctx.is_killed.load(std::sync::atomic::Ordering::Acquire);
+        && !ctx.entries_halted();
     let entry_decisions: std::collections::BTreeMap<String, u64> = ctx
         .entry_decisions
         .iter()
@@ -2590,7 +2641,7 @@ async fn handle_health(
                 "accounting_ready": accounting_ready,
                 "accounting_blocks": accounting_blocks,
                 "build_sha": option_env!("BUILD_SHA").unwrap_or("unknown"),
-                "entries_halted": ctx.is_killed.load(std::sync::atomic::Ordering::Acquire),
+                "entries_halted": ctx.entries_halted(),
                 "kill_switch_reason": kill_reason,
                 "supervisor_age_ms": age,
                 "active_trades": active.ok().map(|v| v.len()),

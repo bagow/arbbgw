@@ -7,7 +7,6 @@ use super::{
 use crate::engine::{book, funding_guard, scanner, scanner_common, utils};
 use crate::state::{EngineContext, PriceMap};
 use shared::{TradeSignal, TradingSettings};
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub(super) struct Prepared {
@@ -36,7 +35,7 @@ pub(super) fn validate(
     }: Prepared,
 ) -> Result<(i64, String, f64), &'static str> {
     let now = utils::now_ms();
-    if ctx.is_killed.load(Ordering::Acquire) || !entry_prepared(ctx, s, profile) {
+    if ctx.entries_halted() || !entry_prepared(ctx, s, profile) {
         return Err("rejected_commit_preflight");
     }
     for (exchange, fee) in [(&s.exchange_a, fees.0), (&s.exchange_b, fees.1)] {
@@ -70,7 +69,7 @@ pub(super) fn validate(
     }
     let checked = check_books(ctx, s, profile, size_rules, fees, spread, capture_rates, utils::now_ms())?;
     let detail = serde_json::to_string(&checked).map_err(|_| "rejected_commit_evidence")?;
-    if ctx.is_killed.load(Ordering::Acquire) {
+    if ctx.entries_halted() {
         return Err("rejected_commit_preflight");
     }
     // Fresh quotes cannot restore continuity across a stalled reservation.

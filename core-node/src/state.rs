@@ -260,6 +260,8 @@ pub struct EngineContext {
     pub consecutive_failures: Arc<std::sync::atomic::AtomicU32>,
     /// Risk Kill-Switch: If true, engine stops opening new trades until manual reset.
     pub is_killed: Arc<std::sync::atomic::AtomicBool>,
+    /// Local drain must not suppress, persist, or reset the risk kill switch.
+    pub(crate) stopping: Arc<std::sync::atomic::AtomicBool>,
     /// Live L2 orderbook depth cache — updated by WS collectors in real-time.
     pub l2_books: L2OrderbookMap,
     /// Demand-driven L2 subscription set — keys like "bybit:HUSDT".
@@ -283,6 +285,11 @@ pub struct EngineContext {
 }
 
 impl EngineContext {
+    pub(crate) fn entries_halted(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.stopping.load(Ordering::Acquire) || self.is_killed.load(Ordering::Acquire)
+    }
+
     pub fn binance_tradifi(&self, pair: &str, now: i64) -> bool {
         let fresh = self.binance_tradifi_ms.get(pair).is_some_and(|stamp| {
             crate::engine::utils::local_timestamp_is_fresh(now, *stamp, 600_000)
@@ -323,6 +330,7 @@ impl Default for EngineContext {
             consecutive_trims: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             consecutive_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             is_killed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             l2_books: Arc::new(DashMap::new()),
             l2_wanted: Arc::new(DashSet::new()),
             public_l2_warm_rows: Arc::new(DashMap::new()),
@@ -338,6 +346,20 @@ impl Default for EngineContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_blocks_admission_without_masking_a_new_risk_halt() {
+        use std::sync::atomic::Ordering;
+        let ctx = EngineContext::default();
+        let worker = ctx.clone();
+        assert!(!worker.entries_halted());
+        ctx.stopping.store(true, Ordering::Release);
+        assert!(worker.entries_halted());
+        assert!(!worker.is_killed.load(Ordering::Acquire));
+        worker.is_killed.store(true, Ordering::Release);
+        ctx.stopping.store(false, Ordering::Release);
+        assert!(ctx.entries_halted());
+    }
 
     #[test]
     fn final_price_try_discards_both_earlier_reads_and_never_waits_for_a_writer() {

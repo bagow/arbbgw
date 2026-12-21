@@ -84,6 +84,17 @@ impl Premium {
             .max(observed_since);
         observed_since.is_finite() && observed_since > 0.0 && now - start > STRUCTURAL_WINDOW_SECS
     }
+
+    // Diagnostic only. One record at the end of a positive run lasting
+    // at least a candle, never a record for every tick on the blocked side.
+    fn interrupted_run(&self, since: f64, previous: f64, now: f64, next: f64) -> Option<f64> {
+        // last_x is sampled at the variance cadence, not on every tick.
+        if self.last_nonpositive.is_some_and(|t| t >= previous) || !breaks_positive_premium(next) {
+            return None;
+        }
+        let duration = now - self.last_nonpositive.unwrap_or(since).max(since);
+        (duration >= crate::ema_warmup::CANDLE_SECS as f64).then_some(duration)
+    }
 }
 
 /// When history arrives late, replay only ticks after its last matched
@@ -778,13 +789,21 @@ pub fn compute_spreads_with_rechecks(
                 // Both directions share a single observation and sampling clock.
                 // Hold the entry while updating it so concurrent history cannot
                 // overwrite a live crossing or be replaced by a cold start.
-                let indicator = {
+                let (indicator, interrupted) = {
                     let mut entry = ema_map.get_mut(&ema_key).unwrap_or_else(|| {
                         ema_map
                             .entry(ema_key.clone())
                             .or_insert_with(|| EmaEntry::new(now_f64, exec_12, exec_21).restart(&ema_key))
                     });
                     let gap = entry.coverage_gap(now_f64, sources);
+                    let interrupted = if (0.0..=MAX_HISTORY_GAP_SECS).contains(&gap) {
+                        [
+                            entry.premium_12.interrupted_run(entry.observed_since, entry.last_ts, now_f64, exec_12),
+                            entry.premium_21.interrupted_run(entry.observed_since, entry.last_ts, now_f64, exec_21),
+                        ]
+                    } else {
+                        [None, None]
+                    };
                     if gap > 5.0 {
                         if gap > MAX_HISTORY_GAP_SECS {
                             historically_verified.remove(&ema_key);
@@ -799,8 +818,18 @@ pub fn compute_spreads_with_rechecks(
                     }
                     entry.observe(now_f64, exec_12, exec_21, ts.ema_tau_secs);
                     entry.record_sources(sources);
-                    *entry
+                    (*entry, interrupted)
                 };
+                for (i, run) in interrupted.into_iter().enumerate() {
+                    if let Some(seconds) = run {
+                        tracing::info!(
+                            "[spreads] EMA_DIRECTION_BREAK key={} sell={} prior_secs={:.3} at_ms={} source1_ms={} source2_ms={} bid1={} ask1={} bid2={} ask2={} exact_times={}",
+                            ema_key, if i == 0 { name1 } else { name2 }, seconds, now_ms,
+                            sources[0], sources[1], data1.bid, data1.ask, data2.bid, data2.ask,
+                            exact_source_ms_a.is_some() && exact_source_ms_b.is_some(),
+                        );
+                    }
+                }
 
                 let stamp = data_a.last_updated.min(data_b.last_updated) as f64;
                 let observed_qualifies = match first_seen_map.get_mut(&ema_key) {
@@ -1257,6 +1286,19 @@ mod quality_tests {
                 assert_eq!(*source, Some(if kucoin { ms + 10 } else { ms }));
             }
         }
+    }
+
+    #[test]
+    fn direction_break_reports_only_the_first_tick_after_a_long_positive_run() {
+        let mut premium = Premium::new(0.9, 1_000.0);
+        assert_eq!(premium.interrupted_run(1_000.0, 1_899.0, 1_899.9, -0.01), None);
+        assert_eq!(premium.interrupted_run(1_000.0, 1_899.0, 1_900.0, 0.01), None);
+        assert_eq!(premium.interrupted_run(1_000.0, 1_899.0, 1_900.0, 0.0), Some(900.0));
+        premium.observe(0.0, 1_900.0, 0.1, 900.0, 86_400.0);
+        assert_eq!(premium.interrupted_run(1_000.0, 1_900.0, 3_000.0, -0.01), None);
+        premium.observe(0.2, 1_901.0, 0.1, 1.0, 86_400.0);
+        assert_eq!(premium.interrupted_run(1_000.0, 1_901.0, 2_500.0, -0.01), None);
+        assert_eq!(premium.interrupted_run(1_000.0, 1_901.0, 2_801.0, -0.01), Some(901.0));
     }
 
     #[test]
