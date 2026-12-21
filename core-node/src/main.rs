@@ -1146,9 +1146,16 @@ fn refresh_public_warm_routes(
     // Test capacity before adding overlaps. A handoff keeps its lease but
     // disappears from ranked, so only the uncovered places need contenders.
     let uncovered = limit - overlap;
+    // Opposing price and funding rows share one lease. Count that key once
+    // without removing either direction from ranking or reserve eligibility.
     let reserve = slots == PUBLIC_L2_WARM_PAIR_LIMIT && leases.len() < limit
-        && ranked.iter().filter(|(_, _, p)| *p >= WarmPriority::Ordinary)
-            .take(uncovered).count() < uncovered;
+        && ranked.iter().enumerate().filter(|(index, (row, _, priority))| {
+            *priority >= WarmPriority::Ordinary
+                && !ranked[..*index].iter().any(|(other, _, previous)| {
+                    *previous >= WarmPriority::Ordinary && other.pair == row.pair
+                        && other.exchange_a == row.exchange_a && other.exchange_b == row.exchange_b
+                })
+        }).take(uncovered).count() < uncovered;
     let fill_reserve = || {
         for &(row, _, priority) in ranked {
             if (priority == WarmPriority::Funding || (priority == WarmPriority::Ordinary
@@ -3828,6 +3835,65 @@ mod diagnostic_l2_tests {
         assert!(stable_warm_route(&row));
         assert!((profile().min_entry_spread..=profile().max_entry_spread).contains(&row.spread));
         row
+    }
+
+    #[test]
+    fn opposite_funding_and_price_rows_share_one_public_slot_before_a_burst() {
+        use WarmPriority::*;
+        let ctx = state::EngineContext::default();
+        let now = engine::utils::now_ms();
+        let p = settings::TradingSettings {
+            trade_volume: 6.0, min_entry_spread: 1.0, min_structural_deviation: 0.35,
+            max_holding_time_ms: 600_000, hard_stop_percent: 0.4,
+            slippage_percent: 0.05, ..profile()
+        };
+        // Just before the private preparation window, the public funding
+        // lead and the positive spread use the same two books.
+        let mut funding = unstable_row();
+        funding.ask_a = 10.001;
+        funding.bid_b = 10.019;
+        funding.ask_b = 10.02;
+        funding.spread = (funding.bid_a / funding.ask_b - 1.0) * 100.0;
+        funding.funding_a = 0.006;
+        for (ex, rate) in [("kucoin", funding.funding_a), ("binance", 0.0)] {
+            ctx.funding_rates.insert(format!("{ex}:{}", funding.pair), state::FundingInfo {
+                rate, next_ts: now + 350_000, fetched_at: now - 1,
+            });
+        }
+        let mut price = funding.clone();
+        price.direction = "binance>kucoin".into();
+        price.spread = (price.bid_b / price.ask_a - 1.0) * 100.0;
+        let profiles = std::slice::from_ref(&p);
+        for row in [&price, &funding] {
+            assert!(l1_profile_lot(row, &p, 0.1, 0.1, 15.0).is_some());
+            let watch = funding_watch(row, profiles, &ctx, 0.0005, now);
+            assert_eq!(preparation_for_profile(row, &p, watch, &ctx, 0.0005, now), Preparation::Skip);
+        }
+        let lead = public_funding_warm_score(&funding, &p, &ctx, now, 0.0006, 0.0005).unwrap();
+        assert!(public_funding_warm_score(&price, &p, &ctx, now, 0.0006, 0.0005).is_none());
+        assert_eq!(ema_warm_priority(&p, false, 0.6, 15.0, [0.001; 2], [0.0006, 0.0005]), Ordinary);
+        let score = public_l2_warm_score(&price, &p, 0.30, None).unwrap();
+        let others: Vec<_> = (0..14).map(|i| shared::SpreadRow {
+            pair: format!("P{i}USDT"), ..unstable_row()
+        }).collect();
+        let fallback = shared::SpreadRow { pair: "FALLBACKUSDT".into(), ..unstable_row() };
+        let spike = public_spread_burst();
+        let mut rows: Vec<_> = others.iter().map(|row| (row, score, Ordinary)).collect();
+        rows.extend([(&funding, lead, Funding), (&price, score, Ordinary), (&fallback, 0.1, Crossed)]);
+        let select = |at, rows: &mut Vec<WarmRoute<'_>>, in_range: &[&shared::SpreadRow]| {
+            rank_public_warm_routes(rows);
+            let mut wanted = std::collections::HashSet::new();
+            refresh_public_warm_routes(&ctx, &LossDeadlines::new(), &mut wanted, profiles,
+                                       &[], rows, in_range, at);
+            wanted
+        };
+        let initial = select(now, &mut rows, &[]);
+        assert_eq!(initial.len(), 30);
+        assert!(initial.contains("kucoin:MOVRUSDT") && !initial.contains("binance:FALLBACKUSDT"));
+        rows.push((&spike, -0.5, Ordinary));
+        let filled = select(now + 1, &mut rows, &[&spike]);
+        assert_eq!(filled.len(), 32);
+        assert!(initial.is_subset(&filled) && filled.contains("binance:SPIKEUSDT"));
     }
 
     #[test]

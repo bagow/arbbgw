@@ -2,6 +2,7 @@
 mod commit_check;
 mod exit_marks;
 mod mark_fees;
+mod status;
 
 use super::{
     exchanges::{get_connector, traits::ExchangeConnector},
@@ -1406,19 +1407,19 @@ async fn dispatch_using(
     Ok(o.observation.clone())
 }
 
-fn can_query_binance_entry_now(
-    order: &JournalOrder,
-    ack: &OrderObservation,
-    peer: &OrderObservation,
-) -> bool {
-    // Do not change the first lookup time for an unknown dispatch or a
-    // second unresolved leg sharing the same polling loop.
+fn can_query_entry_now(order: &JournalOrder, peer: &OrderObservation) -> bool {
+    // An identified IOC has already been accepted. An unknown dispatch,
+    // a partial observation or two pending legs keep the ordinary delay.
+    let ack = &order.observation;
     peer.state.terminal()
-        && order.exchange == "binance"
         && !order.request.reduce_only
         && ack.state == OrderState::Submitted
         && ack.filled_quantity == 0.0
-        && ack.order_id.as_deref().is_some_and(super::exchanges::binance::valid_order_id)
+        && ack.order_id.as_deref().is_some_and(|id| match order.exchange.as_str() {
+            "binance" => super::exchanges::binance::valid_order_id(id),
+            "kucoin" => id.bytes().all(|c| c.is_ascii_digit()) && id.bytes().any(|c| c != b'0'),
+            _ => false,
+        })
 }
 
 fn entry_poll_delay(
@@ -1918,18 +1919,17 @@ async fn enter(
             id, s.pair, reservation_us, fill_a.0 / 1_000, fill_b.0 / 1_000, dispatch_gap_ns,
             entry_clock.elapsed().as_micros(),
         );
-        let mut fill_a = fill_a.1?;
-        let mut fill_b = fill_b.1?;
+        order_a.observation = fill_a.1?;
+        order_b.observation = fill_b.1?;
 
-        // If either leg is not yet in a terminal state (e.g. Binance returned Submitted / NEW),
-        // poll up to 2000 ms to give the exchange matching report time to arrive
-        // before declaring an unknown outcome.
-        if !fill_a.state.terminal() || !fill_b.state.terminal() {
+        // Charge both read-only status requests to the same polling round.
+        let pending = |order: &JournalOrder| !order.observation.state.terminal();
+        if pending(&order_a) || pending(&order_b) {
             let poll_start = tokio::time::Instant::now();
-            let immediate = can_query_binance_entry_now(&order_a, &fill_a, &fill_b)
-                || can_query_binance_entry_now(&order_b, &fill_b, &fill_a);
+            let immediate = can_query_entry_now(&order_a, &order_b.observation)
+                || can_query_entry_now(&order_b, &order_a.observation);
             let mut round = 0;
-            while !fill_a.state.terminal() || !fill_b.state.terminal() {
+            while pending(&order_a) || pending(&order_b) {
                 let Some(delay) = entry_poll_delay(immediate, round, poll_start.elapsed()) else {
                     break;
                 };
@@ -1937,38 +1937,23 @@ async fn enter(
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                if !fill_a.state.terminal() {
-                    if let Some(conn) = get_connector(&order_a.exchange) {
-                        if let Ok(obs) = conn
-                            .query_managed(http, keys, &order_a.request, fill_a.order_id.as_deref())
-                            .await
-                        {
-                            if obs.state != fill_a.state || obs.filled_quantity != fill_a.filled_quantity {
-                                j.observe(&order_a, obs.clone()).await?;
-                                fill_a = obs;
-                            }
-                        }
-                    }
+                let [a, b] = status::refresh(j, &order_a, Some(&order_b), |order| {
+                    status::lookup(http, keys, order)
+                }).await?;
+                if let Some(obs) = a {
+                    order_a.observation = obs;
                 }
-                if !fill_b.state.terminal() {
-                    if let Some(conn) = get_connector(&order_b.exchange) {
-                        if let Ok(obs) = conn
-                            .query_managed(http, keys, &order_b.request, fill_b.order_id.as_deref())
-                            .await
-                        {
-                            if obs.state != fill_b.state || obs.filled_quantity != fill_b.filled_quantity {
-                                j.observe(&order_b, obs.clone()).await?;
-                                fill_b = obs;
-                            }
-                        }
-                    }
+                if let Some(obs) = b {
+                    order_b.observation = obs;
                 }
             }
         }
 
         let orders = j.orders(id).await?;
+        let (fill_a, fill_b) = (&order_a.observation, &order_b.observation);
         if !fill_a.state.terminal() || !fill_b.state.terminal() {
             j.state(id, "RECONCILING", "DUAL_ENTRY_UNKNOWN").await?;
+            guard.finish_entry();
             return Ok(());
         }
         let qty_a = fill_a.filled_quantity;
@@ -2246,30 +2231,24 @@ async fn manage(
         return Ok(());
     };
     let had_pending = orders.iter().any(|o| !o.observation.state.terminal());
-    for o in &orders {
-        if !o.observation.state.terminal() {
-            let throttle = LAST_ORDER_RECONCILE.get_or_init(DashMap::new);
-            let now = now_ms();
-            if throttle
-                .get(&o.request.client_id)
-                .is_some_and(|last| now - *last < ORDER_RECONCILE_INTERVAL_MS)
-            {
-                continue;
-            }
-            throttle.insert(o.request.client_id.clone(), now);
-            let conn =
-                get_connector(&o.exchange).ok_or_else(|| anyhow::anyhow!("Missing connector"))?;
-            if let Ok(obs) = conn
-                .query_managed(http, keys, &o.request, o.observation.order_id.as_deref())
-                .await
-            {
-                j.observe(o, obs).await?;
-            }
-        }
-    }
-    // Under the exclusive trade guard only reconciliation above can
-    // have changed the order snapshot before exit evaluation.
     if had_pending {
+        let mut pending = orders.iter().filter(|o| !o.observation.state.terminal());
+        while let Some(first) = pending.next() {
+            status::refresh(j, first, pending.next(), |o| async move {
+                let throttle = LAST_ORDER_RECONCILE.get_or_init(DashMap::new);
+                let now = now_ms();
+                if throttle
+                    .get(&o.request.client_id)
+                    .is_some_and(|last| now - *last < ORDER_RECONCILE_INTERVAL_MS)
+                {
+                    return Ok(None);
+                }
+                throttle.insert(o.request.client_id.clone(), now);
+                status::lookup(http, keys, o).await
+            }).await?;
+        }
+        // Under the exclusive trade guard only reconciliation above can
+        // have changed the order snapshot before exit evaluation.
         orders = j.orders(t.id).await?;
     }
     if orders.iter().any(|o| !o.observation.state.terminal()) {
@@ -3470,9 +3449,9 @@ mod transport_tests {
         }
     }
     #[test]
-    fn immediate_lookup_requires_a_known_binance_entry_and_terminal_peer() {
+    fn immediate_lookup_requires_an_identified_entry_and_terminal_peer() {
         let mut order = order();
-        let mut ack = OrderObservation::pending(Some("8413195446".into()));
+        let ack = OrderObservation::pending(Some("8413195446".into()));
         let peer = OrderObservation {
             order_id: Some("peer".into()),
             state: OrderState::Filled,
@@ -3480,26 +3459,29 @@ mod transport_tests {
             average_price: Some(10.0),
             fee: None,
         };
-        assert!(can_query_binance_entry_now(&order, &ack, &peer));
-        assert!(!can_query_binance_entry_now(&order, &ack, &ack));
-        order.exchange = "kucoin".into();
-        assert!(!can_query_binance_entry_now(&order, &ack, &peer));
-        order.exchange = "binance".into();
-        order.request.reduce_only = true;
-        assert!(!can_query_binance_entry_now(&order, &ack, &peer));
-        order.request.reduce_only = false;
-        for state in [
-            OrderState::Unknown,
-            OrderState::PartiallyFilled,
-            OrderState::Filled,
-        ] {
-            ack.state = state;
-            assert!(!can_query_binance_entry_now(&order, &ack, &peer));
-        }
-        ack.state = OrderState::Submitted;
-        for id in [None, Some(""), Some("0"), Some("not-an-id")] {
-            ack.order_id = id.map(str::to_string);
-            assert!(!can_query_binance_entry_now(&order, &ack, &peer));
+        order.exchange = "gate".into();
+        order.observation = ack.clone();
+        assert!(!can_query_entry_now(&order, &peer));
+        for exchange in ["binance", "kucoin"] {
+            order.exchange = exchange.into();
+            order.observation = ack.clone();
+            assert!(can_query_entry_now(&order, &peer));
+            assert!(!can_query_entry_now(&order, &ack));
+            order.request.reduce_only = true;
+            assert!(!can_query_entry_now(&order, &peer));
+            order.request.reduce_only = false;
+            for state in [OrderState::Unknown, OrderState::PartiallyFilled, OrderState::Filled] {
+                order.observation.state = state;
+                assert!(!can_query_entry_now(&order, &peer));
+            }
+            order.observation.state = OrderState::Submitted;
+            order.observation.filled_quantity = 1.0;
+            assert!(!can_query_entry_now(&order, &peer));
+            order.observation.filled_quantity = 0.0;
+            for id in [None, Some(""), Some("0"), Some("000"), Some("not-an-id")] {
+                order.observation.order_id = id.map(str::to_string);
+                assert!(!can_query_entry_now(&order, &peer));
+            }
         }
     }
 
@@ -3629,6 +3611,118 @@ mod transport_tests {
         b.request.client_id = "other-exit".into();
         b.request.is_buy = false;
         [a, b]
+    }
+
+    #[tokio::test]
+    async fn second_status_is_durable_while_first_is_still_outstanding() {
+        let j = journal().await;
+        let mut batch = exit_orders();
+        for order in &mut batch {
+            order.request.reduce_only = false;
+        }
+        let [a, b] = &batch;
+        j.prepare_batch_for_send(&batch, None).await.unwrap();
+        let poll = status::refresh(&j, a, Some(b), |o| {
+            let j = &j;
+            async move {
+                if o.leg == "A" {
+                    // Simulate a slow venue. Returning a transport error must
+                    // leave this leg unknown even after the other side fills.
+                    while j.orders(42).await?[1].observation.state == OrderState::Unknown {
+                        tokio::task::yield_now().await;
+                    }
+                    return Ok(None);
+                }
+                Ok(Some(OrderObservation {
+                    order_id: Some("55".into()),
+                    state: OrderState::Cancelled,
+                    filled_quantity: 3.0,
+                    average_price: Some(10.0),
+                    fee: None,
+                }))
+            }
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), poll)
+            .await
+            .expect("second venue was blocked behind the first")
+            .unwrap();
+        let saved = j.orders(42).await.unwrap();
+        assert_eq!(saved[0].observation, a.observation);
+        assert_eq!(saved[1].observation.filled_quantity, 3.0);
+        assert_eq!(result, [None, Some(saved[1].observation.clone())]);
+        assert_eq!(dispatch_events(&j).await, ["SEND_STARTED", "SEND_STARTED"]);
+    }
+
+    #[tokio::test]
+    async fn conflicting_status_cannot_cancel_its_peers_journal_write() {
+        let j = journal().await;
+        let mut batch = exit_orders();
+        batch[0].observation = OrderObservation::pending(Some("123".into()));
+        let [a, b] = &batch;
+        j.prepare_batch_for_send(&batch, None).await.unwrap();
+        let outcome = status::refresh(&j, a, Some(b), |o| async move {
+            if o.leg == "A" {
+                return Ok(Some(OrderObservation::pending(Some("456".into()))));
+            }
+            tokio::task::yield_now().await;
+            Ok(Some(OrderObservation::rejected()))
+        }).await;
+        assert!(outcome.is_err());
+        let saved = j.orders(42).await.unwrap();
+        assert_eq!(saved[0].observation, a.observation);
+        assert_eq!(saved[1].observation, OrderObservation::rejected());
+        assert_eq!(dispatch_events(&j).await, ["SEND_STARTED", "SEND_STARTED"]);
+    }
+
+    #[tokio::test]
+    async fn status_skips_terminal_legs_and_preserves_partial_fills() {
+        let j = journal().await;
+        let mut batch = exit_orders();
+        batch[0].observation = OrderObservation::rejected();
+        batch[1].observation = OrderObservation {
+            order_id: Some("55".into()),
+            state: OrderState::PartiallyFilled,
+            filled_quantity: 2.0,
+            average_price: Some(10.0),
+            fee: None,
+        };
+        let [a, b] = &batch;
+        j.prepare_batch_for_send(&batch, None).await.unwrap();
+        let result = status::refresh(&j, a, Some(b), |o| async move {
+            assert_eq!(o.leg, "B");
+            Ok(Some(o.observation.clone()))
+        }).await.unwrap();
+        assert_eq!(result, [None, None]);
+        let result = status::refresh(&j, b, None, |o| async move {
+            let mut receipt = o.observation.clone();
+            receipt.state = OrderState::Cancelled;
+            receipt.filled_quantity = 1.0;
+            Ok(Some(receipt))
+        }).await;
+        assert!(result.is_err());
+        assert_eq!(j.orders(42).await.unwrap()[1].observation, b.observation);
+        let mut cancelled = b.observation.clone();
+        cancelled.state = OrderState::Cancelled;
+        let result = status::refresh(&j, b, None, |_| {
+            std::future::ready(Ok(Some(cancelled.clone())))
+        }).await.unwrap();
+        assert_eq!(j.orders(42).await.unwrap()[1].observation, cancelled);
+        assert_eq!(result, [Some(cancelled), None]);
+    }
+
+    #[tokio::test]
+    async fn pending_status_can_supply_an_order_id_before_any_fill() {
+        let j = journal().await;
+        let mut entry = order();
+        entry.observation = OrderObservation::pending(None);
+        j.prepare_batch_for_send(std::slice::from_ref(&entry), None).await.unwrap();
+        let ack = OrderObservation::pending(Some("42".into()));
+        let result = status::refresh(&j, &entry, None, |_| {
+            std::future::ready(Ok(Some(ack.clone())))
+        }).await.unwrap();
+        assert_eq!(j.orders(42).await.unwrap()[0].observation, ack);
+        assert_eq!(result, [Some(ack), None]);
+        assert_eq!(dispatch_events(&j).await, ["SEND_STARTED"]);
     }
 
     #[tokio::test]
