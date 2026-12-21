@@ -5,8 +5,9 @@
 //!
 //! Uses bounded parallel fetching so history cannot starve live sockets.
 
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde_json::Value;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{RwLock, Semaphore};
 use tracing::info;
@@ -122,6 +123,90 @@ async fn fetch_gate_candles(http: &Client, pair: &str) -> Option<Vec<(f64, f64)>
     Some(res)
 }
 
+#[derive(Clone, Copy)]
+enum KlineSource {
+    Binance,
+    KuCoin,
+}
+
+static KUCOIN_HISTORY_RESUME_MS: AtomicI64 = AtomicI64::new(0);
+
+fn kucoin_history_pause_ms(
+    status: StatusCode, headers: &reqwest::header::HeaderMap, throttled_body: bool,
+) -> i64 {
+    let retry = i64::from(crate::collector::kucoin::retry_after_secs(headers)) * 1_000;
+    let minimum = match status.as_u16() {
+        403 => 300_000,
+        418 => 600_000,
+        429 => 1_000,
+        _ if throttled_body => 1_000,
+        _ => return retry,
+    };
+    // KuCoin reports milliseconds until reset on normal responses too.
+    // Only consult this field when the exchange refuses the request.
+    let reset = headers.get("gw-ratelimit-reset")
+        .and_then(|v| v.to_str().ok()?.parse::<u32>().ok())
+        .map(i64::from).unwrap_or_default();
+    let wait = retry.max(reset);
+    minimum.max(if wait > 0 { wait } else { 30_000 })
+}
+
+fn defer_kucoin_history(ms: i64) {
+    if ms > 0 {
+        let resume = crate::engine::utils::now_ms().saturating_add(ms);
+        KUCOIN_HISTORY_RESUME_MS.fetch_max(resume, Ordering::Relaxed);
+    }
+}
+
+// A concurrent refusal can extend the pause. Recheck before sending
+// without keeping both workers asleep through repeated throttles.
+async fn kucoin_history_ready() -> bool {
+    let remaining = || KUCOIN_HISTORY_RESUME_MS.load(Ordering::Relaxed)
+        .saturating_sub(crate::engine::utils::now_ms());
+    let wait = remaining();
+    if wait <= 0 { return true; }
+    if wait > 30_000 { return false; }
+    tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+    remaining() <= 0
+}
+
+// Only an explicit empty array in a successful response means no candles.
+// Malformed rows could otherwise conceal a conflicting duplicate close.
+fn parse_klines(source: KlineSource, status: StatusCode, v: &Value) -> Option<Vec<(f64, f64)>> {
+    if status != StatusCode::OK { return None; }
+    let rows = match source {
+        KlineSource::Binance => v.as_array()?,
+        KlineSource::KuCoin => {
+            if v["code"].as_str() != Some("200000") { return None; }
+            v["data"].as_array()?
+        }
+    };
+    rows.iter().map(|row| {
+        let ms = row[0].as_u64()?;
+        let close = match source {
+            KlineSource::Binance => row[4].as_str().and_then(|s| s.parse().ok()).or_else(|| row[4].as_f64())?,
+            KlineSource::KuCoin => row[4].as_f64()?,
+        };
+        (ms > 0 && ms % (CANDLE_SECS * 1_000) == 0 && close.is_finite() && close > 0.0)
+            .then_some((ms as f64 / 1000.0, close))
+    }).collect()
+}
+
+async fn decode_klines(source: KlineSource, response: reqwest::Response) -> Option<Vec<(f64, f64)>> {
+    let status = response.status();
+    // Apply HTTP throttles before awaiting a potentially broken response body.
+    let backoff = if matches!(source, KlineSource::KuCoin) {
+        defer_kucoin_history(kucoin_history_pause_ms(status, response.headers(), false));
+        kucoin_history_pause_ms(status, response.headers(), true)
+    } else { 0 };
+    if status != StatusCode::OK { return None; }
+    let v: Value = response.json().await.ok()?;
+    if matches!(source, KlineSource::KuCoin) && (v["code"] == "429000" || v["code"] == 429000) {
+        defer_kucoin_history(backoff);
+    }
+    parse_klines(source, status, &v)
+}
+
 // ─── KuCoin Futures: fetch 15-min klines ──────────────────────────────────────
 
 async fn fetch_kucoin_candles(http: &Client, pair: &str, anchor: u64) -> Option<Vec<(f64, f64)>> {
@@ -130,32 +215,12 @@ async fn fetch_kucoin_candles(http: &Client, pair: &str, anchor: u64) -> Option<
     let url = format!(
         "https://api-futures.kucoin.com/api/v1/kline/query?symbol={sym}&granularity=15&from={start}&to={end}"
     );
-    let v: Value = match http
+    let response = http
         .get(&url)
         .timeout(std::time::Duration::from_secs(5))
         .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => match r.json().await {
-            Ok(j) => j,
-            Err(_) => return None,
-        },
-        _ => return None,
-    };
-    // KuCoin response: { "data": [[ts_ms, open, high, low, close, vol], ...] }
-    let arr = match v["data"].as_array() {
-        Some(a) => a,
-        None => return Some(vec![]),
-    };
-    let res: Vec<(f64, f64)> = arr
-        .iter()
-        .filter_map(|c| {
-            let ts = c[0].as_f64()? / 1000.0; // ms → secs
-            let close = c[4].as_f64()?;
-            Some((ts, close))
-        })
-        .collect();
-    Some(res)
+        .await.ok()?;
+    decode_klines(KlineSource::KuCoin, response).await
 }
 
 // ─── HTX: fetch 15-min klines ─────────────────────────────────────────────────
@@ -332,28 +397,7 @@ async fn fetch_binance_candles(http: &Client, pair: &str, anchor: u64) -> Option
         r.status().as_u16(), r.headers(),
     );
 
-    if !r.status().is_success() { return None; }
-    let v: Value = match r.json().await {
-        Ok(j) => j,
-        Err(_) => return None,
-    };
-    let arr = match v.as_array() {
-        Some(a) => a,
-        None => return Some(vec![]),
-    };
-    let res: Vec<(f64, f64)> = arr
-        .iter()
-        .filter_map(|c| {
-            // Binance klines: [openTime, open, high, low, close, vol, closeTime, ...]
-            let ts = c[0].as_f64()? / 1000.0; // ms → secs
-            let close = c[4]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-                .or_else(|| c[4].as_f64())?;
-            Some((ts, close))
-        })
-        .collect();
-    Some(res)
+    decode_klines(KlineSource::Binance, r).await
 }
 
 // ─── Bybit: fetch 15-min klines ───────────────────────────────────────────────
@@ -723,7 +767,7 @@ pub async fn run(
             .buffer_unordered(MAX_CONCURRENT);
         while let Some(result) = pending.next().await {
             completed += 1;
-            let Ok((venue, pair, candles)) = result else {
+            let Ok((venue, pair, Some(candles))) = result else {
                 failed += 1;
                 continue;
             };
@@ -792,8 +836,11 @@ async fn run_retry_unverified(
         handles.push(tokio::spawn(async move {
             let _permit = permit;
             let anchor = now_secs();
-            let candles_a = fetch_candles_for_with_retry(&http, &ex_a, &pair, anchor).await;
-            let candles_b = fetch_candles_for_with_retry(&http, &ex_b, &pair, anchor).await;
+            let Some(candles_a) = fetch_candles_for_with_retry(&http, &ex_a, &pair, anchor).await
+            else { return 0 };
+            if candles_a.is_empty() { return 0; }
+            let Some(candles_b) = fetch_candles_for_with_retry(&http, &ex_b, &pair, anchor).await
+            else { return 0 };
             seed_route(
                 &pair, &ex_a, &candles_a, &ex_b, &candles_b, &settings,
                 &mut HistoryRejections::default(),
@@ -1022,19 +1069,22 @@ async fn fetch_candles_for_with_retry(
     exchange: &str,
     pair: &str,
     anchor: u64,
-) -> Vec<(f64, f64)> {
+) -> Option<Vec<(f64, f64)>> {
     // Limited retries to avoid semaphore deadlocks during API rate limits or IP bans.
     for attempt in 1..=3 {
+        if exchange == "kucoin" && !kucoin_history_ready().await {
+            return None;
+        }
         if let Some(res) = fetch_candles_for(http, exchange, pair, anchor).await {
             // Apply the same per-venue pacing on startup and retries, even
             // between exchanges under one permit. Errors back off longer.
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            return res;
+            return Some(res);
         }
-        // If None, it is a Rate Limit or Server Error. Sleep and retry.
+        // Back off on transport, throttling and payload failures.
         tokio::time::sleep(std::time::Duration::from_millis(500 * attempt)).await;
     }
-    vec![]
+    None
 }
 
 // ─── Merge at identical 15-minute close times ──────────────────
@@ -1072,6 +1122,64 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_history_respects_kucoin_reset_only_when_throttled() {
+        let mut h = reqwest::header::HeaderMap::new();
+        let limited = StatusCode::TOO_MANY_REQUESTS;
+        assert_eq!(kucoin_history_pause_ms(limited, &h, false), 30_000);
+        assert_eq!(kucoin_history_pause_ms(StatusCode::OK, &h, true), 30_000);
+        h.insert("gw-ratelimit-reset", "1723".parse().unwrap());
+        assert_eq!(kucoin_history_pause_ms(StatusCode::OK, &h, false), 0);
+        assert_eq!(kucoin_history_pause_ms(limited, &h, false), 1723);
+        assert_eq!(kucoin_history_pause_ms(StatusCode::OK, &h, true), 1723);
+        h.insert(reqwest::header::RETRY_AFTER, "45".parse().unwrap());
+        assert_eq!(kucoin_history_pause_ms(limited, &h, false), 45_000);
+        assert_eq!(kucoin_history_pause_ms(StatusCode::FORBIDDEN, &h, false), 300_000);
+    }
+
+    #[test]
+    fn kline_failures_are_retryable_even_with_plausible_prices() {
+        use serde_json::json;
+        use KlineSource::*;
+        let rows: Vec<_> = (1..=97).map(|i| json!([i * 900_000, 1, 1, 1, 1, 0])).collect();
+        let valid = json!({"code": "200000", "data": rows});
+        let ok = StatusCode::OK;
+        for (venue, body) in [(KuCoin, &valid), (Binance, &valid["data"])] {
+            assert_eq!(parse_klines(venue, ok, body).unwrap().len(), 97);
+            assert!(parse_klines(venue, StatusCode::PARTIAL_CONTENT, body).is_none());
+            assert!(parse_klines(venue, StatusCode::TOO_MANY_REQUESTS, body).is_none());
+            assert!(parse_klines(venue, ok, &json!({"code":"500000"})).is_none());
+        }
+        for bad in [
+            json!({"code": "500000", "data": rows}), json!({"data": rows}),
+            json!({"code": 200000, "data": rows}), json!({"code":"200000", "data":null}),
+        ] {
+            assert!(parse_klines(KuCoin, ok, &bad).is_none());
+        }
+        assert_eq!(parse_klines(Binance, ok, &json!([])), Some(vec![]));
+        assert_eq!(parse_klines(KuCoin, ok, &json!({"code":"200000", "data":[]})), Some(vec![]));
+    }
+
+    #[test]
+    fn malformed_kline_cannot_be_dropped_next_to_a_valid_close() {
+        use serde_json::json;
+        use KlineSource::*;
+        let good = json!([900000, 1, 1, 1, 1.25, 0]);
+        let text = json!([900000, 1, 1, 1, "1.25", 0]);
+        let ok = StatusCode::OK;
+        assert_eq!(parse_klines(Binance, ok, &json!([text])), Some(vec![(900.0, 1.25)]));
+        assert!(parse_klines(KuCoin, ok, &json!({"code":"200000","data":[text]})).is_none());
+        for bad in [
+            json!([900000]), json!([900001, 1, 1, 1, 1.25]), json!([0, 1, 1, 1, 1]),
+            json!([900000, 1, 1, 1, "NaN"]), json!([900000, 1, 1, 1, 0]),
+            json!([900000, 1, 1, 1, null]), json!(null),
+        ] {
+            let rows = json!([good, bad]);
+            assert!(parse_klines(Binance, ok, &rows).is_none());
+            assert!(parse_klines(KuCoin, ok, &json!({"code":"200000", "data":rows})).is_none());
+        }
+    }
 
     #[test]
     fn early_history_needs_fresh_headroom_on_both_venues() {

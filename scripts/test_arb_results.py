@@ -560,6 +560,68 @@ class ResultsTests(unittest.TestCase):
             row["entry_check"]["exit_depth"] = [bad, book]  # The second book is on the wrong side.
             self.assertEqual(results.entry_exit_depth([row]), [])
 
+    def test_exit_stress_removes_one_side_at_a_time_in_either_order(self):
+        buy = dict(best_price=101.31, best_qty=3, worst_price=101.31, after_best_price=101.50)
+        sell = dict(best_price=99.99, best_qty=4, worst_price=99.99, after_best_price=99.88)
+        for short in ("A", "B"):
+            def venues(a, b):
+                return [a, b] if short == "A" else [b, a]
+
+            check = dict(exit_depth=venues(buy, sell), fee_rates=venues(.0006, .0005),
+                         vwap=dict(prices=venues(101.3, 100)), ioc=dict(prices=venues(101.25, 100.05)))
+            a, b = venues("kucoin", "binance")
+            row = dict(id=14, exchange_a=a, exchange_b=b, short_leg=short, entry_check=check,
+                       exit_signal=dict(hard_stop_pct=.4), net_usdt=-.017)
+            saved = copy.deepcopy(row)
+            lines = results.entry_exit_depth([row])
+            # Buyback stress costs .21 + .221675 in fees on a long notional of 100.
+            self.assertIn("| 14 | kucoin | -0.431675 | -0.531404 | -0.400000 |", lines)
+            self.assertIn("| 14 | binance | -0.351506 | -0.451275 | -0.400000 |", lines)
+            self.assertIn("запас на проскальзывание обеих сторон", " ".join(lines))
+            self.assertEqual(row, saved)
+
+    def test_exit_stress_never_invents_missing_depth_fees_or_thresholds(self):
+        buy = dict(best_price=101, best_qty=4, worst_price=101, after_best_price=101.5)
+        sell = dict(best_price=100, best_qty=4, worst_price=100, after_best_price=None)
+        check = dict(exit_depth=[buy, sell], fee_rates=[0, 0],
+                     vwap=dict(prices=[101, 100]), ioc=dict(prices=[None, 100]))
+        row = dict(id=14, exchange_a="kucoin", exchange_b="binance", short_leg="A", entry_check=check)
+        lines = results.entry_exit_depth([row])
+        self.assertIn("| 14 | kucoin | -0.500000 | — | — |", lines)
+        self.assertEqual(sum("| 14 | binance |" in line for line in lines), 1)
+        for fees in (None, [], [0], [1, 0], [False, 0], [.0005, None], [0, float("nan")], [0, 10**400]):
+            check["fee_rates"] = fees
+            lines = results.entry_exit_depth([row])
+            self.assertIn("### Выход без лучшего уровня стакана", lines)
+            self.assertNotIn("### Риск пары при снятии лучшей цены", lines)
+        check["fee_rates"] = [0, 0]
+        for bad in (None, {}, dict(sell, worst_price=101), dict(sell, best_qty=10**400)):
+            check["exit_depth"] = [buy, bad]
+            self.assertNotIn("### Риск пары при снятии лучшей цены", results.entry_exit_depth([row]))
+        check["exit_depth"] = [buy, sell]
+        check["vwap"]["prices"] = [102, 99]
+        self.assertNotIn("### Риск пары при снятии лучшей цены", results.entry_exit_depth([row]))
+
+    def test_exit_stress_render_keeps_actual_results_and_ignores_current_profile(self):
+        now = self.state["as_of_ms"]
+        value = dict(prices=[101, 100], spread_pct=1, budget_pct=.05,
+                     net_pct=-.02, worst_pct=-.02, credit_pct=None)
+        depth = [dict(best_price=101.01, best_qty=4, worst_price=101.01, after_best_price=101.5),
+                 dict(best_price=99.99, best_qty=4, worst_price=99.99, after_best_price=None)]
+        check = dict(exit_depth=depth, fee_rates=[0, 0], vwap=value, ioc=value,
+                     quote_ms=now-500, updated_ms=[now-600, now-700])
+        trade = dict(id=14, exchange_a="kucoin", exchange_b="binance", short_leg="A",
+                     pair="TESTUSDT", entry_time=now-1000, exit_time=now, status="CLOSED",
+                     close_reason="TP", verified=True, balanced=True, net_usdt=.021,
+                     gross_pnl=.031, commission_cost=.01, funding_cost=0, entry_check=check)
+        self.state["ledger"].update(trades=[trade], verified_count=1, wins=1,
+                                    first_win_id=14, net_usdt=.021)
+        self.state["profile"].update(hard_stop_percent=.4, slippage_percent=.05)
+        report = results.render(self.state, now)
+        self.assertIn("| 14 | kucoin | -0.510000 | -0.510000 | — |", report)
+        self.assertIn("**+0.02100000 USDT**", report)
+        self.assertEqual(self.state["ledger"]["wins"], 1)
+
     def test_failed_notification_retries_and_blocks_completion(self):
         self.state["ledger"].update(wins=2, verified_count=2, first_win_id=14, net_usdt=0.01)
         self.state["goal_met"] = True

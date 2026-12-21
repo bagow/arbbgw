@@ -219,14 +219,17 @@ fn contract_pause(status: reqwest::StatusCode, headers: &reqwest::header::Header
         418 => 600,
         _ => 0,
     };
-    let retry = headers.get(reqwest::header::RETRY_AFTER)
+    Duration::from_secs(u64::from(retry_after_secs(headers).max(minimum)))
+}
+
+pub(crate) fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> u32 {
+    headers.get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u32>().ok().or_else(|| {
             let until = chrono::DateTime::parse_from_rfc2822(value).ok()?.timestamp();
             u32::try_from(until.saturating_sub(crate::engine::utils::now_secs())).ok()
         }))
-        .unwrap_or(0);
-    Duration::from_secs(u64::from(retry.max(minimum)))
+        .unwrap_or(0)
 }
 
 async fn fetch_contract_universe(

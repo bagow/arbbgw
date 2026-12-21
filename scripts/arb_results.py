@@ -317,13 +317,44 @@ def execution_legs(gaps):
             "|---|---|---|---:|---:|---:|---:|", *rows]
 
 
+def finite_number(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def exit_stress_pct(check, kind, short, exits):
+    """Equal target sizes cancel. Use only fees and entry prices from this check."""
+    fees = check.get("fee_rates")
+    valuation = check.get(kind)
+    prices = valuation.get("prices") if isinstance(valuation, dict) else None
+    if (short not in ("A", "B") or len(exits) != 2
+            or not isinstance(fees, list) or len(fees) != 2
+            or not all(finite_number(v) and 0 <= v <= .01 for v in fees)
+            or not isinstance(prices, list) or len(prices) != 2
+            or not all(finite_number(v) and v > 0 for v in [*prices, *exits])):
+        return None
+    a, b = prices
+    x, y = exits
+    sell, buy, buyback, resale = (a, b, x, y) if short == "A" else (b, a, y, x)
+    if buyback < sell or resale > buy:
+        return None  # The entry and exit sides of the same snapshot cannot cross.
+    gross = (sell - buyback) + (resale - buy)
+    net = gross - (a * fees[0] + b * fees[1] + x * fees[0] + y * fees[1])
+    marks = [net / p * 100 for p in prices]
+    return min(marks) if all(map(math.isfinite, marks)) else None
+
+
 def entry_exit_depth(checked):
     rows = []
+    stress = []
     for t in checked:
         depth = t["entry_check"].get("exit_depth")
         short = t.get("short_leg")
         if not isinstance(depth, list) or len(depth) != 2 or short not in ("A", "B"):
             continue
+        legs = []
         for leg, book in zip("AB", depth):
             venue = t.get("exchange_" + leg.lower())
             if not isinstance(venue, str) or not re.fullmatch(r"[a-z0-9]{1,16}", venue):
@@ -339,7 +370,7 @@ def entry_exit_depth(checked):
             best, qty = book.get("best_price"), book.get("best_qty")
             worst, after = book.get("worst_price"), book["after_best_price"]
             values = (best, qty, worst) if after is None else (best, qty, worst, after)
-            if not all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in values):
+            if not all(finite_number(v) and v > 0 for v in values):
                 continue
             if (buy and best > worst) or (not buy and best < worst):
                 continue
@@ -350,24 +381,44 @@ def entry_exit_depth(checked):
                     continue
                 effect = f"{after:.10g} | {delta / worst * 10_000:.2f}"
             rows.append(f"{prefix} {best:.10g} | {qty:.10g} | {worst:.10g} | {effect} |")
+            legs.append((venue, worst, after))
+        if len(legs) != 2 or legs[0][0] == legs[1][0]:
+            continue
+        signal = t.get("exit_signal")
+        stop = signal.get("hard_stop_pct") if isinstance(signal, dict) else None
+        limit = f"{-stop:.6f}" if finite_number(stop) and stop > 0 else "—"
+        for i, (venue, _, after) in enumerate(legs):
+            if after is None:
+                continue
+            exits = [leg[1] for leg in legs]
+            exits[i] = after
+            marks = [exit_stress_pct(t["entry_check"], k, short, exits) for k in ("vwap", "ioc")]
+            if any(v is not None for v in marks):
+                values = " | ".join("—" if v is None else f"{v:.6f}" for v in marks)
+                stress.append(f"| {t['id']} | {venue} | {values} | {limit} |")
     if not rows:
         return []
-    return ["", "### Выход без лучшего уровня стакана", "",
+    lines = ["", "### Выход без лучшего уровня стакана", "",
             "Расчёт по стаканам перед входом не означает исполнения. "
             "Сравниваем худшие цены на весь объём до и после снятия лучшего уровня. "
             "Ухудшение считаем от исходной худшей цены каждой биржи без повторного учёта комиссий. "
             "Прочерк означает, что цену на весь объём оценить не удалось.", "",
             "| № | Биржа | Выход | Лучшая цена | Монет по ней | Худшая цена | Без лучшего уровня | Ухудшение, б. п. |",
             "|---|---|---|---:|---:|---:|---:|---:|", *rows]
+    if stress:
+        lines += ["", "### Риск пары при снятии лучшей цены", "",
+                  "Моделируем снятие лучшего уровня на одной бирже. Считаем закрытие всего объёма "
+                  "по худшим ценам с четырьмя комиссиями без фандинга. Показываем меньший процент "
+                  "от двух номиналов входа. При нехватке глубины сценарий пропускаем.", "",
+                  "Снятие уровня не влияет на решение о входе. Граница стопа взята из сигнала выхода. "
+                  "На исходных ценах для IOC проверяют саму границу, для VWAP нужен ещё запас на проскальзывание обеих сторон. "
+                  "Его размер в записи входа не сохранён. Прочерк означает отсутствие данных.", "",
+                  "| № | Биржа без лучшего уровня | Вход по VWAP, % | Вход по IOC, % | Граница стопа, % |",
+                  "|---|---|---:|---:|---:|", *stress]
+    return lines
 
 
 def exit_stop_estimates(trades):
-    def finite(value):
-        try:
-            return type(value) in (int, float) and math.isfinite(value)
-        except OverflowError:
-            return False
-
     rows = []
     for trade in trades:
         signal = trade.get("exit_signal", {})
@@ -376,9 +427,9 @@ def exit_stop_estimates(trades):
             continue
         reference = signal.get("worst_pct" if source == "L2" else "net_pct")
         stop, limit = signal.get("stop_pct"), signal.get("hard_stop_pct")
-        if not finite(stop) or not finite(reference) or stop > reference or (stop < 0) != (reference < 0):
+        if not finite_number(stop) or not finite_number(reference) or stop > reference or (stop < 0) != (reference < 0):
             continue
-        setting = f"{limit:.5f}" if finite(limit) and limit >= 0 else "—"
+        setting = f"{limit:.5f}" if finite_number(limit) and limit >= 0 else "—"
         rows.append(f"| {trade['id']} | {source} | {reference:.5f} | {stop:.5f} | {setting} |")
     if not rows:
         return []
