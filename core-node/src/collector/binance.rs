@@ -1879,7 +1879,7 @@ fn apply_depth_update(
             kucoin_pro: false,
             kucoin_pro_sequence: 0,
             binance_update_id: update_id,
-            binance_transaction_ms: transaction_ms,
+            transaction_ms,
             bids,
             asks,
             updated_ms: exchange_ms,
@@ -2537,7 +2537,7 @@ mod tests {
             kucoin_pro: false,
             kucoin_pro_sequence: 0,
             binance_update_id: 10,
-            binance_transaction_ms: now - 100,
+            transaction_ms: now - 100,
             bids: vec![(100.0, 1.0)], asks: vec![(101.0, 1.0)],
             updated_ms: now - 100, received_ms: now,
         }));
@@ -2801,7 +2801,7 @@ mod tests {
         assert_eq!(prices.get("binance").unwrap()[pair].bid, 0.015816);
         assert!(publish_depth_book(&books, &prices, pair, L2Snapshot {
             kucoin_pro: false, kucoin_pro_sequence: 0,
-            binance_update_id: 820, binance_transaction_ms: 10_630,
+            binance_update_id: 820, transaction_ms: 10_630,
             bids: vec![(0.015817, 1.0)], asks: vec![(0.015824, 1.0)],
             updated_ms: 10_633, received_ms: 10_640,
         }));
@@ -2820,7 +2820,7 @@ mod tests {
         prices.insert("binance".into(), HashMap::from([(pair.into(), TickerData::default())]));
         let books = L2OrderbookMap::default();
         assert!(publish_depth_book(&books, &prices, pair, L2Snapshot {
-            binance_update_id: 100, binance_transaction_ms: 1_000_000,
+            binance_update_id: 100, transaction_ms: 1_000_000,
             bids: vec![(100.02, 1.0)], asks: vec![(100.04, 1.0)],
             updated_ms: 1_000_001, received_ms: 1_000_050,
             ..Default::default()
@@ -2867,7 +2867,7 @@ mod tests {
         prices.insert("binance".into(), HashMap::from([(pair.into(), TickerData::default())]));
         let books = L2OrderbookMap::default();
         let depth = |id, ms| publish_depth_book(&books, &prices, pair, L2Snapshot {
-            binance_update_id: id, binance_transaction_ms: ms,
+            binance_update_id: id, transaction_ms: ms,
             bids: vec![(100.0, 1.0)], asks: vec![(101.0, 1.0)],
             updated_ms: ms, received_ms: ms + 20,
             ..Default::default()
@@ -2908,7 +2908,7 @@ mod tests {
         prices.insert("binance".into(), HashMap::new());
         let books = L2OrderbookMap::default();
         let depth = |id, ms| publish_depth_book(&books, &prices, pair, L2Snapshot {
-            binance_update_id: id, binance_transaction_ms: ms,
+            binance_update_id: id, transaction_ms: ms,
             bids: vec![(100.0, 1.0)], asks: vec![(101.0, 1.0)],
             updated_ms: ms, received_ms: ms + 20,
             ..Default::default()
@@ -3098,7 +3098,7 @@ mod tests {
                 kucoin_pro: false,
                 kucoin_pro_sequence: 0,
                 binance_update_id: 0,
-                binance_transaction_ms: 0,
+                transaction_ms: 0,
                 bids: vec![(0.0614, 1_000.0)],
                 asks: vec![(0.0615, 1_000.0)],
                 updated_ms: 1_000_000,
@@ -3146,7 +3146,7 @@ mod tests {
                 kucoin_pro: false,
                 kucoin_pro_sequence: 0,
                 binance_update_id: 0,
-                binance_transaction_ms: 0,
+                transaction_ms: 0,
                 bids: vec![(100.0, 1.0)],
                 asks: vec![(101.0, 1.0)],
                 updated_ms: 1_000_000,

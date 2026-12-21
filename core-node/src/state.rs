@@ -96,8 +96,9 @@ pub struct L2Snapshot {
     pub kucoin_pro_sequence: i64,
     /// Binance final update ID (u or lastUpdateId), zero for other sources.
     pub binance_update_id: i64,
-    /// Binance transaction time (T), zero for other sources.
-    pub binance_transaction_ms: i64,
+    /// Binance T or KuCoin Pro delta d.M, in milliseconds. Zero for
+    /// snapshots without a separate transaction freshness requirement.
+    pub transaction_ms: i64,
     /// Sorted descending by price (best bid first)
     pub bids: Vec<(f64, f64)>,
     /// Sorted ascending by price (best ask first)
@@ -110,8 +111,8 @@ pub struct L2Snapshot {
 
 impl L2Snapshot {
     pub(crate) fn oldest_source_ms(&self) -> i64 {
-        if self.binance_transaction_ms > 0 {
-            self.updated_ms.min(self.binance_transaction_ms)
+        if self.transaction_ms > 0 {
+            self.updated_ms.min(self.transaction_ms)
         } else {
             self.updated_ms
         }
@@ -139,7 +140,7 @@ pub(crate) fn store_newer_book(
     let binance = key.starts_with("binance:");
     if binance
         && !matches!(
-            (book.binance_update_id, book.binance_transaction_ms),
+            (book.binance_update_id, book.transaction_ms),
             (0, 0) | (1.., 1..)
         )
     {
@@ -152,8 +153,8 @@ pub(crate) fn store_newer_book(
             if binance
                 && ((previous.binance_update_id > 0
                     && book.binance_update_id <= previous.binance_update_id)
-                    || (previous.binance_transaction_ms > 0
-                        && book.binance_transaction_ms < previous.binance_transaction_ms))
+                    || (previous.transaction_ms > 0
+                        && book.transaction_ms < previous.transaction_ms))
             {
                 return false;
             }
@@ -447,7 +448,7 @@ mod tests {
             updated_ms,
             received_ms: updated_ms + 10,
             binance_update_id: id,
-            binance_transaction_ms: transaction_ms,
+            transaction_ms,
             ..Default::default()
         }
     }

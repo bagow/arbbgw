@@ -102,6 +102,7 @@ pub fn pro_depth_is_fresh(books: &L2OrderbookMap, pair: &str, now_ms: i64) -> bo
     books.get(&format!("kucoin:{pair}")).is_some_and(|book| {
         book.kucoin_pro
             && local_timestamp_is_fresh(now_ms, book.updated_ms, 750)
+            && local_timestamp_is_fresh(now_ms, book.oldest_source_ms(), 750)
             && local_timestamp_is_fresh(now_ms, book.received_ms, 750)
     })
 }
@@ -494,6 +495,7 @@ impl Ord for OrderedPrice {
 #[derive(Default)]
 struct ProBook {
     sequence: i64,
+    delta_transaction_ms: i64,
     bids: BTreeMap<OrderedPrice, f64>,
     asks: BTreeMap<OrderedPrice, f64>,
 }
@@ -611,7 +613,7 @@ fn pro_book_snapshot(
         kucoin_pro: true,
         kucoin_pro_sequence: book.sequence,
         binance_update_id: 0,
-        binance_transaction_ms: 0,
+        transaction_ms: book.delta_transaction_ms,
     })
 }
 
@@ -791,7 +793,7 @@ fn pro_nanosecond_timestamp_ms(value: &Value) -> Option<i64> {
 /// Deltas represent a mutation, so both their push and matching times must be
 /// fresh. This distinction avoids waiting for an unrelated future mutation
 /// without ever treating a delayed delta as current market data.
-fn pro_book_update_ms(message: &Value, received_ms: i64) -> Option<(i64, bool)> {
+fn pro_book_update_ms(message: &Value, received_ms: i64) -> Option<(i64, i64, bool)> {
     let push_ms = pro_nanosecond_timestamp_ms(&message["P"])?;
     // Both wire timestamps precede this read. The tolerance for a concurrent
     // local cache writer would let a future push supersede valid later frames.
@@ -804,8 +806,8 @@ fn pro_book_update_ms(message: &Value, received_ms: i64) -> Option<(i64, bool)> 
         return None;
     }
     match message["t"].as_str()? {
-        "snapshot" => Some((push_ms, matching_age > 750)),
-        "delta" if matching_age <= 750 => Some((push_ms, false)),
+        "snapshot" => Some((push_ms, 0, matching_age > 750)),
+        "delta" if matching_age <= 750 => Some((push_ms, matching_ms, false)),
         _ => None,
     }
 }
@@ -831,7 +833,11 @@ fn advance_pro_book(
     if !apply_pro_book_message(book, message)? {
         return Ok(None);
     }
-    Ok(publication)
+    // Keep P for publication order. A delta can still expire by d.M
+    // between receipt and the next entry or exit check. A new complete
+    // snapshot must never inherit the previous delta's matching clock.
+    book.delta_transaction_ms = publication.map_or(0, |(_, matched, _)| matched);
+    Ok(publication.map(|(push, _, idle)| (push, idle)))
 }
 
 // Keep the last applied sequence across socket and subscription restarts.
@@ -1538,7 +1544,7 @@ async fn run_ws(
                                                 kucoin_pro: false,
                                                 kucoin_pro_sequence: 0,
                                                 binance_update_id: 0,
-                                                binance_transaction_ms: 0,
+                                                transaction_ms: 0,
                                             },
                                         ) {
                                             signal.notify_one();
@@ -2191,8 +2197,8 @@ mod tests {
             assert_eq!((stored.updated_ms, stored.received_ms), (ms, ms + 136));
             assert_eq!(stored.bids[0], (101.0, 2.0));
         }
-        assert!(pro_depth_is_fresh(&books, pair, ms + 750));
-        assert!(!pro_depth_is_fresh(&books, pair, ms + 751));
+        assert!(pro_depth_is_fresh(&books, pair, ms + 744));
+        assert!(!pro_depth_is_fresh(&books, pair, ms + 745));
         let mut venue = prices.get_mut("kucoin").unwrap();
         // Simulate a delayed ticker write after the book lock was released.
         for late in [TickerSource::Pro(seq), TickerSource::Pro(seq + 1), TickerSource::Depth] {
@@ -2758,7 +2764,7 @@ mod tests {
             "P": 10_000_000_000i64,
             "d": {"M": 7_000_000_000i64}
         });
-        assert_eq!(pro_book_update_ms(&snapshot, 10_100), Some((10_000, true)));
+        assert_eq!(pro_book_update_ms(&snapshot, 10_100), Some((10_000, 0, true)));
 
         let stale_push = json!({
             "t": "snapshot",
@@ -2776,15 +2782,46 @@ mod tests {
             }), 10_000)
         };
         for kind in ["snapshot", "delta"] {
-            assert_eq!(check(kind, 10_000, 10_000), Some((10_000, false)));
-            assert_eq!(check(kind, 9_250, 9_250), Some((9_250, false)));
+            let matched = |t| if kind == "delta" { t } else { 0 };
+            assert_eq!(check(kind, 10_000, 10_000), Some((10_000, matched(10_000), false)));
+            assert_eq!(check(kind, 9_250, 9_250), Some((9_250, matched(9_250), false)));
             assert_eq!(check(kind, 9_249, 9_249), None);
             assert_eq!(check(kind, 10_001, 10_000), None);
             assert_eq!(check(kind, 10_000, 10_001), None);
             assert_eq!(check(kind, 10_000, 50_000), None);
         }
-        assert_eq!(check("snapshot", 10_000, 9_249), Some((10_000, true)));
+        assert_eq!(check("snapshot", 10_000, 9_249), Some((10_000, 0, true)));
         assert_eq!(check("delta", 10_000, 9_249), None);
+    }
+
+    #[test]
+    fn delta_expires_by_matching_time_and_replacement_snapshot_uses_its_own_push() {
+        let pair = "MATCHCLOCKUSDT";
+        let prices = PriceMap::default();
+        let signal = UpdateSignal::default();
+        let books = L2OrderbookMap::default();
+        let mut publications = ProPublications::new(&prices, &signal, &books);
+        let mut book = ProBook::default();
+        let now = Instant::now();
+        let key = "kucoin:MATCHCLOCKUSDT";
+        let mut publish = |frame: Value, received| {
+            publications.advance(pair, 1.0, &mut book, &frame, received, now).unwrap()
+        };
+        assert_eq!(publish(base_frame(10, 9_800), 9_810), Some(true));
+        // The second frame has an 8 ms push delay and arrives 744 ms after
+        // the matching-engine event. Six more ms are usable, seven are not.
+        assert_eq!(publish(remove_bid(11, 9_891, 9_883), 10_627), Some(false));
+        {
+            let current = books.get(key).unwrap();
+            assert_eq!((current.updated_ms, current.transaction_ms), (9_891, 9_883));
+            assert_eq!(current.kucoin_pro_sequence, 11);
+        }
+        assert!(pro_depth_is_fresh(&books, pair, 10_633));
+        assert!(!pro_depth_is_fresh(&books, pair, 10_634));
+        assert_eq!(publish(base_frame(12, 10_640), 10_650), Some(true));
+        assert_eq!(books.get(key).unwrap().oldest_source_ms(), 10_640);
+        assert!(pro_depth_is_fresh(&books, pair, 11_390));
+        assert!(!pro_depth_is_fresh(&books, pair, 11_391));
     }
 
     #[test]
@@ -2819,7 +2856,7 @@ mod tests {
             "P": "10000000000",
             "d": {"M": "9950000000"}
         });
-        assert_eq!(pro_book_update_ms(&fresh, 10_100), Some((10_000, false)));
+        assert_eq!(pro_book_update_ms(&fresh, 10_100), Some((10_000, 9_950, false)));
 
         let stale_matching_time = json!({
             "t": "delta",

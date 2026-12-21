@@ -1627,7 +1627,7 @@ mod l2_gate_tests {
         let read = |key: &str| {
             let mut sample = book(9_900);
             if key == "binance:X" {
-                sample.binance_transaction_ms = 9_250;
+                sample.transaction_ms = 9_250;
                 sample.binance_update_id = 123;
             }
             Some(Box::new(sample))
@@ -1639,6 +1639,26 @@ mod l2_gate_tests {
         let expiry = execution_books_check_from(read, "binance:X", "peer:X", 10_001);
         assert_eq!(expiry.reason, Some("exchange_age_a"));
         assert_eq!(expiry.a, Some((751, 101, false)));
+    }
+
+    #[test]
+    fn kucoin_delta_clock_bounds_both_entry_and_exit() {
+        let read = |key: &str| {
+            let mut sample = book(9_900);
+            if key == "kucoin:X" {
+                sample.kucoin_pro = true;
+                sample.kucoin_pro_sequence = 11;
+                sample.transaction_ms = 9_250;
+            }
+            Some(Box::new(sample))
+        };
+        let entry = |now| priced_books_from(read, "peer:X", "kucoin:X", true, 1.0, now, None);
+        let (_, sale, buy, oldest) = entry(10_000).unwrap();
+        assert_eq!((sale, buy, oldest), (9_900, 9_250, 9_250));
+        assert!(entry(10_001).is_none());
+        let exit = |now| exit_quotes_from(read, "kucoin:X", "peer:X", true, 1.0, 1.0, now);
+        assert!(exit(10_000).is_ok());
+        assert_eq!(exit(10_001).err(), Some(ExitRejection::A(BookRejection::ExchangeAge)));
     }
 
     #[test]

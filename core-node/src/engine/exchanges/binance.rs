@@ -244,13 +244,13 @@ fn parse_public_depth_snapshot(body: &Value, received_ms: i64) -> Result<crate::
         .as_i64()
         .filter(|ms| *ms > 0)
         .ok_or("Binance depth response missing exchange timestamp")?;
-    let binance_transaction_ms = body["T"]
+    let transaction_ms = body["T"]
         .as_i64()
         .filter(|ms| *ms > 0)
         .ok_or("Binance depth response missing valid transaction timestamp T")?;
     // A fresh response E can carry an old transaction T. Preserve the age
     // error format used by the recovery diagnostics for both clocks.
-    for timestamp in [exchange_ms, binance_transaction_ms] {
+    for timestamp in [exchange_ms, transaction_ms] {
         let age_ms = received_ms.saturating_sub(timestamp);
         if !(0..=750).contains(&age_ms) {
             return Err(format!("Stale Binance depth snapshot: {age_ms}ms"));
@@ -258,7 +258,7 @@ fn parse_public_depth_snapshot(body: &Value, received_ms: i64) -> Result<crate::
     }
     Ok(crate::state::L2Snapshot {
         bids, asks, updated_ms: exchange_ms, received_ms,
-        binance_update_id, binance_transaction_ms,
+        binance_update_id, transaction_ms,
         kucoin_pro: false, kucoin_pro_sequence: 0,
     })
 }
@@ -1307,7 +1307,7 @@ mod fee_tests {
     fn parses_fresh_documented_public_depth_response() {
         let snapshot = parse_public_depth_snapshot(&public_depth_fixture(), 10_000).unwrap();
         assert_eq!(snapshot.binance_update_id, 42);
-        assert_eq!(snapshot.binance_transaction_ms, 9_499);
+        assert_eq!(snapshot.transaction_ms, 9_499);
         assert_eq!(snapshot.updated_ms, 9_500);
         assert_eq!(snapshot.received_ms, 10_000);
         assert_eq!(snapshot.bids[0], (100.0, 2.0));
@@ -1326,7 +1326,7 @@ mod fee_tests {
         .unwrap();
         assert!(repeated.updated_ms > first.updated_ms);
         assert_eq!(repeated.binance_update_id, first.binance_update_id);
-        assert_eq!(repeated.binance_transaction_ms, first.binance_transaction_ms);
+        assert_eq!(repeated.transaction_ms, first.transaction_ms);
     }
 
     #[test]
@@ -1427,7 +1427,7 @@ mod fee_tests {
         )
         .unwrap();
         assert_eq!(snapshot.binance_update_id, 42);
-        assert_eq!(snapshot.binance_transaction_ms, 9_749);
+        assert_eq!(snapshot.transaction_ms, 9_749);
         assert_eq!(snapshot.updated_ms, 9_750);
         assert_eq!(snapshot.bids[0], (100.0, 2.0));
         assert_eq!(snapshot.asks[0], (101.0, 4.0));
@@ -1439,7 +1439,7 @@ mod fee_tests {
         flat["status"] = json!(200);
         let top = parse_public_depth_ws_response(&flat, 10_000).unwrap();
         assert_eq!(top.binance_update_id, 42);
-        assert_eq!(top.binance_transaction_ms, 9_499);
+        assert_eq!(top.transaction_ms, 9_499);
         assert_eq!(top.updated_ms, 9_500);
 
         let mut mixed = flat.clone();
@@ -1448,7 +1448,7 @@ mod fee_tests {
         mixed.as_object_mut().unwrap().remove("asks");
         let nested = parse_public_depth_ws_response(&mixed, 10_000).unwrap();
         assert_eq!(nested.binance_update_id, top.binance_update_id);
-        assert_eq!(nested.binance_transaction_ms, top.binance_transaction_ms);
+        assert_eq!(nested.transaction_ms, top.transaction_ms);
         assert_eq!(nested.bids, top.bids);
         assert_eq!(nested.asks, top.asks);
 

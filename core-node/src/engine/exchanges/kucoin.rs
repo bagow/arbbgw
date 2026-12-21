@@ -94,7 +94,7 @@ fn parse_public_depth_snapshot(
         kucoin_pro: false,
         kucoin_pro_sequence: 0,
         binance_update_id: 0,
-        binance_transaction_ms: 0,
+        transaction_ms: 0,
     })
 }
 
