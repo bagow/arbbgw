@@ -10,7 +10,7 @@ use super::{
     orders::{OrderObservation, OrderRequest, OrderState},
     real::ExchangeKeys,
     scanner::ConfirmedSignal,
-    utils::now_ms,
+    utils::{cached_taker_fee_for_window, fee_covers_window, now_ms},
 };
 use crate::state::{EngineContext, PriceMap};
 use dashmap::{DashMap, DashSet};
@@ -396,9 +396,16 @@ fn entry_fee_coverage_ms(max_holding_ms: i64) -> i64 {
     }
 }
 
-fn fee_covers_window(stamp: i64, now: i64, required_ms: i64) -> bool {
-    stamp > 0 && now >= stamp && (0..=FEE_TTL_MS).contains(&required_ms)
-        && now - stamp <= FEE_TTL_MS - required_ms
+/// Only an account quote covering this profile's entry can rule out
+/// a cheaper fee during private EMA discovery.
+pub(crate) fn cached_entry_fee(
+    venue: &str,
+    pair: &str,
+    ctx: &EngineContext,
+    now: i64,
+    holding: i64,
+) -> Option<f64> {
+    cached_taker_fee_for_window(venue, pair, ctx, now, entry_fee_coverage_ms(holding))
 }
 
 // Scheduling and fetching must cover the same retry deadline. Admission
@@ -419,8 +426,8 @@ pub(crate) enum CandidateTask {
 impl CandidateTask {
     fn fee_coverage(self, holding: i64, now: i64, retry_at: i64) -> i64 {
         match self {
-            Self::ProbeFees | Self::ProbeEmaFees => 0,
-            Self::Full | Self::RenewFees => {
+            Self::ProbeFees => 0,
+            Self::Full | Self::RenewFees | Self::ProbeEmaFees => {
                 preflight_fee_coverage_ms(entry_fee_coverage_ms(holding), now, retry_at)
             }
         }
@@ -464,15 +471,11 @@ async fn actual_taker_fee(
     ctx: &EngineContext,
     required_ms: i64,
 ) -> Result<f64, String> {
-    let cache_key = super::utils::exchange_pair_key(exchange, pair);
     let now = now_ms();
-    let fresh = ctx.fee_updated_ms.get(&cache_key)
-        .is_some_and(|stamp| fee_covers_window(*stamp, now, required_ms));
-    if fresh {
-        if let Some(value) = ctx.fee_rates.get(&cache_key).map(|v| *v) {
-            if value.is_finite() && (0.0..=0.01).contains(&value) { return Ok(value); }
-        }
+    if let Some(value) = cached_taker_fee_for_window(exchange, pair, ctx, now, required_ms) {
+        return Ok(value);
     }
+    let cache_key = super::utils::exchange_pair_key(exchange, pair);
     let value = connector.fetch_taker_fee(http, keys, pair).await?;
     if !value.is_finite() || !(0.0..=0.01).contains(&value) {
         return Err(format!("Invalid {exchange}:{pair} taker fee"));
@@ -552,15 +555,7 @@ fn candidate_is_prepared(
 ) -> bool {
     let now = now_ms();
     [exchange_a, exchange_b].iter().all(|exchange| {
-        let fee_key = super::utils::exchange_pair_key(exchange, pair);
-        let fee_ready = ctx
-            .fee_updated_ms
-            .get(&fee_key)
-            .is_some_and(|stamp| fee_covers_window(*stamp, now, fee_coverage_ms))
-            && ctx.fee_rates.get(&fee_key).is_some_and(|value| {
-                value.is_finite() && (0.0..=0.01).contains(value.value())
-            });
-        fee_ready
+        cached_taker_fee_for_window(exchange, pair, ctx, now, fee_coverage_ms).is_some()
             && ctx
                 .leverage_set
                 .get(&leverage_cache_key(exchange, pair, leverage))
@@ -1128,7 +1123,7 @@ pub(crate) fn prewarm_candidate(
         return false;
     }
     let coverage = match task {
-        CandidateTask::ProbeFees | CandidateTask::ProbeEmaFees => 0,
+        CandidateTask::ProbeFees => 0,
         _ => entry_fee_coverage_ms(max_holding_ms),
     };
     // A fee-only job may have finished between ranking and this reservation.
@@ -1136,7 +1131,7 @@ pub(crate) fn prewarm_candidate(
     if task == CandidateTask::ProbeEmaFees {
         let now = now_ms();
         if [exchange_a, exchange_b].iter().all(|ex| {
-            super::utils::cached_taker_fee(ex, pair, &ctx, now).is_some()
+            cached_taker_fee_for_window(ex, pair, &ctx, now, coverage).is_some()
         }) {
             return false;
         }
@@ -2771,7 +2766,7 @@ mod transport_tests {
         assert!(!fee_covers_window(stamp, now + 100, required(now + 100)));
         assert!(fee_covers_window(now + 200, now + 500, entry));
         assert_eq!(CandidateTask::ProbeFees.fee_coverage(holding, now, retry), 0);
-        assert_eq!(CandidateTask::ProbeEmaFees.fee_coverage(holding, now, retry), 0);
+        assert_eq!(CandidateTask::ProbeEmaFees.fee_coverage(holding, now, retry), required(now));
         assert!(CandidateTask::ProbeEmaFees.fees_only());
         assert_eq!(CandidateTask::ProbeEmaFees.fee_metric(), Some("ema_fee_probes_total"));
         assert_eq!(CandidateTask::ProbeFees.fee_metric(), Some("funding_fee_probes_total"));

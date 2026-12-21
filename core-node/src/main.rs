@@ -704,7 +704,9 @@ fn preparation_for_profile(
     // Test whether cheaper unknown fees could change *preparation*. Retain
     // any known leg, the entire baseline and expected IOC slippage. These
     // lower bounds never leave this function or price an order.
-    let cached = |ex| engine::utils::cached_taker_fee(ex, &row.pair, ctx, now);
+    let cached = |ex| engine::managed::cached_entry_fee(
+        ex, &row.pair, ctx, now, profile.max_holding_time_ms,
+    );
     let (a, b) = (cached(&row.exchange_a), cached(&row.exchange_b));
     if (a.is_none() || b.is_none()) && fits(a.unwrap_or(0.0), b.unwrap_or(0.0)) {
         Preparation::EmaFeesOnly
@@ -976,9 +978,9 @@ fn rank_ema_preflight_ties(
                 // Only delay a private check if the tick cost already exceeds
                 // the buffer even with no charge on any unconfirmed venue.
                 // These lower bounds are never used to qualify an entry.
-                PreflightQueue::Full => {
-                    engine::utils::cached_taker_fee(venue, &row.pair, ctx, now).unwrap_or(0.0)
-                }
+                PreflightQueue::Full => engine::managed::cached_entry_fee(
+                    venue, &row.pair, ctx, now, profile.max_holding_time_ms,
+                ).unwrap_or(0.0),
             };
             ema_warm_priority(
                 profile, engine::scanner_common::direction_starts_at(&row.direction, &row.exchange_a),
@@ -1826,7 +1828,7 @@ async fn main() -> Result<()> {
                                         false
                                     }
                                     Preparation::EmaFeesOnly => {
-                                        ema_fee_profile = Some(profile.leverage);
+                                        ema_fee_profile = Some(*profile);
                                         false
                                     }
                                     Preparation::Skip => false,
@@ -1835,8 +1837,8 @@ async fn main() -> Result<()> {
                             let Some(wanted_profile) = wanted_profile else {
                                 if let Some(leverage) = fee_profile {
                                     fee_probes.push((row, leverage));
-                                } else if let Some(leverage) = ema_fee_profile {
-                                    ema_fee_probes.push((row, leverage));
+                                } else if let Some(profile) = ema_fee_profile {
+                                    ema_fee_probes.push((row, profile));
                                 }
                                 continue;
                             };
@@ -1941,10 +1943,11 @@ async fn main() -> Result<()> {
                             )
                         }) && !schedule(CandidateTask::RenewFees) {
                             // Fee discovery must yield to all existing checks.
-                            for (row, leverage) in ema_fee_probes {
+                            for (row, profile) in ema_fee_probes {
                                 if engine::managed::prewarm_candidate(
                                     &row.exchange_a, &row.exchange_b, &row.pair,
-                                    leverage as f64, 0, CandidateTask::ProbeEmaFees,
+                                    profile.leverage as f64, profile.max_holding_time_ms,
+                                    CandidateTask::ProbeEmaFees,
                                     t_http.clone(), t_keys.clone(), t_e_ctx.clone(),
                                 ) {
                                     break;
@@ -3168,6 +3171,43 @@ mod diagnostic_l2_tests {
     }
 
     #[test]
+    fn ema_probe_rechecks_fees_when_the_selected_hold_outlives_the_cache() {
+        let ctx = state::EngineContext::default();
+        let now = engine::utils::now_ms();
+        let row = shared::SpreadRow {
+            pair: "DOSUSDT".into(), direction: "binance>kucoin".into(),
+            has_structural_spread: true, structural_spread: 1.003,
+            structural_min: 0.01, structural_max: 2.0, spread: 1.38719, ..unstable_row()
+        };
+        let prepare = |holding| {
+            let p = settings::TradingSettings {
+                min_entry_spread: 1.0, min_structural_deviation: 0.35,
+                max_holding_time_ms: holding, ..profile()
+            };
+            preparation_for_profile(&row, &p, FundingWatch::default(), &ctx, 0.0005, now)
+        };
+        let boundary = now - engine::utils::FEE_TTL_MS + 610_000;
+        ctx.fee_rates.insert("binance:DOSUSDT".into(), 0.0005);
+        ctx.fee_updated_ms.insert("binance:DOSUSDT".into(), now);
+        ctx.fee_rates.insert("kucoin:DOSUSDT".into(), 0.0006);
+        ctx.fee_updated_ms.insert("kucoin:DOSUSDT".into(), boundary);
+        assert_eq!(prepare(600_000), Preparation::Skip);
+        ctx.fee_updated_ms.insert("kucoin:DOSUSDT".into(), boundary - 1);
+        assert_eq!(prepare(600_000), Preparation::EmaFeesOnly);
+        assert_eq!(prepare(300_000), Preparation::Skip);
+        // Keep the hourly quote for other readers. One fresh expensive
+        // venue can still veto a probe, even assuming a free peer.
+        assert_eq!(engine::utils::cached_taker_fee("kucoin", &row.pair, &ctx, now), Some(0.0006));
+        ctx.fee_rates.insert("binance:DOSUSDT".into(), 0.001);
+        assert_eq!(prepare(600_000), Preparation::Skip);
+        ctx.fee_updated_ms.insert("binance:DOSUSDT".into(), boundary - 1);
+        assert_eq!(prepare(600_000), Preparation::EmaFeesOnly);
+        ctx.fee_updated_ms.insert("kucoin:DOSUSDT".into(), now);
+        ctx.fee_updated_ms.insert("binance:DOSUSDT".into(), now);
+        assert_eq!(prepare(600_000), Preparation::Skip);
+    }
+
+    #[test]
     fn depth_wait_log_is_bounded_and_keeps_distinct_routes() {
         let mut log = DepthWaitLog::default();
         assert!(log.admit("AAA", "a>b", 2, 1_000));
@@ -4370,7 +4410,7 @@ mod diagnostic_l2_tests {
         };
         let p = settings::TradingSettings {
             trade_volume: 6.0, min_entry_spread: 1.0, max_entry_spread: 5.0,
-            hard_stop_percent: 0.4, slippage_percent: 0.05, ..profile()
+            hard_stop_percent: 0.4, slippage_percent: 0.05, max_holding_time_ms: 600_000, ..profile()
         };
         let market = |pair: &str, step: f64, tick: f64| {
             for (ex, step, tick) in [("kucoin", step, 0.00001), ("binance", 1.0, tick)] {
@@ -4425,7 +4465,11 @@ mod diagnostic_l2_tests {
         ctx.fee_rates.insert("kucoin:SLXUSDT".into(), 0.0006);
         ctx.fee_updated_ms.insert("kucoin:SLXUSDT".into(), now - engine::utils::FEE_TTL_MS - 1);
         assert!(!full(&ctr, [2; 2], 1));
-        ctx.fee_updated_ms.insert("kucoin:SLXUSDT".into(), now);
+        let cutoff = now - engine::utils::FEE_TTL_MS + 610_000;
+        ctx.fee_updated_ms.insert("kucoin:SLXUSDT".into(), cutoff - 1);
+        assert!(!full(&ctr, [2; 2], 1));
+        assert_eq!(rank([2; 2], 1), [("CTRUSDT", 2), ("SLXUSDT", 2)]);
+        ctx.fee_updated_ms.insert("kucoin:SLXUSDT".into(), cutoff);
         for tier in [1, 2] {
             assert!(full(&ctr, [tier; 2], 1));
             assert!(!full(&ctr, [tier; 2], 2));

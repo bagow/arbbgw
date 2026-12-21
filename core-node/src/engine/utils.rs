@@ -125,6 +125,11 @@ pub fn get_exchange_fee(
     cached_taker_fee(exchange, pair, e_ctx, now_ms()).unwrap_or(fallback)
 }
 
+pub(crate) fn fee_covers_window(stamp: i64, now: i64, required_ms: i64) -> bool {
+    stamp > 0 && now >= stamp && (0..=FEE_TTL_MS).contains(&required_ms)
+        && now - stamp <= FEE_TTL_MS - required_ms
+}
+
 /// An estimate used for discovery must never masquerade as an account quote.
 pub(crate) fn cached_taker_fee(
     exchange: &str,
@@ -132,11 +137,21 @@ pub(crate) fn cached_taker_fee(
     e_ctx: &crate::state::EngineContext,
     now: i64,
 ) -> Option<f64> {
+    cached_taker_fee_for_window(exchange, pair, e_ctx, now, 0)
+}
+
+pub(crate) fn cached_taker_fee_for_window(
+    exchange: &str,
+    pair: &str,
+    e_ctx: &crate::state::EngineContext,
+    now: i64,
+    required_ms: i64,
+) -> Option<f64> {
     let key = exchange_pair_key(exchange, pair);
     let fresh = e_ctx
         .fee_updated_ms
         .get(&key)
-        .is_some_and(|stamp| *stamp > 0 && now >= *stamp && now - *stamp <= FEE_TTL_MS);
+        .is_some_and(|stamp| fee_covers_window(*stamp, now, required_ms));
     if !fresh {
         return None;
     }
