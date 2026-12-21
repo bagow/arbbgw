@@ -322,6 +322,36 @@ def entry_exit_depth(checked):
             "|---|---|---|---:|---:|---:|---:|---:|", *rows]
 
 
+def exit_stop_estimates(trades):
+    def finite(value):
+        try:
+            return type(value) in (int, float) and math.isfinite(value)
+        except OverflowError:
+            return False
+
+    rows = []
+    for trade in trades:
+        signal = trade.get("exit_signal", {})
+        source = signal.get("source")
+        if source not in ("L2", "L1"):
+            continue
+        reference = signal.get("worst_pct" if source == "L2" else "net_pct")
+        stop, limit = signal.get("stop_pct"), signal.get("hard_stop_pct")
+        if not finite(stop) or not finite(reference) or stop > reference or (stop < 0) != (reference < 0):
+            continue
+        setting = f"{limit:.5f}" if finite(limit) and limit >= 0 else "—"
+        rows.append(f"| {trade['id']} | {source} | {reference:.5f} | {stop:.5f} | {setting} |")
+    if not rows:
+        return []
+    return ["", "### Проверка стопа при выходе", "",
+            "Бот оценивает результат с комиссиями без фандинга по худшим ценам на весь объём (L2) "
+            "или по лучшим котировкам (L1). Он делит эту сумму на номинал входа каждой стороны "
+            "и проверяет стоп по меньшему из двух процентов. Лимит убытка задан в настройках. "
+            "В итог сделок входят только фактические исполнения и начисления.", "",
+            "| № | Цены | От номинала A, % | Для проверки стопа, % | Лимит убытка, % |",
+            "|---|---|---:|---:|---:|", *rows]
+
+
 def exit_book_rejections(trades):
     by_venue = {
         "missing": "нет стакана",
@@ -395,6 +425,7 @@ def render(s, now, offline=False):
             lines.append(f"| {t['id']} | {stamp(start) if start else '—'} | {fmt(duration, 3)} | "
                          f"{fmt(costs[0])} | {fmt(costs[1])} | {fmt(costs[2])} | {signal.get('source', '—')} | "
                          f"{fmt(signal.get('net_pct'), 4)} | {fmt(signal.get('worst_pct'), 4)} |")
+        lines += exit_stop_estimates(live["trades"])
         matched = [t for t in live["trades"] if t["verified"] and t.get("balanced")
                    and (t.get("opened_qty_a") or 0) > 0 and (t.get("entry_price_a") or 0) > 0]
         if matched:

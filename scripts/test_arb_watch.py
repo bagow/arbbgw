@@ -380,6 +380,44 @@ class MonitorTests(unittest.TestCase):
                         wins=0, losses=0, net_usdt=0, incomplete=1, **{expected: 1}))
                     self.assertEqual(f.cooldown[key], 101_160 + 1_800_000)
 
+    def test_forward_and_replay_stop_at_same_ioc_loss_on_smaller_leg(self):
+        fixture = fixtures.ReplayParityTests()
+        fixture.setUp()
+        rows = fixture._l1_exit_samples()
+        profile = fixture.profile
+        for full_book in (True, False):
+            with self.subTest(full_book=full_book):
+                f = watch.Forward()
+                for row in rows[:6]:
+                    event, _ = watch.replay.evaluate(row, profile)
+                    f.consider("profile", row, event, profile)
+                f.mark(rows[6])
+                entry = f.open["profile", "TESTUSDT"]["entry"]
+                row = copy.deepcopy(rows[7])
+                if full_book:
+                    row["spread"].update(askA=0.10131, bidA=0.10130, sourceMsB=row["recorded_ms"])
+                    row["book_b"].update(updated_ms=row["recorded_ms"],
+                                         received_ms=row["recorded_ms"])
+                    row["book_a"].update(bids=[[0.10130, 500]],
+                                         asks=[[0.10131, 58], [0.10137, 1]])
+                else:
+                    row["spread"].update(askA=0.10137, bidA=0.10136)
+                replayed = watch.replay.simulate_exit([row], entry, profile)
+                f.mark(row)
+                trade, = f.closed
+                self.assertAlmostEqual(trade["stop_pct"], -0.4011334333)
+                self.assertEqual(trade["stop_pct"], replayed["stop_pct"])
+                if full_book:
+                    self.assertEqual(trade["outcome"], "HARD_STOP")
+                    self.assertEqual(replayed["outcome"], "HARD_STOP")
+                    self.assertAlmostEqual(replayed["worst_exit_net_pct"], -0.3963792593)
+                    self.assertAlmostEqual(trade["net_usdt"], -0.023678706)
+                else:
+                    self.assertEqual(trade["outcome"], "L1_HARD_STOP")
+                    self.assertEqual(replayed["unresolved_reason"], "l1_hard_stop")
+                    self.assertAlmostEqual(replayed["l1_stop_net_pct"], -0.3963792593)
+                    self.assertIsNone(trade["net_usdt"])
+
     def test_outcome_followup_is_usable_for_exits_only(self):
         a = watch.Analysis()
         for row in self.samples[:6]:

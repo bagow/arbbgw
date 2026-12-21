@@ -339,6 +339,24 @@ class ReplayOpportunityTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "TRAILING_STOP")
         self.assertEqual(result["exit_ms"], 1_200)
 
+    def test_tp_and_trailing_keep_leg_a_when_positive_stop_mark_is_lower(self):
+        entry = dict(self._exit_entry(), entry_b=102.0, is_a_higher=False,
+                     route=("TESTUSDT", "kucoin", "binance", "binance>kucoin"))
+        first = self._exit_sample(1_100, 102, 100.101)
+        p = dict(max_holding_time_ms=60_000, max_book_skew_ms=400,
+                 take_profit_percent=0.1, hard_stop_percent=0.4,
+                 trailing_activation_percent=0.1, trailing_distance_percent=0.05)
+        result = replay.simulate_exit([first], entry, p)
+        self.assertEqual(result["outcome"], "TP")
+        self.assertAlmostEqual(result["net_pct"], 0.101)
+        self.assertAlmostEqual(result["stop_pct"], 0.101 / 102 * 100)
+        self.assertLess(result["stop_pct"], 0.1)
+        second = self._exit_sample(1_200, 102, 100.04)
+        result = replay.simulate_exit([first, second], entry, dict(p, take_profit_percent=1))
+        self.assertEqual(result["outcome"], "TRAILING_STOP")
+        self.assertAlmostEqual(result["best_pct"], 0.101)
+        self.assertAlmostEqual(result["net_pct"], 0.04)
+
     def test_time_stop_is_reported_instead_of_unresolved_when_requested(self):
         samples = [self._exit_sample(1_200, 100.0, 99.99)]
         base = {
@@ -1101,6 +1119,30 @@ class ReplayParityTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "HARD_STOP")
         self.assertAlmostEqual(result["net_pct"], -0.248371909)
         self.assertAlmostEqual(result["worst_exit_net_pct"], -1.228090010)
+
+    def test_exit_stop_uses_both_notionals_for_last_level_and_l1_in_either_order(self):
+        self.profile["hard_stop_percent"] = 0.4
+        row = copy.deepcopy(self.sample)
+        row.update(recorded_ms=100_100, capture_reason="discovery")
+        row["book_a"]["asks"] = [[101.11, 0.99], [101.27, 0.01]]
+        row["spread"].update(sourceMsA=100_100, sourceMsB=100_100)
+        gap = dict(row, book_b=None, spread=dict(row["spread"], askA=101.27))
+        # All four fees included. Only the smaller entry notional breaches 0.4%.
+        net = -0.18 - (101.1 + 101.27) * 0.0005 - (100 + 99.99) * 0.0006
+        for sample in (self.sample, self._swapped_venues(self.sample)):
+            with self.subTest(first=sample["spread"]["exchangeA"]):
+                entry, _ = replay.evaluate(sample, self.profile)
+                pct_a = net / entry["entry_a"] * 100
+                result = replay.simulate_exit([row], entry, self.profile)
+                self.assertEqual(result["outcome"], "HARD_STOP")
+                self.assertAlmostEqual(result["stop_pct"], -0.401179)
+                self.assertAlmostEqual(result["worst_exit_net_pct"], pct_a)
+                self.assertGreater(result["net_pct"], -0.4)
+                result = replay.simulate_exit([gap], entry, self.profile)
+                self.assertEqual(result["unresolved_reason"], "l1_hard_stop")
+                self.assertAlmostEqual(result["stop_pct"], -0.401179)
+                self.assertAlmostEqual(result["l1_stop_net_pct"], pct_a)
+                self.assertIsNone(result["net_usdt"])
 
     def test_retained_nomination_is_not_live_ticker_evidence(self):
         self.sample["spread"]["sourceMsA"] = 98_999

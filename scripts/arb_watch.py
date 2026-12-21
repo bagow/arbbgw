@@ -251,6 +251,8 @@ class Forward:
                      entry_vwap_gross_pct=entry["gross_pct"],
                      estimated_metadata=entry.get("estimated_metadata", False),
                      net_usdt=value)
+        if "stop_pct" in pos:
+            trade["stop_pct"] = pos["stop_pct"]
         self.closed = (self.closed + [trade])[-24:]
         tally = self.totals.setdefault(lane, dict(wins=0, losses=0, net_usdt=0.0, incomplete=0))
         if value is None:
@@ -316,7 +318,8 @@ class Forward:
                 continue
             avg = valuation["average"]["net_pct"]
             worst = valuation["worst"]["net_pct"]
-            if not all(map(math.isfinite, (avg, worst))):
+            stop_pct = valuation["worst"]["stop_pct"]
+            if not all(map(math.isfinite, (avg, worst, stop_pct))):
                 continue
             pos["last"] = now
             pos["peak"] = max(pos["peak"], avg)
@@ -324,7 +327,7 @@ class Forward:
             if now > pos["deadline"] + 250:
                 self.close(key, now, "NO_DEADLINE_QUOTE")
                 continue
-            if config["hard_stop_percent"] > 0 and worst <= -config["hard_stop_percent"]:
+            if config["hard_stop_percent"] > 0 and stop_pct <= -config["hard_stop_percent"]:
                 outcome = "HARD_STOP"
             elif (distance > 0 and pos["peak"] >= config["trailing_activation_percent"]
                   and avg <= max(0, pos["peak"] - distance)):
@@ -335,6 +338,7 @@ class Forward:
                 outcome = "TIME_STOP"
             else:
                 continue
+            pos["stop_pct"] = stop_pct
             net = valuation["worst"]["net_usdt"]
             if net > 1e-8:
                 # Seeing a positive mark does not establish an attainable exit.

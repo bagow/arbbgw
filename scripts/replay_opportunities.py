@@ -256,7 +256,7 @@ def crossing_cost_pct(is_a_higher, entry_a, entry_b, exit_a, exit_b):
     return max(0.0, cost) if math.isfinite(cost) else None
 
 
-def initial_liquidation_net_pct(
+def _liquidation_net_usdt(
     is_a_higher, entry_a, entry_b, exit_a, exit_b, quantity, fee_a, fee_b
 ):
     values = (entry_a, entry_b, exit_a, exit_b, quantity)
@@ -278,7 +278,19 @@ def initial_liquidation_net_pct(
         + exit_a * fee_a
         + exit_b * fee_b
     )
-    percent = (gross - fees) / (entry_a * quantity) * 100
+    net = gross - fees
+    return net if math.isfinite(net) else None
+
+
+def initial_liquidation_net_pct(
+    is_a_higher, entry_a, entry_b, exit_a, exit_b, quantity, fee_a, fee_b
+):
+    net = _liquidation_net_usdt(
+        is_a_higher, entry_a, entry_b, exit_a, exit_b, quantity, fee_a, fee_b
+    )
+    if net is None or not finite_positive(entry_a * quantity):
+        return None
+    percent = net / (entry_a * quantity) * 100
     return percent if math.isfinite(percent) else None
 
 
@@ -573,7 +585,7 @@ def _price_candidate(sample, profile, *, diagnostic=False, bypass_volume=False, 
         if not for_stop:
             return net_a
         # Admission must clear the hard stop in either venue order. Keep
-        # liquidation VWAP, funding and subsequent position marks on leg A.
+        # liquidation VWAP, funding and profit targets on leg A.
         net_b = initial_liquidation_net_pct(
             not short_a, price_b, price_a, unwind_b[level], unwind_a[level], quantity, fee_b, fee_a
         )
@@ -1022,6 +1034,24 @@ def books_for_route(sample, route):
     return None
 
 
+def _exit_mark(entry, price_a, price_b):
+    """Keep PnL on leg A and check the same net loss against both entry notionals."""
+    quantity = entry["quantity"]
+    net = _liquidation_net_usdt(
+        entry["is_a_higher"], entry["entry_a"], entry["entry_b"], price_a, price_b,
+        quantity, entry["fee_a"], entry["fee_b"],
+    )
+    if net is None:
+        return None
+    basis_a, basis_b = quantity * entry["entry_a"], quantity * entry["entry_b"]
+    if not finite_positive(basis_a) or not finite_positive(basis_b):
+        return None
+    pct_a, pct_b = net / basis_a * 100, net / basis_b * 100
+    if not math.isfinite(pct_a) or not math.isfinite(pct_b):
+        return None
+    return {"net_usdt": net, "net_pct": pct_a, "stop_pct": min(pct_a, pct_b)}
+
+
 def exit_valuation(entry, sample, max_book_skew_ms=MAX_EXECUTION_BOOK_SKEW_MS):
     books = books_for_route(sample, entry["route"])
     now_ms = sample.get("recorded_ms")
@@ -1041,31 +1071,11 @@ def exit_valuation(entry, sample, max_book_skew_ms=MAX_EXECUTION_BOOK_SKEW_MS):
     if quote_a is None or quote_b is None:
         return None
 
-    def net_at(price_a, price_b):
-        if is_a_higher:
-            gross = (
-                entry["entry_a"] - price_a + price_b - entry["entry_b"]
-            ) * quantity
-        else:
-            gross = (
-                price_a - entry["entry_a"] + entry["entry_b"] - price_b
-            ) * quantity
-        fees = quantity * (
-            entry["entry_a"] * entry["fee_a"]
-            + entry["entry_b"] * entry["fee_b"]
-            + price_a * entry["fee_a"]
-            + price_b * entry["fee_b"]
-        )
-        net_usdt = gross - fees
-        return {
-            "net_usdt": net_usdt,
-            "net_pct": net_usdt / max(quantity * entry["entry_a"], 1e-12) * 100,
-        }
-
-    return {
-        "average": net_at(quote_a["vwap"], quote_b["vwap"]),
-        "worst": net_at(quote_a["worst"], quote_b["worst"]),
-    }
+    average = _exit_mark(entry, quote_a["vwap"], quote_b["vwap"])
+    worst = _exit_mark(entry, quote_a["worst"], quote_b["worst"])
+    if average is None or worst is None:
+        return None
+    return {"average": average, "worst": worst}
 
 
 def l1_exit_guard(entry, sample, hard_stop, position):
@@ -1102,14 +1112,12 @@ def l1_exit_guard(entry, sample, hard_stop, position):
     pb = sp.get(("bid" if short_a else "ask") + b)
     if not all(type(v) in (float, int) and finite_positive(v) for v in (pa, pb)):
         return unavailable
-    mark = initial_liquidation_net_pct(
-        short_a, entry["entry_a"], entry["entry_b"], pa, pb,
-        entry["quantity"], entry["fee_a"], entry["fee_b"],
-    )
+    mark = _exit_mark(entry, pa, pb)
     if mark is None:
         return unavailable
-    if mark <= -hard_stop:
-        return "l1_hard_stop", mark
+    if mark["stop_pct"] <= -hard_stop:
+        position["stop_pct"] = mark["stop_pct"]
+        return "l1_hard_stop", mark["net_pct"]
     position["l1_checked_ms"] = now
     return None
 
@@ -1171,7 +1179,8 @@ def simulate_exit(samples, entry, profile):
         # A worst-level breach triggers the exit. Estimate realized proceeds
         # from the complete book at the decision time, not the last level.
         worst_exit_pct = valuation["worst"]["net_pct"]
-        if hard_stop > 0 and worst_exit_pct <= -hard_stop:
+        stop_pct = valuation["worst"]["stop_pct"]
+        if hard_stop > 0 and stop_pct <= -hard_stop:
             outcome = "HARD_STOP"
         elif (
             trailing_distance > 0
@@ -1194,6 +1203,7 @@ def simulate_exit(samples, entry, profile):
             "net_pct": net_pct,
             "net_usdt": valuation["average"]["net_usdt"],
             "worst_exit_net_pct": worst_exit_pct,
+            "stop_pct": stop_pct,
             "best_pct": best_pct,
             "worst_pct": worst_pct,
         }
@@ -1205,6 +1215,7 @@ def simulate_exit(samples, entry, profile):
             "exit_ms": last_stamp,
             "net_pct": last["average"]["net_pct"],
             "net_usdt": last["average"]["net_usdt"],
+            "stop_pct": last["worst"]["stop_pct"],
             "best_pct": best_pct,
             "worst_pct": worst_pct,
         }
@@ -1221,7 +1232,8 @@ def simulate_exit(samples, entry, profile):
     if veto:
         unresolved["unresolved_reason"] = veto[0]
         if veto[1] is not None:
-            unresolved.update(l1_stop_ms=stamp, l1_stop_net_pct=veto[1])
+            unresolved.update(l1_stop_ms=stamp, l1_stop_net_pct=veto[1],
+                              stop_pct=position["stop_pct"])
     return unresolved
 
 

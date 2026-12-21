@@ -257,6 +257,37 @@ class VerifiedTest(unittest.TestCase):
         self.db.execute("UPDATE execution_events SET detail='broken'")
         self.assertEqual(self.report(), baseline)
 
+    def test_exit_stop_uses_source_specific_mark_without_changing_receipts(self):
+        self.add_trade()
+        baseline = self.report()
+        self.db.execute("CREATE TABLE execution_events(id INTEGER PRIMARY KEY, trade_id,event,at_ms,detail)")
+        self.db.execute("INSERT INTO execution_events VALUES(NULL,2050,'SEND_STARTED',2510,NULL)")
+
+        def read(signal):
+            self.db.execute("UPDATE execution_events SET detail=?", (json.dumps(signal),))
+            report = self.report()
+            observed = report["trades"][0].pop("exit_signal")
+            self.assertEqual(report, baseline)
+            return observed
+
+        l2 = dict(source="L2", net_pct=-.25, worst_pct=-.39, hard_stop_pct=.4,
+                  exit_marks=dict(l2_polls=7))
+        l1 = dict(source="L1", net_pct=-.38, hard_stop_pct=.4)
+        for signal in (l2, l1, dict(source="L2", worst_pct=.31), dict(source="L1", net_pct=0)):
+            reference = signal["worst_pct" if signal["source"] == "L2" else "net_pct"]
+            for value in (reference, reference * (1.05 if reference < 0 else .95)):
+                expected = dict(signal, stop_pct=value)
+                self.assertEqual(read(expected), expected)
+            for value in (None, True, "PRIVATE", {}, [], float("nan"), float("-inf"),
+                          float("inf"), -(10**500), reference + .001):
+                with self.subTest(signal=signal, stop=value):
+                    self.assertEqual(read(dict(signal, stop_pct=value)), signal)
+            if reference >= 0:
+                self.assertEqual(read(dict(signal, stop_pct=-.4)), signal)
+        for signal in (dict(source="unavailable", net_pct=-.2, worst_pct=-.3),
+                       dict(source="L2", net_pct=-.2), dict(source="L1", worst_pct=-.3)):
+            self.assertEqual(read(dict(signal, stop_pct=-.4)), signal)
+
     def test_exit_book_rejections_only_publish_known_positive_counters(self):
         self.add_trade()
         self.db.execute("CREATE TABLE execution_events(id INTEGER PRIMARY KEY, trade_id,event,at_ms,detail)")

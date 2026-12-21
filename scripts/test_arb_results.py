@@ -402,6 +402,29 @@ class ResultsTests(unittest.TestCase):
         self.assertIn("14 | kucoin | — | —", report)
         self.assertIn("Ошибок архивации стаканов — 1", report)
 
+    def test_exit_stop_separates_decision_from_setting_and_keeps_legacy_reports(self):
+        now = self.state["as_of_ms"]
+        row = dict(id=14, pair="EXAMPLEUSDT", entry_time=now-1234, exit_time=now,
+                   status="CLOSED", close_reason="HARD_STOP", verified=True, net_usdt=-.017,
+                   gross_pnl=-.005, commission_cost=.012, funding_cost=0.)
+        l2 = dict(source="L2", net_pct=-.25, worst_pct=-.39, hard_stop_pct=.4)
+        l1 = dict(source="L1", net_pct=-.38)
+        trades = [dict(row, exit_signal=l2), dict(row, id=13, exit_signal=l1), dict(row, id=15)]
+        self.state["ledger"].update(trades=trades, verified_count=3, losses=3, net_usdt=-.051)
+        legacy = results.render(self.state, now)
+        self.assertNotIn("Проверка стопа при выходе", legacy)
+        for value in (None, False, "PRIVATE", float("nan"), float("-inf"), -(10**500), -.38):
+            with self.subTest(stop=value):
+                l2["stop_pct"] = value
+                self.assertEqual(results.render(self.state, now), legacy)
+        l2["stop_pct"] = -.40321
+        l1["stop_pct"] = -.38
+        report = results.render(self.state, now)
+        self.assertEqual(report.count("Проверка стопа при выходе"), 1)
+        self.assertIn("| 14 | L2 | -0.39000 | -0.40321 | 0.40000 |", report)
+        self.assertIn("| 13 | L1 | -0.38000 | -0.38000 | — |", report)
+        self.assertIn("**-0.05100000 USDT**", report)
+
     def test_exit_depth_reasons_follow_the_venues_of_each_trade(self):
         now = self.state["as_of_ms"]
         row = dict(id=14, pair="EXAMPLEUSDT", entry_time=now-1234, exit_time=now,

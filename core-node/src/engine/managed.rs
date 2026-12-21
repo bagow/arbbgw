@@ -168,6 +168,23 @@ fn trailing_stop_reached(percent: f64, peak: f64, activation: f64, distance: f64
     distance > 0.0 && peak >= activation && percent <= (peak - distance).max(0.0)
 }
 
+struct ExitPercentages {
+    net: f64,
+    stop: f64,
+}
+
+fn exit_percentages(net_usdt: f64, entry_a: f64, entry_b: f64) -> ExitPercentages {
+    // Keep TP, trailing, and marks on the original leg-A basis. A loss at
+    // the configured limit on either opening notional must trigger the stop.
+    let net = net_usdt / entry_a.max(1e-12) * 100.0;
+    let other = net_usdt / entry_b.max(1e-12) * 100.0;
+    ExitPercentages { net, stop: net.min(other) }
+}
+
+fn hard_stop_reached(stop_pct: Option<f64>, limit: f64) -> bool {
+    limit > 0.0 && stop_pct.is_some_and(|pct| pct <= -limit)
+}
+
 fn entry_spread_is_widening(initial_pct: f64, confirmed_pct: f64) -> bool {
     confirmed_pct > initial_pct + ENTRY_WIDENING_EPSILON_PCT
 }
@@ -2301,13 +2318,12 @@ async fn manage(
     );
     let quotes = exit_quote.ok();
     let mut profit = false;
-    let mut hard_stop = false;
+    let mut stop_pct = None;
     let mut trailing_stop = false;
     let mut exit_net_pct: Option<f64> = None;
     let mut worst_exit_net_pct = None;
     let mut exit_prices = quotes.map(|(qa, qb)| (qa.vwap, qb.vwap));
-    // Both legs must have real notional: `percent` divides by leg A's entry
-    // value, so a dust/partial hedge would amplify it to ~1e12.
+    // A percentage on dust or an absent leg cannot establish an exit signal.
     let balanced = a.entry_value > 1e-6 && b.entry_value > 1e-6;
     // Both valuations refer to one book sample. A journal await between
     // them must not switch the fee basis or the age of the cached rates.
@@ -2328,12 +2344,12 @@ async fn manage(
         .sum();
     // Include realized fills and mark only the remaining quantity, then deduct
     // all paid fees and the reserve for closing the remainder.
-    let net_at = |price_a: f64, price_b: f64| -> (f64, f64) {
+    let net_at = |price_a: f64, price_b: f64| {
         let pnl = super::pnl::marked_gross_pnl(s.is_a_higher, &a, &b, price_a, price_b);
         let reserve = a.remaining() * price_a * mark_a + b.remaining() * price_b * mark_b;
         (
             pnl,
-            (pnl - entry_fees - reserve) / a.entry_value.max(1e-12) * 100.0,
+            exit_percentages(pnl - entry_fees - reserve, a.entry_value, b.entry_value),
         )
     };
     // Expected funding is deliberately excluded from the risk percentage:
@@ -2342,27 +2358,19 @@ async fn manage(
     // the journal after settlement.
     if let Some((qa, qb)) = quotes {
         let (pa, pb) = (qa.vwap, qb.vwap);
-        let (pnl, percent) = net_at(pa, pb);
-        let percent = if balanced { percent } else { 0.0 };
         if balanced {
-            exit_net_pct = Some(percent);
-        }
-        let peak = if balanced {
-            j.mark_to_market(t.id, pa, pb, pnl, percent).await?
-        } else {
-            0.0
-        };
-        if balanced {
+            let (pnl, average) = net_at(pa, pb);
+            exit_net_pct = Some(average.net);
+            let peak = j.mark_to_market(t.id, pa, pb, pnl, average.net).await?;
             // TP must remain profitable at both hard IOC limits, not merely at
             // their average prices. Otherwise a multi-level book creates partial
             // closes followed by an avoidable emergency market exit.
-            let (_, worst_percent) = net_at(qa.worst_price, qb.worst_price);
-            worst_exit_net_pct = Some(worst_percent);
-            profit = worst_percent >= t.plan.settings.take_profit_percent.max(0.05);
-            hard_stop = t.plan.settings.hard_stop_percent > 0.0
-                && worst_percent <= -t.plan.settings.hard_stop_percent;
+            let (_, worst) = net_at(qa.worst_price, qb.worst_price);
+            worst_exit_net_pct = Some(worst.net);
+            stop_pct = Some(worst.stop);
+            profit = worst.net >= t.plan.settings.take_profit_percent.max(0.05);
             trailing_stop = trailing_stop_reached(
-                percent,
+                average.net,
                 peak,
                 t.plan.settings.trailing_activation_percent,
                 t.plan.settings.trailing_stop_percent,
@@ -2375,13 +2383,13 @@ async fn manage(
         if let Some((pa, pb)) = stop_tickers(
             prices, &s.pair, &s.exchange_a, &s.exchange_b, s.is_a_higher, now_ms,
         ) {
-            let (_, percent) = net_at(pa, pb);
+            let (_, fallback) = net_at(pa, pb);
             exit_prices = Some((pa, pb));
-            exit_net_pct = Some(percent);
-            hard_stop = t.plan.settings.hard_stop_percent > 0.0
-                && percent <= -t.plan.settings.hard_stop_percent;
+            exit_net_pct = Some(fallback.net);
+            stop_pct = Some(fallback.stop);
         }
     }
+    let hard_stop = hard_stop_reached(stop_pct, t.plan.settings.hard_stop_percent);
     // Include the triggering valuation. Reuse exactly the two net estimates
     // above, before any exit order can change the size or realised PnL.
     let history = history.filter(|_| {
@@ -2442,7 +2450,7 @@ async fn manage(
     };
     let mut decision = serde_json::json!({
         "reason": reason, "source": source, "quote_ms": quote_ms,
-        "net_pct": exit_net_pct, "worst_pct": worst_exit_net_pct,
+        "net_pct": exit_net_pct, "worst_pct": worst_exit_net_pct, "stop_pct": stop_pct,
         "price_a": exit_prices.map(|(a, _)| a), "price_b": exit_prices.map(|(_, b)| b),
         "mark_fee_rates": [mark_a, mark_b],
         "worst_a": quotes.map(|(a, _)| a.worst_price),
@@ -2979,6 +2987,53 @@ mod transport_tests {
         assert_eq!(pair_cooldown_after_close("FUNDING_BOUNDARY"), 60_000);
         assert_eq!(pair_cooldown_after_close("HARD_STOP"), 1_800_000);
         assert_eq!(pair_cooldown_after_close("HEDGE_UNAVAILABLE"), 1_800_000);
+    }
+
+    #[test]
+    fn hard_stop_checks_the_same_loss_against_both_opening_values() {
+        // Same net loss and same pair, different order of venue records.
+        // For 18 units the loss is 0.39528% of the short and 0.40009% of the long.
+        let short = 18.0 * 0.33967;
+        let long = 18.0 * 0.33559;
+        let gross = 18.0 * (0.33967 - 0.34025 + 0.33557 - 0.33559);
+        let entry_fees = short * 0.0005 + long * 0.0006;
+        let reserve = 18.0 * (0.34025 * 0.0005 + 0.33557 * 0.0006);
+        let net = gross - entry_fees - reserve;
+        let a = exit_percentages(net, short, long);
+        let b = exit_percentages(net, long, short);
+        assert!(a.net > -0.40 && b.net < -0.40);
+        assert_eq!(a.stop, b.net);
+        assert_eq!(a.stop, b.stop);
+        assert!(hard_stop_reached(Some(a.stop), 0.4));
+        assert!(hard_stop_reached(Some(b.stop), 0.4));
+        // One tick cheaper on the buyback must keep both orderings open.
+        let improved = net + 18.0 * 0.00001 * 1.0005;
+        for (first, second) in [(short, long), (long, short)] {
+            let mark = exit_percentages(improved, first, second);
+            assert!(!hard_stop_reached(Some(mark.stop), 0.4));
+        }
+    }
+
+    #[test]
+    fn stop_basis_never_weakens_a_trigger_or_changes_the_profit_mark() {
+        for a in [5.1_f64, 6.0, 6.9] {
+            for b in [5.1, 6.0, 6.9] {
+                for net in [-0.028, -0.024, -0.022, 0.0, 0.006, 0.008] {
+                    let mark = exit_percentages(net, a, b);
+                    assert_eq!(mark.net, net / a * 100.0);
+                    assert_eq!(mark.stop, exit_percentages(net, b, a).stop);
+                    assert_eq!(
+                        hard_stop_reached(Some(mark.stop), 0.4),
+                        net / a * 100.0 <= -0.4 || net / b * 100.0 <= -0.4
+                    );
+                }
+            }
+        }
+        let profit = exit_percentages(0.006, 5.1, 6.9);
+        assert!(profit.net >= 0.1 && profit.stop < 0.1);
+        assert!(hard_stop_reached(Some(-0.4), 0.4));
+        assert!(!hard_stop_reached(Some(-1.0), 0.0));
+        assert!(!hard_stop_reached(None, 0.4));
     }
 
     #[test]

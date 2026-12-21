@@ -419,6 +419,16 @@ def summary(db, after_id, profile_id):
                 if clean:
                     details["exit_marks"] = clean
             item["exit_signal"] = details
+            # A malformed optional stop must not hide the rest of the signal.
+            # Only the source-specific mark shares its prices and costs.
+            if source == "unavailable":
+                return
+            reference = details.get("worst_pct" if source == "L2" else "net_pct")
+            stop = values.get("stop_pct")
+            if (reference is not None and type(stop) in (float, int)
+                    and math.isfinite(stop) and stop <= reference
+                    and (stop < 0) == (reference < 0)):
+                details["stop_pct"] = stop
         except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
             return
 
