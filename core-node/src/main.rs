@@ -2290,6 +2290,7 @@ async fn main() -> Result<()> {
                     let (prewarm_rest_success, prewarm_rest_failure) =
                         engine::managed::binance_depth_rest_fallback_metrics();
                     for (key, value) in [
+                        ("binance_l1_handoff_rejections_total", crate::collector::binance::discovery_handoff_rejections()),
                         ("binance_health_rest_fallback_success", health_rest_success),
                         ("binance_health_rest_fallback_failure", health_rest_failure),
                         ("binance_prewarm_rest_fallback_success", prewarm_rest_success),
