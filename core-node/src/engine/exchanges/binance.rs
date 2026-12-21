@@ -166,7 +166,7 @@ pub fn record_binance_response(status: u16, headers: &reqwest::header::HeaderMap
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
         let cooldown = retry_s.max(base_s);
-        let ban_until = now + cooldown * 1000 + 10_000;
+        let ban_until = now.saturating_add(cooldown.saturating_mul(1000)).saturating_add(10_000);
         BINANCE_BANNED_UNTIL_MS.fetch_max(ban_until, Ordering::Relaxed);
         tracing::error!(
             "[binance] 🔴 RATE LIMIT (429)! Ban #{} — backoff {}s.",
@@ -190,7 +190,7 @@ pub fn record_binance_response(status: u16, headers: &reqwest::header::HeaderMap
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
         let cooldown = retry_s.max(base_s);
-        let ban_until = now + cooldown * 1000 + 30_000;
+        let ban_until = now.saturating_add(cooldown.saturating_mul(1000)).saturating_add(30_000);
         BINANCE_BANNED_UNTIL_MS.fetch_max(ban_until, Ordering::Relaxed);
         tracing::error!(
             "[binance] 💀 IP BANNED (418)! Ban #{} — NO requests for {}s! \
@@ -430,14 +430,26 @@ fn detect_ban_from_response(body: &Value) {
     }
 }
 
-async fn check_rate_limits(
+// Signed read failures must not expose the request URL or the account payload.
+// Apply weight and Retry-After even if receiving the body stalls or is cancelled.
+async fn private_read_json(response: reqwest::Response, operation: &str) -> Result<Value, String> {
+    let status = response.status();
+    record_binance_response(status.as_u16(), response.headers());
+    check_private_read_body(operation, status, response.json::<Value>().await)
+}
+
+fn check_private_read_body<E>(
+    operation: &str,
     status: reqwest::StatusCode,
-    headers: &reqwest::header::HeaderMap,
-    body: Option<&Value>,
-) -> Result<(), String> {
-    // Track weight + ban from headers
-    record_binance_response(status.as_u16(), headers);
-    check_rate_limit_body(status, body)
+    body: Result<Value, E>,
+) -> Result<Value, String> {
+    check_rate_limit_body(status, body.as_ref().ok())?;
+    if !status.is_success() || body.as_ref().is_ok_and(|v| v.get("code").is_some()) {
+        let code = body.as_ref().ok().and_then(|v| v["code"].as_i64());
+        let detail = code.map(|n| format!(" code={n}")).unwrap_or_default();
+        return Err(format!("Binance {operation} HTTP {}{detail}", status.as_u16()));
+    }
+    body.map_err(|_| format!("Binance {operation} invalid JSON"))
 }
 
 fn check_rate_limit_body(status: reqwest::StatusCode, body: Option<&Value>) -> Result<(), String> {
@@ -737,17 +749,8 @@ impl ExchangeConnector for BinanceConnector {
             .timeout(Duration::from_secs(3))
             .send()
             .await
-            .map_err(|error| format!("Binance REST balance HTTP error: {error}"))?;
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|error| format!("Binance REST balance JSON error: {error}"))?;
-        check_rate_limits(status, &headers, Some(&body)).await?;
-        if !status.is_success() || body.get("code").is_some() {
-            return Err(format!("Binance REST balance API error: {body}"));
-        }
+            .map_err(|_| "Binance balance transport failure")?;
+        let body = private_read_json(response, "balance").await?;
         let result_arr = body
             .as_array()
             .cloned()
@@ -795,21 +798,8 @@ impl ExchangeConnector for BinanceConnector {
             .timeout(Duration::from_secs(5))
             .send()
             .await
-            .map_err(|error| format!("Binance fee HTTP error: {}", error))?;
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|error| format!("Binance fee JSON error: {}", error))?;
-        record_binance_response(status.as_u16(), &headers);
-        detect_ban_from_response(&body);
-        if !status.is_success() {
-            return Err(format!(
-                "Binance fee rejected code={} msg={}",
-                body["code"], body["msg"]
-            ));
-        }
+            .map_err(|_| "Binance fee transport failure")?;
+        let body = private_read_json(response, "fee").await?;
         parse_binance_taker_fee(&body)
     }
 
@@ -890,17 +880,8 @@ impl ExchangeConnector for BinanceConnector {
             .timeout(Duration::from_secs(3))
             .send()
             .await
-            .map_err(|error| format!("Binance REST positions HTTP error: {error}"))?;
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|error| format!("Binance REST positions JSON error: {error}"))?;
-        check_rate_limits(status, &headers, Some(&body)).await?;
-        if !status.is_success() || body.get("code").is_some() {
-            return Err(format!("Binance REST positions API error: {body}"));
-        }
+            .map_err(|_| "Binance positions transport failure")?;
+        let body = private_read_json(response, "positions").await?;
         let result_arr = body
             .as_array()
             .cloned()
@@ -1085,14 +1066,7 @@ async fn managed_binance_get(
         .send()
         .await
         .map_err(|_| "Binance query transport failure")?;
-    let status = res.status();
-    let headers = res.headers().clone();
-    let v: Value = res.json().await.map_err(|_| "Binance query invalid JSON")?;
-    let _ = check_rate_limits(status, &headers, Some(&v)).await;
-    if !status.is_success() {
-        return Err(format!("Binance query rejected code={}", v["code"]));
-    }
-    Ok(v)
+    private_read_json(res, "query").await
 }
 
 fn parse_binance_taker_fee(value: &Value) -> Result<f64, String> {
@@ -1264,6 +1238,43 @@ mod fee_tests {
                 assert_eq!(fill.average_price, Some(expected));
                 assert_eq!(fill.fee, None);
             }
+        }
+    }
+
+    #[test]
+    fn private_read_preserves_rate_limit_status_and_redacts_failures() {
+        for (code, payload, expected) in [
+            (418, "<html>", "Binance 418 IP banned"),
+            (429, "", "Binance 429 rate limit hit"),
+            (200, "<html>", "Binance query invalid JSON"),
+            (502, "proxy", "Binance query HTTP 502"),
+            (400, r#"{"code":-2013,"msg":"sensitive"}"#, "Binance query HTTP 400 code=-2013"),
+            (200, r#"{"code":-2013,"msg":"sensitive"}"#, "Binance query HTTP 200 code=-2013"),
+            (401, r#"{"code":"sensitive"}"#, "Binance query HTTP 401"),
+        ] {
+            let status = reqwest::StatusCode::from_u16(code).unwrap();
+            let error = check_private_read_body("query", status, serde_json::from_str(payload)).unwrap_err();
+            assert_eq!(error, expected);
+        }
+        let failure = Err("unavailable at signed request URL");
+        assert_eq!(
+            check_private_read_body("balance", reqwest::StatusCode::OK, failure).unwrap_err(),
+            "Binance balance invalid JSON"
+        );
+    }
+
+    #[test]
+    fn private_read_preserves_successful_account_and_order_payloads() {
+        for value in [
+            json!([{"asset":"USDT","availableBalance":"0"}]),
+            json!({"orderId":42,"status":"FILLED"}),
+            json!({"takerCommissionRate":"0.0005"}),
+            json!([]),
+        ] {
+            let result = check_private_read_body(
+                "query", reqwest::StatusCode::OK, Ok::<_, ()>(value.clone()),
+            ).unwrap();
+            assert_eq!(result, value);
         }
     }
 
