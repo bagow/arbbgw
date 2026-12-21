@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 const STRUCTURAL_WINDOW_SECS: f64 = 86_000.0;
+const MAX_LIVE_GAP_SECS: f64 = 5.0;
 /// Apply the same coverage limit to candle history and a resumed live feed.
 const MAX_HISTORY_GAP_SECS: f64 = 1_800.0;
 
@@ -120,6 +121,9 @@ impl LiveSuffix {
 struct EmaEntry {
     premium_12: Premium,
     premium_21: Premium,
+    // The price seed and the start of continuous direction evidence can
+    // diverge after a live gap. Delayed candles still replace the same seed.
+    seed_ts: f64,
     seed_weight: f64,
     pending: Option<[LiveSuffix; 3]>,
     observed_since: f64,
@@ -134,6 +138,7 @@ impl EmaEntry {
         Self {
             premium_12: Premium::new(p12, stamp),
             premium_21: Premium::new(p21, stamp),
+            seed_ts: stamp,
             seed_weight: 1.0,
             pending: Some([LiveSuffix::default(); 3]),
             observed_since: stamp,
@@ -206,7 +211,7 @@ impl EmaEntry {
     }
 
     fn merge_live(&mut self, live: Self, tau: f64) -> bool {
-        let gap = live.observed_since - self.last_ts;
+        let gap = live.seed_ts - self.last_ts;
         if gap >= 0.0 {
             // Replace the live seed, keeping each subsequent tick's weight.
             let decay = (-gap / tau).exp() * live.seed_weight;
@@ -313,7 +318,7 @@ struct ObservationQuality {
 impl ObservationQuality {
     fn observe(&mut self, stamp: f64) -> bool {
         if stamp > self.last {
-            if self.count == 0 || stamp - self.last > 5.0 {
+            if self.count == 0 || stamp - self.last > MAX_LIVE_GAP_SECS {
                 self.first = stamp;
                 self.count = 0;
             }
@@ -329,7 +334,7 @@ impl ObservationQuality {
         let start = self.first.max(live.observed_since);
         (self.first > 0.0
             && self.count >= 300
-            && (0.0..=5.0).contains(&(now - self.last))
+            && (0.0..=MAX_LIVE_GAP_SECS).contains(&(now - self.last))
             && self.last.min(live.last_ts) - start > STRUCTURAL_WINDOW_SECS)
             .then_some(start)
     }
@@ -386,6 +391,8 @@ pub fn discovery_spread_threshold(configured_threshold: f64, profiles: &[Trading
 
 fn reset_live_verification_after_gap(
     key: &str,
+    entry: &mut EmaEntry,
+    now: f64,
     verified: &DashSet<String>,
     historically_verified: &DashSet<String>,
     observations: &DashMap<String, ObservationQuality>,
@@ -393,6 +400,10 @@ fn reset_live_verification_after_gap(
     observations.remove(key);
     if !historically_verified.contains(key) {
         verified.remove(key);
+        // Ten minutes of new ticks can re-verify the live estimate, but
+        // cannot attest to the direction before an uncovered interruption.
+        // Retain the EMA samples and both actual crossing timestamps.
+        entry.observed_since = now.max(entry.observed_since);
     }
 }
 
@@ -781,7 +792,7 @@ pub fn compute_spreads_with_rechecks(
                     let premium = if price_a_first == is_a_first { history.premium_12 } else { history.premium_21 };
                     let gap = history.coverage_gap(now_f64, sources);
                     if now_f64 >= history.last_ts && (0.0..=MAX_HISTORY_GAP_SECS).contains(&gap)
-                        && (gap <= 5.0 || historically_verified.contains(&ema_key))
+                        && (gap <= MAX_LIVE_GAP_SECS || historically_verified.contains(&ema_key))
                         && premium.ema.is_finite() && premium.persistent(history.observed_since, now_f64)
                     {
                         width_watches.push(WidthWatch(make_row(price_a_first, spread, premium, 0.0, false, false)));
@@ -798,6 +809,20 @@ pub fn compute_spreads_with_rechecks(
                             .or_insert_with(|| EmaEntry::new(now_f64, exec_12, exec_21).restart(&ema_key))
                     });
                     let gap = entry.coverage_gap(now_f64, sources);
+                    if gap > MAX_LIVE_GAP_SECS {
+                        if gap > MAX_HISTORY_GAP_SECS {
+                            historically_verified.remove(&ema_key);
+                            *entry = EmaEntry::new(now_f64, exec_12, exec_21).after_gap(*entry);
+                        }
+                        reset_live_verification_after_gap(
+                            &ema_key,
+                            &mut entry,
+                            now_f64,
+                            verified,
+                            historically_verified,
+                            first_seen_map,
+                        );
+                    }
                     let interrupted = if (0.0..=MAX_HISTORY_GAP_SECS).contains(&gap) {
                         [
                             entry.premium_12.interrupted_run(entry.observed_since, entry.last_ts, now_f64, exec_12),
@@ -806,18 +831,6 @@ pub fn compute_spreads_with_rechecks(
                     } else {
                         [None, None]
                     };
-                    if gap > 5.0 {
-                        if gap > MAX_HISTORY_GAP_SECS {
-                            historically_verified.remove(&ema_key);
-                            *entry = EmaEntry::new(now_f64, exec_12, exec_21).after_gap(*entry);
-                        }
-                        reset_live_verification_after_gap(
-                            &ema_key,
-                            verified,
-                            historically_verified,
-                            first_seen_map,
-                        );
-                    }
                     entry.observe(now_f64, exec_12, exec_21, ts.ema_tau_secs);
                     entry.record_sources(sources);
                     (*entry, interrupted)
@@ -1098,7 +1111,7 @@ pub(crate) fn warmup_with_diagnostics(
             rejected.already_loaded += 1;
             continue;
         }
-        if slot.observed_since - historical.last_ts > MAX_HISTORY_GAP_SECS {
+        if slot.seed_ts - historical.last_ts > MAX_HISTORY_GAP_SECS {
             rejected.live_gap += 1;
             continue;
         }
@@ -2108,7 +2121,13 @@ mod quality_tests {
                 let rows = compute_spreads(&prices, 0.0, &ts, &ctx);
                 assert_eq!(rows[0].structural_verified, expected, "{pair}");
                 assert_eq!(history.contains(&key), historical && expected, "{pair}");
-                assert_eq!(entries.get(&key).unwrap().source_ms, [b, k], "{pair}");
+                let entry = *entries.get(&key).unwrap();
+                assert_eq!(entry.source_ms, [b, k], "{pair}");
+                assert_eq!(
+                    entry.premium_12.persistent(entry.observed_since, entry.last_ts + 600.0),
+                    expected,
+                    "{pair} after live re-verification"
+                );
             }
         }
     }
@@ -2148,13 +2167,77 @@ mod quality_tests {
         observations.insert("history".to_string(), ObservationQuality::default());
         observations.insert("live".to_string(), ObservationQuality::default());
 
-        reset_live_verification_after_gap("history", &verified, &historical, &observations);
-        reset_live_verification_after_gap("live", &verified, &historical, &observations);
+        let mut seeded = EmaEntry::new(1_000.0, 0.3, -0.3);
+        let mut live = seeded;
+        reset_live_verification_after_gap(
+            "history", &mut seeded, 90_000.0, &verified, &historical, &observations,
+        );
+        reset_live_verification_after_gap(
+            "live", &mut live, 90_000.0, &verified, &historical, &observations,
+        );
 
+        assert_eq!(seeded.observed_since, 1_000.0);
+        assert_eq!(live.observed_since, 90_000.0);
         assert!(verified.contains("history"));
         assert!(!verified.contains("live"));
         assert!(!observations.contains_key("history"));
         assert!(!observations.contains_key("live"));
+    }
+
+    #[test]
+    fn new_live_verification_does_not_restore_pre_gap_direction() {
+        let mut live = EmaEntry::new(1_000.0, 0.5, -0.5);
+        let tau = 86_400.0;
+        for i in 1..=44_500 {
+            live.observe(1_000.0 + 2.0 * f64::from(i), 0.6, -0.6, tau);
+        }
+        assert!(live.premium_12.persistent(live.observed_since, live.last_ts));
+        let resumed = 90_006.0;
+        assert!(live.coverage_gap(resumed, [0; 2]) > MAX_LIVE_GAP_SECS);
+        let before = live.premium_21.last_nonpositive;
+        reset_live_verification_after_gap(
+            "live", &mut live, resumed, &DashSet::new(), &DashSet::new(), &DashMap::new(),
+        );
+        assert_eq!(live.premium_21.last_nonpositive, before);
+        assert_eq!(live.premium_12.last_nonpositive, None);
+        let mut q = ObservationQuality::default();
+        let mut verified = false;
+        for i in 0..=300 {
+            let t = resumed + 2.0 * f64::from(i);
+            verified = q.observe(t);
+            live.observe(t, 0.7, -0.7, tau);
+        }
+        assert!(verified);
+        assert!(!live.premium_12.persistent(live.observed_since, live.last_ts));
+        assert_eq!(
+            live.premium_12.interrupted_run(live.observed_since, live.last_ts, live.last_ts + 1.0, -0.1),
+            None
+        );
+        let boundary = resumed + STRUCTURAL_WINDOW_SECS;
+        assert!(!live.premium_12.persistent(live.observed_since, boundary));
+        assert!(live.premium_12.persistent(live.observed_since, boundary + 0.001));
+    }
+
+    #[test]
+    fn delayed_candles_keep_the_original_seed_time_across_live_gaps() {
+        let tau = 3_600.0;
+        for close in [900.0, 1_800.0] {
+            let mut live = EmaEntry::new(1_500.0, 0.9, -0.8);
+            live.observe(1_801.0, 0.6, -0.5, tau);
+            let mut uninterrupted = live;
+            reset_live_verification_after_gap(
+                "live", &mut live, 1_810.0, &DashSet::new(), &DashSet::new(), &DashMap::new(),
+            );
+            live.observe(1_810.0, 0.7, -0.6, tau);
+            uninterrupted.observe(1_810.0, 0.7, -0.6, tau);
+            let mut merged = EmaEntry::new(close, 0.3, -0.2);
+            let mut control = merged;
+            assert!(merged.merge_live(live, tau));
+            assert!(control.merge_live(uninterrupted, tau));
+            assert_eq!(merged.premium_12.ema, control.premium_12.ema);
+            assert_eq!(merged.premium_21.ema, control.premium_21.ema);
+            assert_eq!(merged.observed_since, close);
+        }
     }
 
     #[test]
