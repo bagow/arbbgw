@@ -218,7 +218,7 @@ fn refresh_owned_book(
         }
         let Some(grid) = leg.open_grid else { continue };
         if ctx.l2_books.get(&leg.key).is_some_and(|book| {
-            local_timestamp_is_fresh(now, book.updated_ms, 750)
+            local_timestamp_is_fresh(now, book.oldest_source_ms(), 750)
                 && local_timestamp_is_fresh(now, book.received_ms, 750)
         }) {
             continue;
@@ -3145,6 +3145,7 @@ mod diagnostic_l2_tests {
                 bids: vec![(1.0, 100.0)],
                 asks: vec![(1.01, 100.0)],
                 updated_ms: now, received_ms: now,
+                ..Default::default()
             });
         }
         let mut single = vec![original[6]];

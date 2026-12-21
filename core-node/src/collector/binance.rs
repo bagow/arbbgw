@@ -31,6 +31,9 @@ const DEPTH_SUBSCRIPTION_REFRESH_SECS: u64 = 1_800;
 const BASELINE_DEPTH_SESSION_SECS: u64 = 33;
 const DYNAMIC_DEPTH_SESSION_SECS: u64 = 25;
 const SECOND_DYNAMIC_START_DELAY_SECS: u64 = 12;
+// Only change the second lane at a planned reconnect. Deeper streams
+// can publish new snapshots when the best five levels are quiet.
+const MAX_WIDE_STREAMS: usize = 8;
 // Redundant dynamic lanes must never rotate together. Their initial start
 // delay is not sufficient: route selection and retry timing eventually make
 // two independent fixed-duration loops converge. Coordinate planned rotations
@@ -227,7 +230,7 @@ pub(crate) fn publish_depth_book(
     let (Some(&bid), Some(&ask)) = (book.bids.first(), book.asks.first()) else {
         return false;
     };
-    let source_ms = book.updated_ms;
+    let source_ms = book.oldest_source_ms();
     if !crate::state::store_newer_book(books, format!("binance:{pair}"), book) {
         return false;
     }
@@ -789,7 +792,7 @@ async fn run_l2_health_fallback(
                     .any(|exchange| exchange == "binance")
         });
         let now = crate::engine::utils::now_ms();
-        let updated_ms = l2_books.get(key).map(|book| book.updated_ms);
+        let updated_ms = l2_books.get(key).map(|book| book.oldest_source_ms());
         if !baseline_health_refresh_due(active, updated_ms, now) {
             continue;
         }
@@ -1057,7 +1060,7 @@ fn apply_book_ticker(
     if l2_books.is_some_and(|books| {
         books
             .get(&format!("binance:{}", ticker.symbol))
-            .is_some_and(|book| (0..=750).contains(&(received_ms - book.updated_ms)))
+            .is_some_and(|book| (0..=750).contains(&(received_ms - book.oldest_source_ms())))
     }) {
         return false;
     }
@@ -1349,6 +1352,51 @@ fn dynamic_subscription_changes(
     (missing, retired)
 }
 
+/// Subscription choices are immutable for the life of a socket, including
+/// unsubscribe and re-subscribe. The primary lane and BTC always use five.
+#[derive(Default)]
+struct DepthSampling {
+    wide: Vec<String>,
+    observed: HashMap<String, (Instant, u64)>,
+}
+
+impl DepthSampling {
+    fn stream(&self, symbol: &str) -> String {
+        let levels = if self.wide.iter().any(|pair| pair == symbol) { 20 } else { 5 };
+        format!("{}@depth{levels}@{DYNAMIC_DEPTH_UPDATE_INTERVAL_MS}ms", symbol.to_lowercase())
+    }
+
+    fn observe(&mut self, symbol: &str, update: &DepthUpdate) {
+        // Count frames even if the primary lane published them first.
+        if matches!(update, DepthUpdate::Accepted(_) | DepthUpdate::Superseded(_) | DepthUpdate::Stale(_)) {
+            if let Some((_, count)) = self.observed.get_mut(symbol) {
+                *count += 1;
+            }
+        }
+    }
+
+    fn next_session(&self, now: Instant) -> Self {
+        let mut quiet = Vec::new();
+        for (pair, &(start, count)) in &self.observed {
+            let duration = now.saturating_duration_since(start);
+            // Do not infer low activity from a new or silent subscription.
+            if duration < Duration::from_secs(20) || count == 0 {
+                continue;
+            }
+            let rate = count as f64 / duration.as_secs_f64();
+            let limit = if self.wide.contains(pair) { 3.0 } else { 2.0 };
+            if rate <= limit {
+                quiet.push((rate, pair));
+            }
+        }
+        quiet.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        Self {
+            wide: quiet.into_iter().take(MAX_WIDE_STREAMS).map(|(_, pair)| pair.clone()).collect(),
+            observed: HashMap::new(),
+        }
+    }
+}
+
 /// A dedicated low-volume connection follows short-lived discovery candidates.
 /// Rebuilding the baseline combined streams is intentionally avoided: doing that
 /// creates multi-second gaps and used to miss opportunities that vanished before
@@ -1362,6 +1410,8 @@ async fn run_dynamic_l2_depth_stream(
     lane: usize,
 ) {
     let mut backoff = Duration::from_secs(1);
+    let mut sampling = DepthSampling::default();
+    let mut wide_accepted = 0u64;
     // The 30 s reporting window spans planned 25 s rotations and reconnects.
     // Backlog detection still starts fresh for each socket.
     let mut report_at = std::time::Instant::now();
@@ -1404,9 +1454,11 @@ async fn run_dynamic_l2_depth_stream(
         let mut backlog = DepthBacklog::default();
         let mut backlog_detected = false;
         let mut planned_rotation = false;
+        let mut session_stale = false;
         received += 1;
         if let Ok(data) = serde_json::from_str::<Value>(&first_text) {
             let update = apply_depth_update(&data, &l2_books, &price_map, &signal);
+            session_stale |= matches!(update, DepthUpdate::Stale(_));
             backlog.observe(&update);
             match update {
                 DepthUpdate::Accepted(lag_ms) => {
@@ -1446,13 +1498,16 @@ async fn run_dynamic_l2_depth_stream(
                     if !expired.is_empty() {
                         let params: Vec<String> = expired
                             .iter()
-                            .map(|symbol| format!("{}@depth5@{}ms", symbol.to_lowercase(), DYNAMIC_DEPTH_UPDATE_INTERVAL_MS))
+                            .map(|symbol| sampling.stream(symbol))
                             .collect();
                         let request = serde_json::json!({"method":"UNSUBSCRIBE","params":params,"id":request_id});
                         request_id += 1;
                         if let Err(error) = ws.send(Message::Text(request.to_string())).await {
                             warn!("[binance_l2_dynamic] Unsubscribe failed: {}", error);
                             break;
+                        }
+                        for symbol in &expired {
+                            sampling.observed.remove(symbol);
                         }
                         // A second lane or REST may own a newer snapshot.
                         // Leave it in the shared cache to expire by timestamp.
@@ -1467,13 +1522,19 @@ async fn run_dynamic_l2_depth_stream(
                     if !added.is_empty() {
                         let params: Vec<String> = added
                             .iter()
-                            .map(|symbol| format!("{}@depth5@{}ms", symbol.to_lowercase(), DYNAMIC_DEPTH_UPDATE_INTERVAL_MS))
+                            .map(|symbol| sampling.stream(symbol))
                             .collect();
                         let request = serde_json::json!({"method":"SUBSCRIBE","params":params,"id":request_id});
                         request_id += 1;
                         if let Err(error) = ws.send(Message::Text(request.to_string())).await {
                             warn!("[binance_l2_dynamic] Subscribe failed: {}", error);
                             break;
+                        }
+                        if lane == 1 {
+                            let started = Instant::now();
+                            for symbol in &added {
+                                sampling.observed.insert(symbol.clone(), (started, 0));
+                            }
                         }
                         info!(
                             "[binance_l2_dynamic] Subscribed {} candidates [{}] (active={})",
@@ -1505,7 +1566,15 @@ async fn run_dynamic_l2_depth_stream(
                         }
                         let received_at = Instant::now();
                         let update = apply_depth_update(&data, &l2_books, &price_map, &signal);
-                        rotations.observe(lane, received_at, depth_symbol(&data), &update);
+                        let symbol = depth_symbol(&data);
+                        rotations.observe(lane, received_at, symbol, &update);
+                        if lane == 1 {
+                            if matches!(update, DepthUpdate::Accepted(_)) && sampling.wide.iter().any(|pair| pair == symbol) {
+                                wide_accepted += 1;
+                            }
+                            sampling.observe(symbol, &update);
+                            session_stale |= matches!(update, DepthUpdate::Stale(_));
+                        }
                         backlog.observe(&update);
                         match update {
                             DepthUpdate::Accepted(lag_ms) => {
@@ -1535,8 +1604,9 @@ async fn run_dynamic_l2_depth_stream(
                         invalid += 1;
                     }
                     if report_at.elapsed() >= Duration::from_secs(30) {
-                        info!("[binance_l2_dynamic_quality] active={} received={} accepted={} stale={} invalid={} last_lag_ms={}",
-                              active.len(), received, accepted, stale, invalid, last_lag_ms);
+                        info!("[binance_l2_dynamic_quality] active={} received={} accepted={} stale={} invalid={} last_lag_ms={} lane={} depth20_accepted={}",
+                              active.len(), received, accepted, stale, invalid, last_lag_ms, lane, wide_accepted);
+                        wide_accepted = 0;
                         received = 0;
                         accepted = 0;
                         stale = 0;
@@ -1548,6 +1618,16 @@ async fn run_dynamic_l2_depth_stream(
         }
 
         rotations.disconnected(lane);
+        if lane == 1 {
+            // Recover on the less expensive stream after lag or any
+            // unplanned disconnect. Never add a third subscription.
+            sampling = if planned_rotation && !session_stale {
+                sampling.next_session(Instant::now())
+            } else {
+                DepthSampling::default()
+            };
+            info!("[binance_l2_dynamic] Next depth20 pairs={:?} stale={}", sampling.wide, session_stale);
+        }
         // A redundant dynamic route may still be publishing the same symbols.
         // Leave the last snapshot in place; its exchange timestamp expires it
         // fail-closed after 750 ms if no healthy route replaces it.
@@ -1665,10 +1745,20 @@ fn apply_depth_update(
     if exchange_ms <= 0 || exchange_ms > received_ms || depth_data["st"].as_i64() == Some(2) {
         return DepthUpdate::Invalid;
     }
-    let lag_ms = received_ms - exchange_ms;
+    let (Some(transaction_ms), Some(update_id)) =
+        (depth_data["T"].as_i64(), depth_data["u"].as_i64())
+    else { return DepthUpdate::Invalid };
+    if transaction_ms <= 0 || transaction_ms > received_ms || update_id <= 0 {
+        return DepthUpdate::Invalid;
+    }
+    let lag_ms = received_ms - exchange_ms.min(transaction_ms);
     if lag_ms > 750 {
         return DepthUpdate::Stale(lag_ms);
     }
+    // Validate the entire frame, then keep exactly the same execution
+    // horizon on both sockets. Deeper quotes cannot inflate the reserve.
+    bids.truncate(5);
+    asks.truncate(5);
     if !publish_depth_book(
         l2_books,
         prices,
@@ -1676,6 +1766,8 @@ fn apply_depth_update(
         L2Snapshot {
             kucoin_pro: false,
             kucoin_pro_sequence: 0,
+            binance_update_id: update_id,
+            binance_transaction_ms: transaction_ms,
             bids,
             asks,
             updated_ms: exchange_ms,
@@ -2213,6 +2305,76 @@ mod tests {
     }
 
     #[test]
+    fn only_quiet_established_subscriptions_can_change_depth_on_rotation() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(25);
+        let mut session = DepthSampling::default();
+        for (pair, n) in [("SLOW", 49), ("FAST", 51), ("HELD", 75), ("HOT", 76), ("SILENT", 0)] {
+            session.observed.insert(pair.into(), (start, n));
+        }
+        session.observed.insert("JUST".into(), (now, 1));
+        session.wide = vec!["HELD".into(), "HOT".into()];
+        session.observe("SLOW", &DepthUpdate::Superseded(200));
+        session.observe("SLOW", &DepthUpdate::Ignored);
+        session.observe("BTCUSDT", &DepthUpdate::Accepted(100));
+        assert_eq!(session.observed["SLOW"].1, 50);
+        assert_eq!(session.stream("SLOW"), "slow@depth5@100ms");
+        let next = session.next_session(now);
+        assert!(next.observed.is_empty());
+        assert_eq!(next.wide, vec!["SLOW".to_owned(), "HELD".to_owned()]);
+        assert_eq!(next.stream("SLOW"), "slow@depth20@100ms");
+        assert_eq!(next.stream("HELD"), "held@depth20@100ms");
+        assert_eq!(next.stream("FAST"), "fast@depth5@100ms");
+        assert_eq!(next.stream("BTCUSDT"), "btcusdt@depth5@100ms");
+        for i in 1..=12 {
+            session.observed.insert(format!("P{i}"), (start, i));
+        }
+        let bounded = session.next_session(now);
+        assert_eq!(bounded.wide.len(), MAX_WIDE_STREAMS);
+        assert_eq!(bounded.wide[0], "P1");
+        assert_eq!(bounded.wide.last().unwrap(), "P8");
+    }
+
+    #[test]
+    fn wider_stream_preserves_five_levels_and_cannot_reclock_a_shared_update() {
+        use futures_util::FutureExt;
+        let books = L2OrderbookMap::default();
+        let prices = PriceMap::default();
+        let signal = UpdateSignal::default();
+        let now = crate::engine::utils::now_ms();
+        let mut frame = serde_json::json!({
+            "s": "QUIETUSDT", "E": now - 120, "T": now - 150, "u": 181,
+            "b": [["100","2"],["99","1"],["98","1"],["97","1"],["96","1"],["95","100"]],
+            "a": [["101","2"],["102","1"],["103","1"],["104","1"],["105","1"],["106","100"]]
+        });
+        let apply = |f: &Value| apply_depth_update(f, &books, &prices, &signal);
+        assert!(matches!(apply(&frame), DepthUpdate::Accepted(_)));
+        assert!(signal.notified().now_or_never().is_some());
+        let first = books.get("binance:QUIETUSDT").unwrap().value().clone();
+        assert_eq!((first.bids.len(), first.asks.len()), (5, 5));
+        assert_eq!(first.oldest_source_ms(), now - 150);
+        frame["E"] = serde_json::json!(now - 50);
+        assert!(matches!(apply(&frame), DepthUpdate::Superseded(_)));
+        assert!(signal.notified().now_or_never().is_none());
+        let next = books.get("binance:QUIETUSDT").unwrap().value().clone();
+        assert_eq!(first.updated_ms, next.updated_ms);
+        assert_eq!(first.received_ms, next.received_ms);
+        frame["u"] = serde_json::json!(182);
+        frame["b"][5][0] = serde_json::json!("99");
+        assert!(matches!(apply(&frame), DepthUpdate::Invalid));
+        frame["b"][5][0] = serde_json::json!("95");
+        for field in ["T", "u"] {
+            let mut missing = frame.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(matches!(apply(&missing), DepthUpdate::Invalid));
+        }
+        frame["T"] = serde_json::json!(now - 751);
+        assert!(matches!(apply(&frame), DepthUpdate::Stale(_)));
+        frame["T"] = serde_json::json!(now - 100);
+        assert!(matches!(apply(&frame), DepthUpdate::Accepted(_)));
+    }
+
+    #[test]
     fn dynamic_depth_updates_executable_book_and_ticker() {
         let prices = PriceMap::default();
         prices.insert(
@@ -2230,7 +2392,7 @@ mod tests {
         let signal = UpdateSignal::default();
         let now = crate::engine::utils::now_ms();
         let message = serde_json::json!({
-            "E": now,
+            "E": now, "T": now, "u": 3,
             "s": "AINUSDT",
             "b": [["0.1000", "200"]],
             "a": [["0.1002", "300"]]
@@ -2262,10 +2424,12 @@ mod tests {
         assert!(publish_depth_book(&books, &prices, pair, L2Snapshot {
             kucoin_pro: false,
             kucoin_pro_sequence: 0,
+            binance_update_id: 10,
+            binance_transaction_ms: now - 100,
             bids: vec![(100.0, 1.0)], asks: vec![(101.0, 1.0)],
             updated_ms: now - 100, received_ms: now,
         }));
-        let late = serde_json::json!({"s":pair,"E":now-200,
+        let late = serde_json::json!({"s":pair,"E":now-200,"T":now-210,"u":9,
             "b":[["95","2"]],"a":[["96","1"]]});
         assert!(matches!(
             apply_depth_update(&late, &books, &prices, &signal),
@@ -2275,7 +2439,7 @@ mod tests {
             serde_json::json!([["99","1"],["99","2"]]),
             serde_json::json!([["99","1"],["100","2"]]),
         ] {
-            let bad = serde_json::json!({"s":pair,"E":now,"b":bad_bids,"a":[["101","1"]]});
+            let bad = serde_json::json!({"s":pair,"E":now,"T":now,"u":11,"b":bad_bids,"a":[["101","1"]]});
             assert!(matches!(
                 apply_depth_update(&bad, &books, &prices, &signal),
                 DepthUpdate::Invalid
@@ -2297,7 +2461,7 @@ mod tests {
         let now = crate::engine::utils::now_ms();
         let stamp = now - 200;
         let message = serde_json::json!({
-            "s":pair, "E":stamp, "b":[["100","2"]], "a":[["101","1"]]
+            "s":pair, "E":stamp, "T":stamp, "u":3, "b":[["100","2"]], "a":[["101","1"]]
         });
         assert!(publish_depth_book(&books, &prices, pair, L2Snapshot {
             bids: vec![(100.0, 2.0)],
@@ -2341,7 +2505,7 @@ mod tests {
         backlog.observe(&DepthUpdate::Stale(751));
         let since = backlog.since;
         let frame = |stamp: i64| serde_json::json!({
-            "s":"BADFRAMEUSDT", "E":stamp, "b":[["100","2"]], "a":[["101","1"]]
+            "s":"BADFRAMEUSDT", "E":stamp, "T":stamp, "u":1, "b":[["100","2"]], "a":[["101","1"]]
         });
         let mut suspended = frame(now);
         suspended["st"] = serde_json::json!(2);
@@ -2377,7 +2541,7 @@ mod tests {
         let books = L2OrderbookMap::default();
         let signal = UpdateSignal::default();
         let message = serde_json::json!({
-            "E": crate::engine::utils::now_ms() - 1_000,
+            "E": crate::engine::utils::now_ms() - 1_000, "T": crate::engine::utils::now_ms() - 1_100, "u": 2,
             "s": "AINUSDT",
             "b": [["0.1000", "200"]],
             "a": [["0.1002", "300"]]
@@ -2607,6 +2771,8 @@ mod tests {
             L2Snapshot {
                 kucoin_pro: false,
                 kucoin_pro_sequence: 0,
+                binance_update_id: 0,
+                binance_transaction_ms: 0,
                 bids: vec![(0.0614, 1_000.0)],
                 asks: vec![(0.0615, 1_000.0)],
                 updated_ms: 1_000_000,
@@ -2649,6 +2815,8 @@ mod tests {
             L2Snapshot {
                 kucoin_pro: false,
                 kucoin_pro_sequence: 0,
+                binance_update_id: 0,
+                binance_transaction_ms: 0,
                 bids: vec![(100.0, 1.0)],
                 asks: vec![(101.0, 1.0)],
                 updated_ms: 1_000_000,
@@ -2697,7 +2865,7 @@ mod tests {
         record_ticker_source_ms(symbol, now - 100);
         let books = L2OrderbookMap::default();
         let signal = UpdateSignal::default();
-        let delayed = serde_json::json!({"s":symbol,"E":now-200,
+        let delayed = serde_json::json!({"s":symbol,"E":now-200,"T":now-200,"u":4,
             "b":[["100","1"]],"a":[["101","1"]]});
         assert!(matches!(
             apply_depth_update(&delayed, &books, &prices, &signal),
@@ -2709,7 +2877,7 @@ mod tests {
             books.get(&format!("binance:{symbol}")).unwrap().updated_ms,
             now - 200
         );
-        let newer = serde_json::json!({"s":symbol,"E":now-50,
+        let newer = serde_json::json!({"s":symbol,"E":now-50,"T":now-50,"u":5,
             "b":[["104","1"]],"a":[["105","1"]]});
         assert!(matches!(
             apply_depth_update(&newer, &books, &prices, &signal),

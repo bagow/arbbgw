@@ -94,6 +94,10 @@ pub struct L2Snapshot {
     pub kucoin_pro: bool,
     /// Validated end sequence of this KuCoin Pro frame, zero for any other source.
     pub kucoin_pro_sequence: i64,
+    /// Binance final update ID (u or lastUpdateId), zero for other sources.
+    pub binance_update_id: i64,
+    /// Binance transaction time (T), zero for other sources.
+    pub binance_transaction_ms: i64,
     /// Sorted descending by price (best bid first)
     pub bids: Vec<(f64, f64)>,
     /// Sorted ascending by price (best ask first)
@@ -102,6 +106,16 @@ pub struct L2Snapshot {
     pub updated_ms: i64,
     /// Local unix millis when this snapshot was received (used for cross-exchange skew)
     pub received_ms: i64,
+}
+
+impl L2Snapshot {
+    pub(crate) fn oldest_source_ms(&self) -> i64 {
+        if self.binance_transaction_ms > 0 {
+            self.updated_ms.min(self.binance_transaction_ms)
+        } else {
+            self.updated_ms
+        }
+    }
 }
 
 static KUCOIN_PRO_SAME_MS_UPDATES: AtomicU64 = AtomicU64::new(0);
@@ -122,9 +136,27 @@ pub(crate) fn store_newer_book(
     if book.updated_ms <= 0 || book.received_ms <= 0 {
         return false;
     }
+    let binance = key.starts_with("binance:");
+    if binance
+        && !matches!(
+            (book.binance_update_id, book.binance_transaction_ms),
+            (0, 0) | (1.., 1..)
+        )
+    {
+        return false;
+    }
     match books.entry(key) {
         Entry::Occupied(mut current) => {
             let previous = current.get();
+            // A later Binance event time (E) can still carry an older REST or WS book.
+            if binance
+                && ((previous.binance_update_id > 0
+                    && book.binance_update_id <= previous.binance_update_id)
+                    || (previous.binance_transaction_ms > 0
+                        && book.binance_transaction_ms < previous.binance_transaction_ms))
+            {
+                return false;
+            }
             // KuCoin can push multiple contiguous Pro deltas in one millisecond.
             // Only their own sequence can order a tie. Keep both clocks as sent.
             let later_pro_frame = book.updated_ms == previous.updated_ms
@@ -376,6 +408,7 @@ mod tests {
                 asks: vec![(price + 1.0, 1.0)],
                 updated_ms,
                 received_ms,
+                ..Default::default()
             })
         };
         assert!(write(900, 920, 5.0));
@@ -387,6 +420,53 @@ mod tests {
         assert_eq!(current.bids[0].0, 6.0);
     }
 
+    fn binance_book(updated_ms: i64, id: i64, transaction_ms: i64) -> L2Snapshot {
+        L2Snapshot {
+            updated_ms,
+            received_ms: updated_ms + 10,
+            binance_update_id: id,
+            binance_transaction_ms: transaction_ms,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn binance_requires_complete_metadata_and_keeps_it_once_seen() {
+        let books = L2OrderbookMap::default();
+        let key = "binance:PAIR";
+        let write = |book| store_newer_book(&books, key.into(), book);
+        for (id, time) in [(0, 99), (1, 0), (-1, 99), (1, -1), (-1, -1)] {
+            assert!(!write(binance_book(100, id, time)));
+        }
+        assert!(books.is_empty());
+        assert!(write(binance_book(100, 0, 0)));
+        assert_eq!(books.get(key).unwrap().oldest_source_ms(), 100);
+        assert!(write(binance_book(101, 1, 99)));
+        assert!(!write(binance_book(102, 0, 0)));
+        assert_eq!(books.get(key).unwrap().oldest_source_ms(), 99);
+    }
+
+    #[test]
+    fn binance_orders_books_by_event_time_id_and_transaction_time() {
+        let books = L2OrderbookMap::default();
+        let key = "binance:PAIR";
+        let write = |book| store_newer_book(&books, key.into(), book);
+        assert!(write(binance_book(100, 10, 99)));
+        for (event, id, transaction) in [
+            (99, 11, 100),
+            (100, 11, 100),
+            (101, 9, 100),
+            (101, 10, 100),
+            (101, 11, 98),
+        ] {
+            assert!(!write(binance_book(event, id, transaction)));
+        }
+        assert_eq!(books.get(key).unwrap().received_ms, 110);
+        assert!(write(binance_book(101, 11, 99)));
+        assert!(write(binance_book(102, 12, 103)));
+        assert_eq!(books.get(key).unwrap().oldest_source_ms(), 102);
+    }
+
     #[test]
     fn equal_millisecond_requires_two_ordered_kucoin_pro_frames() {
         let pro = |seq, received_ms| L2Snapshot {
@@ -396,6 +476,7 @@ mod tests {
             received_ms,
             bids: vec![(100.0, 1.0)],
             asks: vec![(101.0, 1.0)],
+            ..Default::default()
         };
         let fallback = L2Snapshot { kucoin_pro: false, ..pro(0, 10_000) };
         let key = "kucoin:SEQUSDT";

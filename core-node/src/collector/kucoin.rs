@@ -610,6 +610,8 @@ fn pro_book_snapshot(
         received_ms,
         kucoin_pro: true,
         kucoin_pro_sequence: book.sequence,
+        binance_update_id: 0,
+        binance_transaction_ms: 0,
     })
 }
 
@@ -1535,6 +1537,8 @@ async fn run_ws(
                                                 received_ms: now_ms,
                                                 kucoin_pro: false,
                                                 kucoin_pro_sequence: 0,
+                                                binance_update_id: 0,
+                                                binance_transaction_ms: 0,
                                             },
                                         ) {
                                             signal.notify_one();
@@ -2142,6 +2146,7 @@ mod tests {
             updated_ms: source_ms, received_ms: 10_000,
             kucoin_pro: false,
             kucoin_pro_sequence: 0,
+            ..Default::default()
         });
         assert!(publish(9_900, 100.0));
         assert!(!publish(9_800, 95.0));

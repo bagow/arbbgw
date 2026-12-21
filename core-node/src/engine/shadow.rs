@@ -360,9 +360,9 @@ struct RecordedBook<'a> {
 fn book_view(book: &L2Snapshot, now: i64, requested: bool) -> RecordedBook<'_> {
     RecordedBook {
         kucoin_pro: book.kucoin_pro,
-        updated_ms: book.updated_ms,
+        updated_ms: book.oldest_source_ms(),
         received_ms: book.received_ms,
-        age_ms: now.saturating_sub(book.updated_ms),
+        age_ms: now.saturating_sub(book.oldest_source_ms()),
         bids: &book.bids,
         asks: &book.asks,
         requested,
@@ -438,7 +438,7 @@ fn capture_row(
         && requested_a
         && requested_b
         && row.spread > costs_at(row.spread) + row.structural_spread.max(0.0)
-        && [a.updated_ms, a.received_ms, b.updated_ms, b.received_ms]
+        && [a.oldest_source_ms(), a.received_ms, b.oldest_source_ms(), b.received_ms]
             .iter()
             .all(|&ts| super::utils::local_timestamp_is_fresh(now, ts, 750))
         && a.received_ms.abs_diff(b.received_ms)
@@ -590,6 +590,7 @@ mod tests {
                     asks: vec![(bid + 0.001, 10.0)],
                     updated_ms: now - 7,
                     received_ms: now - 3,
+                    ..Default::default()
                 },
             );
         }
@@ -815,6 +816,7 @@ mod tests {
                     asks: vec![(1.001, 10.0)],
                     updated_ms: 1_005,
                     received_ms: 1_008,
+                    ..Default::default()
                 },
             );
         }
@@ -862,6 +864,7 @@ mod tests {
                             asks: vec![(1.001, 10.0)],
                             updated_ms: 1_005,
                             received_ms: 1_008,
+                            ..Default::default()
                         },
                     );
                 }

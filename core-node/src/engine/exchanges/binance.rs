@@ -236,14 +236,29 @@ fn parse_public_depth_snapshot(body: &Value, received_ms: i64) -> Result<crate::
     {
         return Err("Invalid or unsorted Binance depth response".into());
     }
+    let binance_update_id = body["lastUpdateId"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .ok_or("Binance depth response missing valid lastUpdateId")?;
     let exchange_ms = body["E"]
         .as_i64()
+        .filter(|ms| *ms > 0)
         .ok_or("Binance depth response missing exchange timestamp")?;
-    if !(0..=750).contains(&(received_ms - exchange_ms)) {
-        return Err(format!("Stale Binance depth snapshot: {}ms", received_ms - exchange_ms));
+    let binance_transaction_ms = body["T"]
+        .as_i64()
+        .filter(|ms| *ms > 0)
+        .ok_or("Binance depth response missing valid transaction timestamp T")?;
+    // A fresh response E can carry an old transaction T. Preserve the age
+    // error format used by the recovery diagnostics for both clocks.
+    for timestamp in [exchange_ms, binance_transaction_ms] {
+        let age_ms = received_ms.saturating_sub(timestamp);
+        if !(0..=750).contains(&age_ms) {
+            return Err(format!("Stale Binance depth snapshot: {age_ms}ms"));
+        }
     }
     Ok(crate::state::L2Snapshot {
         bids, asks, updated_ms: exchange_ms, received_ms,
+        binance_update_id, binance_transaction_ms,
         kucoin_pro: false, kucoin_pro_sequence: 0,
     })
 }
@@ -252,36 +267,32 @@ fn parse_public_depth_ws_response(
     body: &Value,
     received_ms: i64,
 ) -> Result<crate::state::L2Snapshot, String> {
-    if body["status"].as_i64() != Some(200) {
+    if body["status"].as_i64() != Some(200) || !body["error"].is_null() {
         return Err(format!(
             "Binance public WS depth returned status {:?}: {}",
             body["status"].as_i64(),
             body.get("error").unwrap_or(&Value::Null)
         ));
     }
-    let result = body["result"]
+    // USD-M may place the version in result and the levels at the top
+    // level. Never combine conflicting copies of a field into one book.
+    let Some(result) = body.get("result") else {
+        return parse_public_depth_snapshot(body, received_ms);
+    };
+    let result = result
         .as_object()
-        .ok_or("Binance public WS depth response missing result")?;
-    // Binance's current USD-M schema documents E/T inside result while bids
-    // and asks are top-level. Accept nested levels too so a schema correction
-    // cannot silently remove the independent hedge snapshot.
-    let normalized = json!({
-        "E": result
-            .get("E")
-            .or_else(|| body.get("E"))
-            .cloned()
-            .unwrap_or(Value::Null),
-        "bids": body
-            .get("bids")
-            .or_else(|| result.get("bids"))
-            .cloned()
-            .unwrap_or(Value::Null),
-        "asks": body
-            .get("asks")
-            .or_else(|| result.get("asks"))
-            .cloned()
-            .unwrap_or(Value::Null),
-    });
+        .ok_or("Invalid Binance public WS depth result")?;
+    let mut normalized = json!({});
+    for key in ["lastUpdateId", "E", "T", "bids", "asks"] {
+        let value = match (result.get(key), body.get(key)) {
+            (Some(nested), Some(top)) if nested != top => {
+                return Err(format!("Conflicting Binance public WS depth {key}"));
+            }
+            (Some(value), _) | (_, Some(value)) => value,
+            (None, None) => return Err(format!("Binance public WS depth missing {key}")),
+        };
+        normalized[key] = value.clone();
+    }
     parse_public_depth_snapshot(&normalized, received_ms)
 }
 
@@ -1271,28 +1282,84 @@ mod fee_tests {
         }
     }
 
+    fn public_depth_fixture() -> Value {
+        json!({
+            "lastUpdateId": 42,
+            "E": 9_500,
+            "T": 9_499,
+            "bids": [["100.0", "2.0"], ["99.0", "3.0"]],
+            "asks": [["101.0", "4.0"], ["102.0", "5.0"]]
+        })
+    }
+
     #[test]
     fn parses_fresh_documented_public_depth_response() {
-        let snapshot = parse_public_depth_snapshot(
-            &serde_json::json!({
-                "lastUpdateId": 42,
-                "E": 9_500,
-                "T": 9_499,
-                "bids": [["100.0", "2.0"], ["99.0", "3.0"]],
-                "asks": [["101.0", "4.0"], ["102.0", "5.0"]]
-            }),
-            10_000,
-        )
-        .unwrap();
+        let snapshot = parse_public_depth_snapshot(&public_depth_fixture(), 10_000).unwrap();
+        assert_eq!(snapshot.binance_update_id, 42);
+        assert_eq!(snapshot.binance_transaction_ms, 9_499);
         assert_eq!(snapshot.updated_ms, 9_500);
+        assert_eq!(snapshot.received_ms, 10_000);
         assert_eq!(snapshot.bids[0], (100.0, 2.0));
         assert_eq!(snapshot.asks[0], (101.0, 4.0));
     }
 
     #[test]
+    fn public_depth_keeps_the_same_version_on_a_later_response() {
+        let mut book = public_depth_fixture();
+        let first = parse_public_depth_snapshot(&book, 10_000).unwrap();
+        book["E"] = json!(10_001);
+        let repeated = parse_public_depth_ws_response(
+            &json!({"status": 200, "result": book}),
+            10_002,
+        )
+        .unwrap();
+        assert!(repeated.updated_ms > first.updated_ms);
+        assert_eq!(repeated.binance_update_id, first.binance_update_id);
+        assert_eq!(repeated.binance_transaction_ms, first.binance_transaction_ms);
+    }
+
+    #[test]
+    fn public_depth_requires_positive_integer_version_and_timestamps() {
+        for key in ["lastUpdateId", "E", "T"] {
+            let mut book = public_depth_fixture();
+            book.as_object_mut().unwrap().remove(key);
+            let rejected = |book: &Value| {
+                assert!(parse_public_depth_snapshot(book, 10_000).is_err(), "{book}");
+                let ws = json!({"status": 200, "result": book});
+                assert!(parse_public_depth_ws_response(&ws, 10_000).is_err(), "{ws}");
+            };
+            rejected(&book);
+            for value in [Value::Null, json!(0), json!(-1), json!(9_500.5), json!("9500")] {
+                book[key] = value;
+                rejected(&book);
+            }
+        }
+    }
+
+    #[test]
+    fn public_depth_bounds_event_and_transaction_age_independently() {
+        for key in ["E", "T"] {
+            let mut book = public_depth_fixture();
+            for stamp in [9_250, 10_000] {
+                book[key] = json!(stamp);
+                let ws = json!({"status": 200, "result": book});
+                assert!(parse_public_depth_snapshot(&book, 10_000).is_ok());
+                assert!(parse_public_depth_ws_response(&ws, 10_000).is_ok());
+            }
+            for (stamp, age) in [(9_249, 751), (10_001, -1)] {
+                book[key] = json!(stamp);
+                let ws = json!({"status": 200, "result": book});
+                let expected = format!("Stale Binance depth snapshot: {age}ms");
+                assert_eq!(parse_public_depth_snapshot(&book, 10_000).unwrap_err(), expected);
+                assert_eq!(parse_public_depth_ws_response(&ws, 10_000).unwrap_err(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn public_depth_requires_distinct_prices_on_both_sides() {
         let valid = json!({
-            "E": 9_750,
+            "lastUpdateId": 42, "E": 9_750, "T": 9_749,
             "bids": [["0.9999", "15"], ["0.9998", "15"], ["0.9997", "15"]],
             "asks": [["1.0000", "15"], ["1.0001", "15"], ["1.0002", "15"]]
         });
@@ -1310,24 +1377,25 @@ mod fee_tests {
     #[test]
     fn public_depth_parser_rejects_stale_crossed_or_unsorted_books() {
         let valid = serde_json::json!({
-            "E": 9_000,
+            "lastUpdateId": 42, "E": 9_000, "T": 8_999,
             "bids": [["100.0", "2.0"], ["99.0", "3.0"]],
             "asks": [["101.0", "4.0"], ["102.0", "5.0"]]
         });
         assert!(parse_public_depth_snapshot(&valid, 10_000).is_err());
         let crossed = serde_json::json!({
-            "E": 10_000,
+            "lastUpdateId": 42, "E": 10_000, "T": 9_999,
             "bids": [["101.0", "2.0"]],
             "asks": [["101.0", "4.0"]]
         });
         assert!(parse_public_depth_snapshot(&crossed, 10_000).is_err());
         let unsorted = serde_json::json!({
-            "E": 10_000,
+            "lastUpdateId": 42, "E": 10_000, "T": 9_999,
             "bids": [["99.0", "2.0"], ["100.0", "3.0"]],
             "asks": [["101.0", "4.0"]]
         });
         assert!(parse_public_depth_snapshot(&unsorted, 10_000).is_err());
         let missing_exchange_time = serde_json::json!({
+            "lastUpdateId": 42, "T": 9_999,
             "bids": [["100.0", "2.0"]],
             "asks": [["101.0", "4.0"]]
         });
@@ -1347,9 +1415,40 @@ mod fee_tests {
             10_000,
         )
         .unwrap();
+        assert_eq!(snapshot.binance_update_id, 42);
+        assert_eq!(snapshot.binance_transaction_ms, 9_749);
         assert_eq!(snapshot.updated_ms, 9_750);
         assert_eq!(snapshot.bids[0], (100.0, 2.0));
         assert_eq!(snapshot.asks[0], (101.0, 4.0));
+    }
+
+    #[test]
+    fn public_ws_depth_accepts_top_level_metadata_and_rejects_ambiguous_books() {
+        let mut flat = public_depth_fixture();
+        flat["status"] = json!(200);
+        let top = parse_public_depth_ws_response(&flat, 10_000).unwrap();
+        assert_eq!(top.binance_update_id, 42);
+        assert_eq!(top.binance_transaction_ms, 9_499);
+        assert_eq!(top.updated_ms, 9_500);
+
+        let mut mixed = flat.clone();
+        mixed["result"] = json!({"bids": flat["bids"], "asks": flat["asks"]});
+        mixed.as_object_mut().unwrap().remove("bids");
+        mixed.as_object_mut().unwrap().remove("asks");
+        let nested = parse_public_depth_ws_response(&mixed, 10_000).unwrap();
+        assert_eq!(nested.binance_update_id, top.binance_update_id);
+        assert_eq!(nested.binance_transaction_ms, top.binance_transaction_ms);
+        assert_eq!(nested.bids, top.bids);
+        assert_eq!(nested.asks, top.asks);
+
+        for invalid in [
+            Value::Null, json!([]), json!({"lastUpdateId": 43}),
+            json!({"E": 9_501}), json!({"T": 9_498}), json!({"T": null}),
+            json!({"bids": [["100.0", "4.0"]]}), json!({"asks": []}),
+        ] {
+            flat["result"] = invalid;
+            assert!(parse_public_depth_ws_response(&flat, 10_000).is_err(), "{flat}");
+        }
     }
 
     #[tokio::test]
@@ -1391,7 +1490,7 @@ mod fee_tests {
             "id": "request-1",
             "status": 200,
             "result": {
-                "E": 10_000,
+                "lastUpdateId": 42, "E": 10_000, "T": 9_999,
                 "bids": [["100.0", "2.0"]],
                 "asks": [["101.0", "4.0"]]
             }

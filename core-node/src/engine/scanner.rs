@@ -264,7 +264,9 @@ pub(crate) fn execution_book_is_fresh(book: &crate::state::L2Snapshot, now: i64)
 fn check_execution_book(book: &crate::state::L2Snapshot, now: i64) -> Result<(), BookRejection> {
     // Check both clocks. A venue clock ahead of ours must not keep an old
     // local snapshot fresh, even within the clock-skew tolerance.
-    if !local_timestamp_is_fresh(now, book.updated_ms, 750) {
+    if !local_timestamp_is_fresh(now, book.updated_ms, 750)
+        || !local_timestamp_is_fresh(now, book.oldest_source_ms(), 750)
+    {
         return Err(BookRejection::ExchangeAge);
     }
     if !local_timestamp_is_fresh(now, book.received_ms, 750) {
@@ -319,7 +321,7 @@ fn execution_books_check_from<B: std::ops::Deref<Target = crate::state::L2Snapsh
     // each book guard before reading the other venue.
     let mut fresh = |key: &str, first: bool| -> Result<_, &'static str> {
         let book = read(key);
-        let sample = book.as_ref().map(|s| (s.updated_ms, s.received_ms, s.kucoin_pro));
+        let sample = book.as_ref().map(|s| (s.oldest_source_ms(), s.received_ms, s.kucoin_pro));
         if first { a = sample; } else { b = sample; }
         let reason = |issue| match issue {
             BookRejection::Missing => if first { "missing_a" } else { "missing_b" },
@@ -518,7 +520,7 @@ fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
     reserve_usd: Option<f64>,
 ) -> Option<(EntryBooks, i64, i64, i64)> {
     let generation = |book: &crate::state::L2Snapshot| {
-        (book.updated_ms, book.received_ms, book.kucoin_pro, book.kucoin_pro_sequence)
+        (book.updated_ms, book.received_ms, book.kucoin_pro, book.kucoin_pro_sequence, book.oldest_source_ms())
     };
     // Each leg owns its guard and drops it before the next lookup.
     let leg = |key: &str, buy: bool, book: B| {
@@ -550,8 +552,10 @@ fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
         if read(key_a).map(|book| generation(&book))? != first {
             continue;
         }
-        let (update_a, time_a, _, _) = first;
-        let (update_b, time_b, _, _) = second;
+        // Keep E in the generation identity. Bound the expiry and the
+        // confirmation clocks by the earlier of E and transaction time.
+        let (_, time_a, _, _, update_a) = first;
+        let (_, time_b, _, _, update_b) = second;
         let (sell, buy) = if is_a_higher { (update_a, update_b) } else { (update_b, update_a) };
         return (time_a.abs_diff(time_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some((
             EntryBooks {
@@ -965,6 +969,14 @@ pub(crate) fn generate_signals(
                 if price_profile.is_some() {
                     if !wanted_a && !wanted_b {
                         window_unrequested += 1;
+                        let route = format!("unrequested:{}:{}:{}", profile.id, row.pair, row.direction);
+                        if should_log_l2_pending(&route, now) {
+                            tracing::info!(
+                                "[scanner] PROFILE_L2_UNREQUESTED pair={} direction={} l1={:.4}% structural={:.4}% verified={} stable={} reason={reason} at_ms={}",
+                                row.pair, row.direction, row.spread, row.structural_spread,
+                                row.structural_verified, stable_direction(row), checked.at_ms,
+                            );
+                        }
                     } else if !row.structural_verified {
                         window_pending_history += 1;
                     } else if !stable_direction(row) {
@@ -1585,7 +1597,27 @@ mod l2_gate_tests {
             asks: vec![(101.0, 1.0)],
             updated_ms,
             received_ms: updated_ms,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn binance_transaction_time_bounds_entry_confirmation_and_expiry() {
+        let read = |key: &str| {
+            let mut sample = book(9_900);
+            if key == "binance:X" {
+                sample.binance_transaction_ms = 9_250;
+                sample.binance_update_id = 123;
+            }
+            Some(Box::new(sample))
+        };
+        let price = |now| priced_books_from(read, "binance:X", "peer:X", true, 1.0, now, None);
+        let (_, sale, buy, oldest) = price(10_000).unwrap();
+        assert_eq!((sale, buy, oldest), (9_250, 9_900, 9_250));
+        assert!(price(10_001).is_none());
+        let expiry = execution_books_check_from(read, "binance:X", "peer:X", 10_001);
+        assert_eq!(expiry.reason, Some("exchange_age_a"));
+        assert_eq!(expiry.a, Some((751, 101, false)));
     }
 
     #[test]
@@ -2652,6 +2684,7 @@ mod l2_gate_tests {
                 asks: vec![(111.0, 1.0)],
                 updated_ms: now,
                 received_ms: now,
+                ..Default::default()
             },
         );
         ctx.l2_books.insert(
@@ -2663,6 +2696,7 @@ mod l2_gate_tests {
                 asks: vec![(100.0, 0.02), (101.0, 1.0)],
                 updated_ms: now,
                 received_ms: now,
+                ..Default::default()
             },
         );
 
@@ -2701,6 +2735,7 @@ mod l2_gate_tests {
                 kucoin_pro: false,
                 kucoin_pro_sequence: 0,
                 bids, asks, updated_ms: 10_000, received_ms: 10_000,
+                ..Default::default()
             });
         }
         for (a, b, short_a) in [("low", "high", false), ("high", "low", true)] {
@@ -2730,6 +2765,7 @@ mod l2_gate_tests {
                 kucoin_pro: false,
                 kucoin_pro_sequence: 0,
                 bids, asks, updated_ms: 10_000, received_ms: 10_000,
+                ..Default::default()
             });
         }
         let books = entry_books(&ctx, "sell", "buy", true, 1.0, 10_000).unwrap();
@@ -2754,6 +2790,7 @@ mod l2_gate_tests {
                 asks: vec![(101.2, 2.0)],
                 updated_ms: now,
                 received_ms: now,
+                ..Default::default()
             },
         );
         ctx.l2_books.insert(
@@ -2765,6 +2802,7 @@ mod l2_gate_tests {
                 asks: vec![(100.0, 2.0)],
                 updated_ms: now,
                 received_ms: now,
+                ..Default::default()
             },
         );
         let books = entry_books(
@@ -2787,6 +2825,7 @@ mod l2_gate_tests {
                 asks: vec![(101.02, 2.0)],
                 updated_ms: now,
                 received_ms: now,
+                ..Default::default()
             },
         );
         ctx.l2_books.insert(
@@ -2798,6 +2837,7 @@ mod l2_gate_tests {
                 asks: vec![(100.0, 2.0)],
                 updated_ms: now,
                 received_ms: now,
+                ..Default::default()
             },
         );
         let books = entry_books(

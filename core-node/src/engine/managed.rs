@@ -702,12 +702,12 @@ fn kucoin_depth_needs_prewarm(ctx: &EngineContext, key: &str, now: i64) -> bool 
     // REST is useful while waiting for the first Pro update, but it cannot
     // authorize entry. Do not race a usable Pro snapshot with a depth20 GET.
     if book.kucoin_pro
-        && super::utils::local_timestamp_is_fresh(now, book.updated_ms, 750)
+        && super::utils::local_timestamp_is_fresh(now, book.oldest_source_ms(), 750)
         && super::utils::local_timestamp_is_fresh(now, book.received_ms, 750)
     {
         return false;
     }
-    execution_depth_needs_prewarm(Some(book.updated_ms), now)
+    execution_depth_needs_prewarm(Some(book.oldest_source_ms()), now)
 }
 
 // Fixed labels only. Never expose a network error or URL as a metric key.
@@ -772,7 +772,7 @@ pub fn prewarm_binance_execution_book(
 ) -> bool {
     let key = format!("binance:{pair}");
     let now = now_ms();
-    let updated_ms = ctx.l2_books.get(&key).map(|book| book.updated_ms);
+    let updated_ms = ctx.l2_books.get(&key).map(|book| book.oldest_source_ms());
     if !execution_depth_needs_prewarm(updated_ms, now) {
         return false;
     }
@@ -813,7 +813,7 @@ pub fn prewarm_binance_execution_book(
     tokio::spawn(async move {
         // WS may have caught up after scheduling. Drop the book guard
         // before any network operation or concurrent publication.
-        let updated_ms = ctx.l2_books.get(&key).map(|book| book.updated_ms);
+        let updated_ms = ctx.l2_books.get(&key).map(|book| book.oldest_source_ms());
         if !reservation.start_if_needed(execution_depth_needs_prewarm(updated_ms, now_ms())) {
             inflight.remove(&pair);
             *ctx.scanner_status.entry("binance_depth_skipped_fresh_total".into()).or_insert(0) += 1;
@@ -969,7 +969,7 @@ pub fn prewarm_kucoin_execution_book(
                 );
                 ctx.scanner_status.insert(
                     "kucoin_depth_prewarm_last_book_age_ms".to_string(),
-                    now_ms().saturating_sub(book.updated_ms).max(0) as u64,
+                    now_ms().saturating_sub(book.oldest_source_ms()).max(0) as u64,
                 );
                 let confirmed = kucoin_depth_grid_matches(&ctx, &key, multiplier, now_ms());
                 let published = confirmed && crate::collector::kucoin::publish_depth_book(
@@ -3195,6 +3195,7 @@ mod transport_tests {
             bids: vec![(1.0, 100.0)],
             asks: vec![(1.1, 100.0)],
             updated_ms: 9_250, received_ms: 9_300,
+            ..Default::default()
         });
         assert!(!kucoin_depth_needs_prewarm(&ctx, k, 10_000));
         assert!(kucoin_depth_needs_prewarm(&ctx, k, 10_001));
@@ -3634,6 +3635,7 @@ mod transport_tests {
         let sample = crate::state::L2Snapshot {
             updated_ms: 900, received_ms: 900, kucoin_pro: false, kucoin_pro_sequence: 0,
             bids: vec![(99.0, 10.0)], asks: vec![(100.0, 10.0)],
+            ..Default::default()
         };
         ctx.l2_books.insert("a".into(), sample.clone());
         let quote = || crate::engine::scanner::exit_quotes(&ctx, "a", "b", true, 10.0, 10.0, 1_000);

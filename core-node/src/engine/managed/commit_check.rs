@@ -234,6 +234,7 @@ mod tests {
             asks: vec![(ask, 10.0)],
             updated_ms: 10_000,
             received_ms: 10_000,
+            ..Default::default()
         };
         ctx.l2_books.insert("high:TEST".into(), book(101.3, 101.31));
         ctx.l2_books.insert("low:TEST".into(), book(99.99, 100.0));
