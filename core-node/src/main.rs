@@ -61,9 +61,11 @@ fn retain_ranked_public_route(
     if slot >= PUBLIC_L2_WARM_PAIR_LIMIT {
         return false;
     }
+    // Stagger expiry across the initial cohort.
+    let expires_ms = now.saturating_add(PUBLIC_L2_WARM_RETENTION_MS + slot as i64 * 5_000);
     if priority.is_width_watch() {
         let early = priority == WarmPriority::EarlyWidthWatch;
-        tracing::info!("[depth] Public width watch pair={} direction={} spread_pct={:.5} early={early}",
+        tracing::info!("[depth] Public width watch pair={} direction={} spread_pct={:.5} early={early} expires_ms={expires_ms}",
             row.pair, row.direction, row.spread);
         *ctx.scanner_status.entry("public_l2_width_nominations_total".into()).or_insert(0) += 1;
         if early {
@@ -84,8 +86,7 @@ fn retain_ranked_public_route(
                 _ => "public_warm",
             },
             nominated_ms: now,
-            // Stagger expiry across the initial cohort.
-            expires_ms: now + PUBLIC_L2_WARM_RETENTION_MS + slot as i64 * 5_000,
+            expires_ms,
         },
     );
     true
@@ -1157,6 +1158,48 @@ fn filter_entry_routes(
     (quarantine, cooldown)
 }
 
+/// A wide nomination can spend most of its lease awaiting a usable quote.
+/// Remember the first verified narrow quote even if the original deadline
+/// is later. Repeated quotes cannot turn this into a sliding lease.
+fn handoff_width_watch(
+    lease: &mut state::DiagnosticL2Nomination,
+    ranked: &[WarmRoute<'_>],
+    spare_capacity: bool,
+    now: i64,
+) -> bool {
+    if !matches!(lease.capture_reason, EARLY_WIDTH_WATCH_REASON | WIDTH_WATCH_REASON)
+        || stable_warm_route(&lease.row)
+        || now < lease.nominated_ms
+        || now >= lease.expires_ms
+    {
+        return false;
+    }
+    // Restrict the handoff to normally ranked EMA quotes. WidthWatch
+    // deliberately emits an unverified observation even for a stable pair.
+    let Some(&(row, _, _)) = ranked.iter().find(|(row, _, priority)| {
+        *priority == WarmPriority::Ordinary
+            && row.pair == lease.row.pair
+            && row.exchange_a == lease.row.exchange_a
+            && row.exchange_b == lease.row.exchange_b
+            && row.direction == lease.row.direction
+            && stable_warm_route(row)
+    }) else {
+        return false;
+    };
+    // Keep the original width allowance and cohort replacement clock.
+    lease.row = row.clone();
+    let until = now.saturating_add(PUBLIC_L2_WARM_RETENTION_MS);
+    if !spare_capacity || until <= lease.expires_ms {
+        return false;
+    }
+    tracing::info!(
+        "[depth] Public width narrowed pair={} direction={} spread_pct={:.5} old_expires_ms={} expires_ms={until}",
+        row.pair, row.direction, row.spread, lease.expires_ms,
+    );
+    lease.expires_ms = until;
+    true
+}
+
 /// Only public leases compete here. Owned, preflight and diagnostic routes
 /// already in `wanted` keep both books without consuming a second slot.
 fn refresh_public_warm_routes(
@@ -1176,7 +1219,10 @@ fn refresh_public_warm_routes(
     };
     // A short trip into preflight must not surrender the original lease.
     // Covered routes already have both subscriptions in the mandatory set.
+    let slots = public_warm_slots(ctx, wanted, now);
+    let spare_capacity = slots == PUBLIC_L2_WARM_PAIR_LIMIT && leases.len() < slots;
     let mut overlap = 0;
+    let mut handoffs = 0;
     leases.retain(|_, lease| {
         let keep = lease.expires_ms > now && pair_block(ctx, deadlines, &lease.row.pair, now).is_none()
             && profiles.iter().any(|p| {
@@ -1186,10 +1232,14 @@ fn refresh_public_warm_routes(
             });
         if keep && covered(&lease.row) {
             overlap += 1;
+        } else if keep && handoff_width_watch(lease, ranked, spare_capacity, now) {
+            handoffs += 1;
         }
         keep
     });
-    let slots = public_warm_slots(ctx, wanted, now);
+    if handoffs > 0 {
+        *ctx.scanner_status.entry("public_l2_width_extensions_total".into()).or_insert(0) += handoffs;
+    }
     let mut limit = (slots + overlap).min(PUBLIC_L2_WARM_PAIR_LIMIT);
     // Bound actual nominations, including leases retained through a transient
     // absence. Check before eviction so a rejected watch cannot empty a slot.
@@ -4289,6 +4339,102 @@ mod diagnostic_l2_tests {
         assert_eq!(*ctx.scanner_status.get("public_l2_early_width_nominations_total").unwrap(), 1);
         assert_eq!(*ctx.scanner_status.get("public_l2_width_nominations_total").unwrap(), 2);
         assert_eq!(*ctx.scanner_status.get("public_l2_reserve_fills_total").unwrap(), 1);
+    }
+
+    #[test]
+    fn width_handoff_is_one_shot_and_requires_a_live_matching_ema_quote() {
+        use WarmPriority::*;
+        let current = public_spread_burst();
+        let wide = shared::SpreadRow {
+            structural_verified: false, has_structural_spread: false, ..current.clone()
+        };
+        let reverse = shared::SpreadRow { direction: "binance>kucoin".into(), ..current.clone() };
+        let other = shared::SpreadRow { exchange_a: "gate".into(), ..current.clone() };
+        for reason in [EARLY_WIDTH_WATCH_REASON, WIDTH_WATCH_REASON] {
+            let original = state::DiagnosticL2Nomination {
+                row: wide.clone(), capture_reason: reason, nominated_ms: 1_000, expires_ms: 131_000,
+            };
+            let mut lease = original.clone();
+            for (row, priority) in [
+                (&wide, Ordinary), (&current, EarlyWidthWatch), (&current, WidthWatch),
+                (&current, Crossed), (&current, ExpiringCrossing), (&current, TickCost),
+                (&current, Funding), (&other, Ordinary), (&reverse, Ordinary),
+            ] {
+                assert!(!handoff_width_watch(&mut lease, &[(row, 0.1, priority)], true, 109_000));
+                assert!(!stable_warm_route(&lease.row));
+                assert_eq!(lease.expires_ms, 131_000);
+            }
+            let rows = [(&current, 0.1, Ordinary)];
+            for now in [999, 131_000] {
+                assert!(!handoff_width_watch(&mut lease, &rows, true, now));
+            }
+            assert!(handoff_width_watch(&mut lease, &rows, true, 109_000));
+            assert!(!handoff_width_watch(&mut lease, &rows, true, 168_999));
+            assert_eq!(lease.expires_ms, 169_000);
+            assert_eq!(lease.nominated_ms, 1_000);
+            assert_eq!(lease.capture_reason, reason);
+            // A first quote with a long remaining lease or no spare slot
+            // cannot be saved up and used to renew on a later scan.
+            for (spare, first) in [(true, 20_000), (false, 109_000)] {
+                let mut held = original.clone();
+                assert!(!handoff_width_watch(&mut held, &rows, spare, first));
+                assert!(!handoff_width_watch(&mut held, &rows, true, 130_999));
+                assert_eq!(held.expires_ms, 131_000);
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_return_spans_the_old_expiry_without_using_the_reserve_or_a_new_width_slot() {
+        use WarmPriority::*;
+        let ctx = state::EngineContext::default();
+        let current = public_spread_burst();
+        let wide = shared::SpreadRow {
+            structural_verified: false, has_structural_spread: false, ..current.clone()
+        };
+        let second = shared::SpreadRow { pair: "OTHERUSDT".into(), ..wide.clone() };
+        let lead = shared::SpreadRow { pair: "LEADUSDT".into(), ..current.clone() };
+        let key = "kucoin:binance:SPIKEUSDT";
+        assert!(retain_ranked_public_route(&ctx, &wide, EarlyWidthWatch, 1_000));
+        let select = |now, rows: &[WarmRoute<'_>], mandatory, extra| {
+            let mut wanted: std::collections::HashSet<_> = (0..extra)
+                .map(|n| format!("binance:OWNED{n}")).collect();
+            if mandatory {
+                wanted.extend(["binance:SPIKEUSDT".to_owned(), "kucoin:SPIKEUSDT".to_owned()]);
+            }
+            refresh_public_warm_routes(
+                &ctx, &LossDeadlines::new(), &mut wanted, &[profile()], &[], rows, &[&lead], now,
+            );
+            wanted
+        };
+        let narrow = [(&current, -0.3, Ordinary)];
+        select(45_000, &narrow, true, 0);
+        assert_eq!(ctx.public_l2_warm_rows.get(key).unwrap().expires_ms, 61_000);
+        select(49_000, &narrow, false, 0);
+        assert_eq!(ctx.public_l2_warm_rows.get(key).unwrap().expires_ms, 109_000);
+        let watch = [(&second, 0.1, EarlyWidthWatch)];
+        let gap = select(66_000, &watch, false, 0);
+        assert!(both_books_requested(&gap, &current));
+        assert!(!both_books_requested(&gap, &second));
+        for i in 0..14 {
+            let r = shared::SpreadRow { pair: format!("F{i}USDT"), ..wide.clone() };
+            assert!(retain_public_warm_route(&ctx, &r, 66_001));
+        }
+        let filled = select(66_002, &[(&lead, -0.2, Ordinary)], false, 0);
+        assert_eq!(filled.len(), 32);
+        assert!(both_books_requested(&filled, &lead) && both_books_requested(&filled, &current));
+        assert_eq!(*ctx.scanner_status.get("public_l2_width_extensions_total").unwrap(), 1);
+        assert_eq!(*ctx.scanner_status.get("public_l2_reserve_fills_total").unwrap(), 1);
+        assert!(!both_books_requested(&select(109_000, &[], false, 0), &current));
+
+        // Reduced capacity leaves the original expiry in force and
+        // mandatory demand can always evict the public subscription.
+        ctx.public_l2_warm_rows.clear();
+        assert!(retain_ranked_public_route(&ctx, &wide, EarlyWidthWatch, 110_000));
+        select(150_000, &narrow, false, 37);
+        assert_eq!(ctx.public_l2_warm_rows.get(key).unwrap().expires_ms, 170_000);
+        assert_eq!(select(150_001, &[], false, 38).len(), 38);
+        assert!(ctx.public_l2_warm_rows.is_empty());
     }
 
     #[test]
