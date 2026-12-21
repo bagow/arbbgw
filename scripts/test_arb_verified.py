@@ -142,6 +142,38 @@ class VerifiedTest(unittest.TestCase):
         self.assertEqual(report["trades"][0].pop("entry_check"), check)
         self.assertEqual(report, baseline)
 
+    def test_entry_check_exit_depth_preserves_leg_order_and_redacts_extra_fields(self):
+        self.add_trade(price=101)
+        baseline = self.report()
+        check = self.add_entry_check()
+        a = dict(best_price=99.9, best_qty=.125, worst_price=99.8, after_best_price=99.7)
+        b = dict(best_price=102, best_qty=3, worst_price=102, after_best_price=None)
+        for depth in ([a, b], [None, b], [a, None], [None, None]):
+            with self.subTest(depth=depth):
+                supplied = [None if leg is None else dict(leg, note="PRIVATE") for leg in depth]
+                detail = json.dumps(dict(check, exit_depth=supplied))
+                self.db.execute("UPDATE execution_events SET detail=?", (detail,))
+                report = self.report()
+                self.assertEqual(report["trades"][0].pop("entry_check"), dict(check, exit_depth=depth))
+                self.assertEqual(report, baseline)
+
+    def test_invalid_exit_depth_preserves_entry_check_and_accounting(self):
+        self.add_trade()
+        check = self.add_entry_check()
+        baseline = self.report()
+        leg = dict(best_price=102, best_qty=3, worst_price=102, after_best_price=None)
+        invalid = [None, {}, "PRIVATE", [], [leg], [leg, None, None], [leg, False], [[], leg]]
+        for key in leg:
+            invalid.append([leg, {k: v for k, v in leg.items() if k != key}])
+            for value in (0, -1, True, "PRIVATE", float("inf"), float("nan"), 10**500, None):
+                if key != "after_best_price" or value is not None:
+                    invalid.append([dict(leg, **{key: value}), leg])
+        for depth in invalid:
+            with self.subTest(depth=depth):
+                detail = json.dumps(dict(check, exit_depth=depth))
+                self.db.execute("UPDATE execution_events SET detail=?", (detail,))
+                self.assertEqual(self.report(), baseline)
+
     def test_entry_check_rejects_ambiguous_or_unverified_events(self):
         self.add_trade()
         self.add_trade(2051)
@@ -194,6 +226,7 @@ class VerifiedTest(unittest.TestCase):
             (1100, dict(check, ioc=dict(check["ioc"], worst_stop_pct="PRIVATE_VALUE"))),
             (1100, dict(check, vwap=dict(check["vwap"], worst_stop_pct=False))),
             (1100, None), (1100, "broken"), (1100, '{"quote_ms":1100,' + json.dumps(check)[1:]),
+            (1100, '{"exit_depth":[null,null],"exit_depth":[null,null],' + json.dumps(check)[1:]),
         ]:
             with self.subTest(when=when, body=body):
                 detail = json.dumps(body) if isinstance(body, dict) else body

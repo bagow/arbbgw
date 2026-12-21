@@ -466,6 +466,50 @@ class ResultsTests(unittest.TestCase):
             check[mode].update(net_pct=None, worst_pct=None, worst_stop_pct=None, credit_pct=None)
         self.assertIn("0.12500 | — | — | — | — |", results.render(self.state, now))
 
+    def test_entry_exit_depth_uses_the_short_leg_and_only_the_increment_over_worst(self):
+        now = self.state["as_of_ms"]
+        value = dict(spread_pct=.5, budget_pct=.125, net_pct=-.25, worst_pct=-.27, credit_pct=None)
+        check = dict(quote_ms=now-1000, updated_ms=[now-1150, now-1040], vwap=value, ioc=value)
+        row = dict(id=14, pair="TESTUSDT", entry_time=now-1200, exit_time=now, status="CLOSED",
+                   close_reason="HARD_STOP", verified=True, balanced=True, net_usdt=-.017, gross_pnl=-.005,
+                   commission_cost=.012, funding_cost=0, exchange_a="kucoin", exchange_b="binance",
+                   short_leg="A", entry_check=check)
+        reverse = dict(row, id=15, short_leg="B", entry_check=dict(check))
+        self.state["ledger"].update(trades=[row, reverse, dict(row, id=16, verified=False)],
+                                    verified_count=2, unresolved_count=1, losses=2, net_usdt=-.034)
+        old_report = results.render(self.state, now)
+        self.assertNotIn("Выход без лучшего уровня", old_report)
+        check["exit_depth"] = None
+        self.assertEqual(results.render(self.state, now), old_report)
+        buy = dict(best_price=99, best_qty=3.25, worst_price=100, after_best_price=100.25)
+        sell = dict(best_price=201, best_qty=2, worst_price=200, after_best_price=199.9)
+        check["exit_depth"] = [buy, sell]
+        reverse["entry_check"]["exit_depth"] = [dict(sell, after_best_price=200), buy]
+        report = results.render(self.state, now)
+        self.assertEqual(report.count("### Выход без лучшего уровня"), 1)
+        self.assertIn("не означает исполнения", report)
+        self.assertIn("без повторного учёта комиссий", report)
+        self.assertIn("| 14 | kucoin | покупка | 99 | 3.25 | 100 | 100.25 | 25.00 |", report)
+        self.assertIn("| 14 | binance | продажа | 201 | 2 | 200 | 199.9 | 5.00 |", report)
+        self.assertIn("| 15 | kucoin | продажа | 201 | 2 | 200 | 200 | 0.00 |", report)
+        self.assertIn("| 15 | binance | покупка | 99 | 3.25 | 100 | 100.25 | 25.00 |", report)
+        self.assertNotIn("| 16 | kucoin |", report)
+        self.assertIn("**-0.03400000 USDT**", report)
+
+    def test_entry_exit_depth_distinguishes_missing_books_and_missing_size_after_removal(self):
+        book = dict(best_price=.00025, best_qty=4200, worst_price=.00024, after_best_price=None)
+        row = dict(id=14, exchange_a="binance", exchange_b="kucoin", short_leg="B",
+                   entry_check=dict(exit_depth=[book, None]))
+        lines = results.entry_exit_depth([row])
+        self.assertIn("| 14 | binance | продажа | 0.00025 | 4200 | 0.00024 | — | — |", lines)
+        self.assertIn("| 14 | kucoin | покупка | — | — | — | — | — |", lines)
+        self.assertEqual(results.entry_exit_depth([dict(row, short_leg=None)]), [])
+        self.assertEqual(results.entry_exit_depth([dict(row, entry_check=dict(exit_depth=[book]))]), [])
+        for bad in [{}, dict(book, worst_price=0), dict(book, after_best_price=.00025),
+                    dict(book, best_qty=float("nan"))]:
+            row["entry_check"]["exit_depth"] = [bad, book]  # The second book is on the wrong side.
+            self.assertEqual(results.entry_exit_depth([row]), [])
+
     def test_failed_notification_retries_and_blocks_completion(self):
         self.state["ledger"].update(wins=2, verified_count=2, first_win_id=14, net_usdt=0.01)
         self.state["goal_met"] = True

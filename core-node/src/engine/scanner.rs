@@ -511,7 +511,7 @@ fn observation_is_current(started: i64, observed: i64, oldest: i64) -> bool {
 }
 
 fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
-    mut read: impl FnMut(&str) -> Option<B>,
+    read: impl FnMut(&str) -> Option<B>,
     key_a: &str,
     key_b: &str,
     is_a_higher: bool,
@@ -519,6 +519,22 @@ fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
     now: i64,
     reserve_usd: Option<f64>,
 ) -> Option<(EntryBooks, i64, i64, i64)> {
+    priced_pair_from(
+        read, [key_a, key_b], is_a_higher, quantity, now, reserve_usd, |_, _, _, _| (),
+    ).map(|(prices, _)| prices)
+}
+
+// Only the commit path needs the extra depth calculation. Inspect the same
+// guarded book as the unwind quote and discard both results on a retry.
+pub(super) fn priced_pair_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>, D>(
+    mut read: impl FnMut(&str) -> Option<B>,
+    [key_a, key_b]: [&str; 2],
+    is_a_higher: bool,
+    quantity: f64,
+    now: i64,
+    reserve_usd: Option<f64>,
+    inspect_exit: impl Fn(&[(f64, f64)], bool, f64, Option<super::book::DepthQuote>) -> D,
+) -> Option<((EntryBooks, i64, i64, i64), [D; 2])> {
     let generation = |book: &crate::state::L2Snapshot| {
         (book.updated_ms, book.received_ms, book.kucoin_pro, book.kucoin_pro_sequence, book.oldest_source_ms())
     };
@@ -542,11 +558,14 @@ fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
             }
         }
         let top = (book.bids.first()?.0, book.asks.first()?.0);
-        Some((entry, quote(!buy), generation(&book), top))
+        let exit = quote(!buy);
+        let levels = if buy { &book.bids } else { &book.asks };
+        let depth = inspect_exit(levels, !buy, quantity, exit);
+        Some((entry, exit, generation(&book), top, depth))
     };
     for _ in 0..2 {
-        let (entry_a, exit_a, first, top_a) = leg(key_a, !is_a_higher, read(key_a)?)?;
-        let (entry_b, exit_b, second, top_b) = leg(key_b, is_a_higher, read(key_b)?)?;
+        let (entry_a, exit_a, first, top_a, depth_a) = leg(key_a, !is_a_higher, read(key_a)?)?;
+        let (entry_b, exit_b, second, top_b, depth_b) = leg(key_b, is_a_higher, read(key_b)?)?;
         // A must still be the generation that existed when B was priced.
         // A change discards both valuations, including their timestamps.
         if read(key_a).map(|book| generation(&book))? != first {
@@ -557,13 +576,15 @@ fn priced_books_from<B: std::ops::Deref<Target = crate::state::L2Snapshot>>(
         let (_, time_a, _, _, update_a) = first;
         let (_, time_b, _, _, update_b) = second;
         let (sell, buy) = if is_a_higher { (update_a, update_b) } else { (update_b, update_a) };
-        return (time_a.abs_diff(time_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64).then_some((
+        let prices = (
             EntryBooks {
                 entry_a, entry_b, exit_a, exit_b, is_a_higher, quantity,
                 close_cross_cost_pct: super::scanner_common::close_cross_cost_pct(top_a, top_b),
             },
             sell, buy, update_a.min(update_b).min(time_a).min(time_b),
-        ));
+        );
+        return (time_a.abs_diff(time_b) <= MAX_EXECUTION_BOOK_SKEW_MS as u64)
+            .then_some((prices, [depth_a, depth_b]));
     }
     None
 }
@@ -2598,8 +2619,12 @@ mod l2_gate_tests {
             }
             books.get(key)
         };
-        let (quotes, sell, buy, oldest) =
-            priced_books_from(read, a, b, true, 1.0, 10_000, Some(30.0)).unwrap();
+        let ((quotes, sell, buy, oldest), exits) = priced_pair_from(
+            read, [a, b], true, 1.0, 10_000, Some(30.0), super::super::book::exit_depth,
+        ).unwrap();
+        let levels = serde_json::to_value(exits).unwrap();
+        assert_eq!(levels[0]["best_price"], 100.0);
+        assert_eq!(levels[1]["best_price"], 101.0);
         assert_eq!(oldest, 9_901);
         assert_eq!(reads_b, 2);
         assert_eq!((sell, buy), (9_901, 9_903));

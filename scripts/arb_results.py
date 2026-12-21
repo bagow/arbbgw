@@ -278,6 +278,50 @@ def execution_spreads(trade):
     return matches[0] if len(matches) == 1 else None
 
 
+def entry_exit_depth(checked):
+    rows = []
+    for t in checked:
+        depth = t["entry_check"].get("exit_depth")
+        short = t.get("short_leg")
+        if not isinstance(depth, list) or len(depth) != 2 or short not in ("A", "B"):
+            continue
+        for leg, book in zip("AB", depth):
+            venue = t.get("exchange_" + leg.lower())
+            if not isinstance(venue, str) or not re.fullmatch(r"[a-z0-9]{1,16}", venue):
+                continue
+            buy = leg == short
+            action = "покупка" if buy else "продажа"
+            prefix = f"| {t['id']} | {venue} | {action} |"
+            if book is None:
+                rows.append(prefix + " — | — | — | — | — |")
+                continue
+            if not isinstance(book, dict) or "after_best_price" not in book:
+                continue
+            best, qty = book.get("best_price"), book.get("best_qty")
+            worst, after = book.get("worst_price"), book["after_best_price"]
+            values = (best, qty, worst) if after is None else (best, qty, worst, after)
+            if not all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in values):
+                continue
+            if (buy and best > worst) or (not buy and best < worst):
+                continue
+            effect = "— | —"
+            if after is not None:
+                delta = after - worst if buy else worst - after
+                if delta < 0:
+                    continue
+                effect = f"{after:.10g} | {delta / worst * 10_000:.2f}"
+            rows.append(f"{prefix} {best:.10g} | {qty:.10g} | {worst:.10g} | {effect} |")
+    if not rows:
+        return []
+    return ["", "### Выход без лучшего уровня стакана", "",
+            "Расчёт по стаканам перед входом не означает исполнения. "
+            "Сравниваем худшие цены на весь объём до и после снятия лучшего уровня. "
+            "Ухудшение считаем от исходной худшей цены каждой биржи без повторного учёта комиссий. "
+            "Прочерк означает, что цену на весь объём оценить не удалось.", "",
+            "| № | Биржа | Выход | Лучшая цена | Монет по ней | Худшая цена | Без лучшего уровня | Ухудшение, б. п. |",
+            "|---|---|---|---:|---:|---:|---:|---:|", *rows]
+
+
 def exit_book_rejections(trades):
     by_venue = {
         "missing": "нет стакана",
@@ -399,6 +443,7 @@ def render(s, now, offline=False):
                                  f"{fmt(values['budget_pct'], 5)} | {fmt(values['net_pct'], 5)} | "
                                  f"{fmt(values['worst_pct'], 5)} | {fmt(values.get('worst_stop_pct'), 5)} | "
                                  f"{fmt(values['credit_pct'], 5)} |")
+            lines += entry_exit_depth(checked)
         with_marks = [t for t in live["trades"] if t.get("exit_signal", {}).get("exit_marks")]
         if with_marks:
             lines += ["", "### Возможные выходы во время удержания", "",

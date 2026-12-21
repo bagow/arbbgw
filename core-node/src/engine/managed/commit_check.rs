@@ -4,7 +4,7 @@ use super::{
     check_entry_tickers, entry_budget, entry_prepared, entry_spread_is_widening,
     order_ws_ready, EntrySizeRules, EntryTickerError,
 };
-use crate::engine::{funding_guard, scanner, scanner_common, utils};
+use crate::engine::{book, funding_guard, scanner, scanner_common, utils};
 use crate::state::{EngineContext, PriceMap};
 use shared::{TradeSignal, TradingSettings};
 use std::sync::atomic::Ordering;
@@ -107,6 +107,7 @@ struct EntryCheck {
     quote_ms: i64,
     updated_ms: [i64; 2],
     fee_rates: [f64; 2],
+    exit_depth: [Option<book::ExitDepth>; 2],
     structural_reserve_pct: f64,
     vwap: Valuation,
     ioc: Valuation,
@@ -146,14 +147,17 @@ fn check_books(
 ) -> Result<EntryCheck, &'static str> {
     let reserve =
         scanner_common::required_depth_usd(profile.trade_volume, profile.min_depth_percent);
-    let (books, sell_ms, buy_ms) = scanner::priced_books(
-        ctx,
-        &utils::exchange_pair_key(&s.exchange_a, &s.pair),
-        &utils::exchange_pair_key(&s.exchange_b, &s.pair),
+    let ((books, sell_ms, buy_ms, _), exit_depth) = scanner::priced_pair_from(
+        |key| ctx.l2_books.get(key),
+        [
+            &utils::exchange_pair_key(&s.exchange_a, &s.pair),
+            &utils::exchange_pair_key(&s.exchange_b, &s.pair),
+        ],
         s.is_a_higher,
         s.target_qty_a,
         now,
         reserve,
+        book::exit_depth,
     )
     .ok_or("rejected_commit_depth")?;
     // A compatible average can hide an unreachable final level on one side.
@@ -217,6 +221,7 @@ fn check_books(
         quote_ms: now,
         updated_ms: if s.is_a_higher { [sell_ms, buy_ms] } else { [buy_ms, sell_ms] },
         fee_rates: [fa, fb],
+        exit_depth,
         structural_reserve_pct,
         vwap: value(vwap, profile.slippage_percent)?,
         ioc: value(limits, 0.0)?,
@@ -411,6 +416,33 @@ mod tests {
             signal.funding_capture.then_some((0.005, 0.0)),
             10_100,
         ).map(|_| ())
+    }
+
+    #[test]
+    fn exit_depth_uses_the_commit_books_in_venue_order_and_never_gates_entry() {
+        for short_a in [true, false] {
+            let (ctx, s, profile) = fixture(short_a);
+            let inspect = || check_books(
+                &ctx, &s, &profile, SIZE_RULES, (0.0005, 0.0006), s.spread, None, 10_100,
+            ).unwrap();
+            let initial = inspect();
+            ctx.l2_books.get_mut("high:TEST").unwrap().asks =
+                vec![(101.31, 2.0), (101.40, 0.5), (102.0, 0.5)];
+            ctx.l2_books.get_mut("low:TEST").unwrap().bids = vec![(99.99, 3.0)];
+            let current = inspect();
+            assert_eq!(current.vwap, initial.vwap);
+            assert_eq!(current.ioc, initial.ioc);
+            let data = serde_json::to_value(&current).unwrap();
+            let high = usize::from(!short_a);
+            assert_eq!(data["exit_depth"][high], serde_json::json!({
+                "best_price": 101.31, "best_qty": 2.0,
+                "worst_price": 101.31, "after_best_price": 102.0,
+            }));
+            assert_eq!(data["exit_depth"][1 - high], serde_json::json!({
+                "best_price": 99.99, "best_qty": 3.0,
+                "worst_price": 99.99, "after_best_price": null,
+            }));
+        }
     }
 
     #[test]

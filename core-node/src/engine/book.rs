@@ -51,6 +51,56 @@ pub fn quote(
     None
 }
 
+/// One exit side of a final entry snapshot. Prices refer to the full target
+/// quantity before any fill. Removing the best price is a sensitivity test.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub(super) struct ExitDepth {
+    best_price: f64,
+    best_qty: f64,
+    worst_price: f64,
+    after_best_price: Option<f64>,
+}
+
+pub(super) fn exit_depth(
+    levels: &[(f64, f64)],
+    buy: bool,
+    quantity: f64,
+    priced: Option<DepthQuote>,
+) -> Option<ExitDepth> {
+    let worst_price = priced?.worst_price;
+    let best_price = levels.first()?.0;
+    let mut best_qty = 0.0;
+    let mut rest = levels;
+    // Some inputs can split a single price into multiple adjacent rows.
+    while let Some((&(price, size), tail)) = rest.split_first() {
+        if price != best_price {
+            if !valid_level(price, size, Some(best_price), buy) {
+                return None;
+            }
+            break;
+        }
+        if !valid_level(price, size, None, buy) {
+            return None;
+        }
+        best_qty += size;
+        rest = tail;
+    }
+    if !best_qty.is_finite() || best_qty <= 0.0 {
+        return None;
+    }
+    let after = if buy {
+        quote(&[], rest, true, quantity)
+    } else {
+        quote(rest, &[], false, quantity)
+    };
+    Some(ExitDepth {
+        best_price,
+        best_qty,
+        worst_price,
+        after_best_price: after.map(|q| q.worst_price),
+    })
+}
+
 /// Check the cumulative opening side against both reserve floors. Lower bids
 /// can dilute the cash value, while expensive asks can hide a shortage of coins.
 pub(super) fn covers_reserve(levels: &[(f64, f64)], buy: bool, entry_vwap: f64, usd: f64) -> bool {
@@ -84,6 +134,36 @@ pub(super) fn covers_reserve(levels: &[(f64, f64)], buy: bool, entry_vwap: f64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_depth_removes_the_entire_best_price_and_reprices_the_full_size() {
+        for buy in [false, true] {
+            let step = if buy { 1.0 } else { -1.0 };
+            let levels = [(100.0, 3.0), (100.0, 5.0), (100.0 + step, 6.0), (100.0 + 2.0 * step, 4.0)];
+            let measure = |side: &[(f64, f64)]| {
+                let priced = quote(side, side, buy, 10.0);
+                exit_depth(side, buy, 10.0, priced)
+            };
+            let full = measure(&levels).unwrap();
+            assert_eq!(full.best_price, 100.0);
+            assert_eq!(full.best_qty, 8.0);
+            assert_eq!(full.worst_price, 100.0 + step);
+            assert_eq!(full.after_best_price, Some(100.0 + 2.0 * step));
+            assert_eq!(measure(&levels[..3]).unwrap().after_best_price, None);
+            assert_eq!(measure(&levels[..2]), None);
+        }
+    }
+
+    #[test]
+    fn exit_depth_does_not_infer_a_price_from_invalid_remaining_levels() {
+        let bids = [(100.0, 10.0), (101.0, 10.0)];
+        let priced = quote(&bids, &[], false, 10.0);
+        assert!(priced.is_some());
+        assert_eq!(exit_depth(&bids, false, 10.0, priced), None);
+        let split = [(100.0, 10.0), (100.0, f64::NAN)];
+        assert_eq!(exit_depth(&split, false, 10.0, priced), None);
+    }
+
     #[test]
     fn ioc_limit_covers_the_last_level_in_both_directions() {
         let asks = [(100.0, 1.0), (102.0, 1.0)];

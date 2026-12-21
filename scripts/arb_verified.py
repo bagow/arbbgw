@@ -285,6 +285,20 @@ def summary(db, after_id, profile_id):
                 raise ValueError
             return obj
 
+        def exit_leg(leg):
+            if leg is None:
+                return None
+            if not isinstance(leg, dict):
+                raise ValueError
+            clean_leg = {}
+            for key in ("best_price", "best_qty", "worst_price", "after_best_price"):
+                value = leg[key]
+                if key != "after_best_price" or value is not None:
+                    if number(value) <= 0:
+                        raise ValueError
+                clean_leg[key] = value
+            return clean_leg
+
         def pair(values):
             if not isinstance(values, list) or len(values) != 2:
                 raise ValueError
@@ -342,6 +356,11 @@ def summary(db, after_id, profile_id):
                     return
                 clean[name] = view
             item["entry_check"] = clean
+            # Publish depth only as a complete A/B pair. A bad diagnostic
+            # cannot discard the already validated entry prices and fees.
+            depth = values.get("exit_depth")
+            if isinstance(depth, list) and len(depth) == 2:
+                clean["exit_depth"] = [exit_leg(leg) for leg in depth]
         except (Incomplete, sqlite3.Error, TypeError, KeyError, ValueError, RecursionError, OverflowError):
             return
 
