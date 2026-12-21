@@ -83,14 +83,14 @@ impl PendingConfirmation {
 
 static ENTRY_CONFIRMATIONS: OnceLock<DashMap<String, PendingConfirmation>> = OnceLock::new();
 
-fn advance_entry_confirmation(
+fn track_entry_confirmation(
     previous: Option<EntryConfirmation>,
     now_ms: i64,
     spread: f64,
     sell_book_ms: i64,
     buy_book_ms: i64,
     quantity: f64,
-) -> (EntryConfirmation, bool) {
+) -> (EntryConfirmation, bool, Option<&'static str>) {
     let reset = || EntryConfirmation {
         first_seen_ms: now_ms,
         last_seen_ms: now_ms,
@@ -103,25 +103,29 @@ fn advance_entry_confirmation(
         deferred_window: None,
     };
     let Some(mut state) = previous else {
-        return (reset(), false);
+        return (reset(), false, None);
     };
     // Quantity is the exact common lot computed for both legs. A different
     // lot has its own depth, VWAP and unwind. Start its own observation even
     // when the new spread looks better. A rollback to a book newer than the
     // first sample still breaks continuity with the last priced sample.
-    if quantity != state.quantity
-        || now_ms < state.last_seen_ms
-        || now_ms.saturating_sub(state.last_seen_ms) > MAX_CONFIRMATION_GAP_MS
-        || sell_book_ms < state.last_sell_book_ms
-        || buy_book_ms < state.last_buy_book_ms
-    {
-        return (reset(), false);
+    if quantity != state.quantity {
+        return (reset(), false, Some("quantity"));
+    }
+    if now_ms < state.last_seen_ms {
+        return (reset(), false, Some("clock_rollback"));
+    }
+    if now_ms.saturating_sub(state.last_seen_ms) > MAX_CONFIRMATION_GAP_MS {
+        return (reset(), false, Some("gap"));
+    }
+    if sell_book_ms < state.last_sell_book_ms || buy_book_ms < state.last_buy_book_ms {
+        return (reset(), false, Some("book_rollback"));
     }
     let elapsed = now_ms - state.first_seen_ms;
     if elapsed >= ENTRY_CONFIRMATION_MS
         && spread > state.initial_spread + ENTRY_WIDENING_EPSILON_PCT
     {
-        return (reset(), false);
+        return (reset(), false, Some("widening"));
     }
     let both_books_advanced = sell_book_ms > state.initial_sell_book_ms
         && buy_book_ms > state.initial_buy_book_ms;
@@ -131,7 +135,59 @@ fn advance_entry_confirmation(
     (
         state,
         elapsed >= ENTRY_CONFIRMATION_MS && both_books_advanced,
+        None,
     )
+}
+
+// Only the last qualified observation belongs to the window. A gap before
+// the next scan cannot be credited as additional time at executable prices.
+fn record_interruption(
+    ctx: &EngineContext,
+    route: &str,
+    reason: &'static str,
+    state: EntryConfirmation,
+    ended_ms: i64,
+) {
+    ctx.scanner_status
+        .entry(format!("confirmation_interrupted_{reason}_total"))
+        .and_modify(|n| *n = n.saturating_add(1))
+        .or_insert(1);
+    // Keep detail logs bounded independently of L2 and signal messages.
+    if should_log_l2_pending(&format!("confirmation:{route}:{reason}"), ended_ms) {
+        tracing::info!(
+            route, reason,
+            started_ms = state.first_seen_ms,
+            last_seen_ms = state.last_seen_ms,
+            observed_ms = state.last_seen_ms.saturating_sub(state.first_seen_ms),
+            gap_ms = ended_ms.saturating_sub(state.last_seen_ms),
+            sell_advanced = state.last_sell_book_ms > state.initial_sell_book_ms,
+            buy_advanced = state.last_buy_book_ms > state.initial_buy_book_ms,
+            deferred = state.deferred_window.is_some(),
+            quantity = state.quantity,
+            "Entry confirmation interrupted"
+        );
+    }
+}
+
+fn discard_absent_confirmations(
+    confirmations: &DashMap<String, PendingConfirmation>,
+    observed: &HashSet<String>,
+    ctx: &EngineContext,
+    now: i64,
+) {
+    // A missing route may have failed any earlier filter or disappeared
+    // altogether. Do not infer the cause from a sampled archive.
+    let mut absent = Vec::new();
+    confirmations.retain(|route, pending| {
+        if observed.contains(route) {
+            return true;
+        }
+        absent.push((route.clone(), pending.state));
+        false
+    });
+    for (route, state) in absent {
+        record_interruption(ctx, &route, "route_absent", state, now);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1451,13 +1507,18 @@ pub(crate) fn generate_signals(
         if !observed_confirmation_keys.insert(route_key.clone()) {
             continue;
         }
+        let mut rule_reset = None;
         let previous = confirmations.get(&route_key).and_then(|pending| {
             let state = pending.matching(profile, ts, ema_fees);
             if state.is_none() {
                 confirmation_rule_resets += 1;
+                rule_reset = Some(pending.state);
             }
             state
         });
+        if let Some(state) = rule_reset {
+            record_interruption(e_ctx, &route_key, "rules", state, observed_ms);
+        }
         let confirmation_value = if signal.funding_capture {
             // Cross-venue basis is deliberately absent from funding-capture
             // economics. Require both books to advance for 500 ms; the final
@@ -1466,7 +1527,7 @@ pub(crate) fn generate_signals(
         } else {
             signal.spread
         };
-        let (mut next, full_window) = advance_entry_confirmation(
+        let (mut next, full_window, interruption) = track_entry_confirmation(
             previous,
             observed_ms,
             confirmation_value,
@@ -1474,6 +1535,9 @@ pub(crate) fn generate_signals(
             buy_book_ms,
             signal.target_qty_a,
         );
+        if let (Some(reason), Some(state)) = (interruption, previous) {
+            record_interruption(e_ctx, &route_key, reason, state, observed_ms);
+        }
         // Funding has a separate settlement clock. Keep its confirmation
         // and mandatory managed checks unchanged.
         let action = confirmation_action(&mut next, full_window, confirmation_value, oldest_ms, || {
@@ -1519,7 +1583,7 @@ pub(crate) fn generate_signals(
             signals_awaiting_confirmation += 1;
         }
     }
-    confirmations.retain(|key, _| observed_confirmation_keys.contains(key));
+    discard_absent_confirmations(confirmations, &observed_confirmation_keys, e_ctx, now);
     let funding_capture_signals = signals
         .iter()
         .filter(|confirmed| confirmed.signal.funding_capture)
@@ -2229,6 +2293,59 @@ mod l2_gate_tests {
             assert!(!observation_is_current(10_250, 10_252, oldest));
             assert!(!observation_is_current(10_250, 10_249, oldest));
         }
+    }
+
+    fn advance_entry_confirmation(
+        previous: Option<EntryConfirmation>, now: i64, spread: f64,
+        sell: i64, buy: i64, quantity: f64,
+    ) -> (EntryConfirmation, bool) {
+        let (state, ready, _) = track_entry_confirmation(previous, now, spread, sell, buy, quantity);
+        (state, ready)
+    }
+
+    #[test]
+    fn a_confirmation_restart_has_one_reason_and_a_fresh_clock() {
+        let (start, ready, reason) = track_entry_confirmation(None, 1_000, 2.0, 900, 950, 11.0);
+        assert!(!ready && reason.is_none());
+        let (mid, ready, reason) = track_entry_confirmation(Some(start), 1_250, 2.0, 1150, 1160, 11.0);
+        assert!(!ready && reason.is_none());
+        for (now, spread, sell, buy, qty, why) in [
+            (1_500, 2.0, 1200, 1200, 10.0, "quantity"),
+            (1_249, 2.0, 1200, 1200, 11.0, "clock_rollback"),
+            (1_501, 2.0, 1200, 1200, 11.0, "gap"),
+            (1_500, 2.0, 1149, 1200, 11.0, "book_rollback"),
+            (1_500, 2.0, 1200, 1159, 11.0, "book_rollback"),
+            (1_500, 2.1, 1200, 1200, 11.0, "widening"),
+        ] {
+            let (next, ready, reason) = track_entry_confirmation(Some(mid), now, spread, sell, buy, qty);
+            assert_eq!(reason, Some(why));
+            assert_eq!(next.first_seen_ms, now);
+            assert!(!ready);
+        }
+        let (_, ready, reason) = track_entry_confirmation(Some(mid), 1_500, 2.0, 1200, 1200, 11.0);
+        assert!(ready && reason.is_none());
+    }
+
+    #[test]
+    fn absent_routes_are_counted_once_and_retained_peers_keep_their_window() {
+        let ctx = EngineContext::default();
+        let routes = DashMap::new();
+        let keep = confirmation_key("profile", "PAIRA", "binance>kucoin", false);
+        let gone = confirmation_key("profile", "PAIRA", "kucoin>binance", true);
+        let state = advance_entry_confirmation(None, 1_000, 0.0, 916, 969, 819.0).0;
+        for key in [&keep, &gone] {
+            routes.insert(key.clone(), PendingConfirmation {
+                state, profile: TradingSettings::default(), technical: TechnicalSettings::default(),
+                ema_fees: None,
+            });
+        }
+        let seen = HashSet::from([keep.clone()]);
+        for now in [1_030, 1_050] {
+            discard_absent_confirmations(&routes, &seen, &ctx, now);
+        }
+        assert!(!routes.contains_key(&gone));
+        assert_eq!(routes.get(&keep).unwrap().state, state);
+        assert_eq!(*ctx.scanner_status.get("confirmation_interrupted_route_absent_total").unwrap(), 1);
     }
 
     #[test]

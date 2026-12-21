@@ -213,15 +213,19 @@ impl Followup {
         // change l2_wanted or issue a request to an exchange.
         let a = ctx.l2_books.get(&self.key_a)?.clone();
         let b = ctx.l2_books.get(&self.key_b)?.clone();
-        Some(serde_json::json!({
-            "recorded_ms": now,
-            "build_sha": option_env!("BUILD_SHA"),
-            "capture_reason": "outcome_followup",
-            "nomination_ms": self.started_ms,
-            "spread": {"pair": self.pair, "exchangeA": self.exchange_a, "exchangeB": self.exchange_b},
-            "book_a": book_view(&a, now, ctx.l2_wanted.contains(&self.key_a)),
-            "book_b": book_view(&b, now, ctx.l2_wanted.contains(&self.key_b)),
-        }).to_string())
+        encode_record(&RecordedMark {
+            book_a: book_view(&a, now, ctx.l2_wanted.contains(&self.key_a)),
+            book_b: book_view(&b, now, ctx.l2_wanted.contains(&self.key_b)),
+            build_sha: option_env!("BUILD_SHA"),
+            capture_reason: "outcome_followup",
+            nomination_ms: self.started_ms,
+            recorded_ms: now,
+            spread: RecordedRoute {
+                exchange_a: &self.exchange_a,
+                exchange_b: &self.exchange_b,
+                pair: &self.pair,
+            },
+        })
     }
 }
 
@@ -344,17 +348,83 @@ impl Recorder {
     }
 }
 
-// Serialize depth directly into the enclosing record, without allocating a
-// second JSON tree for every level of each book.
+// Serialize borrowed rows and levels straight to the SQLite payload. Keep
+// the original top-level key order and retain explicit nulls for cache misses.
+fn encode_record(record: &impl serde::Serialize) -> Option<String> {
+    match serde_json::to_string(record) {
+        Ok(line) => Some(line),
+        Err(error) => {
+            tracing::warn!("Failed to serialize shadow record: {error}");
+            None
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct RecordedMark<'a> {
+    book_a: RecordedBook<'a>,
+    book_b: RecordedBook<'a>,
+    build_sha: Option<&'static str>,
+    capture_reason: &'static str,
+    nomination_ms: i64,
+    recorded_ms: i64,
+    spread: RecordedRoute<'a>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordedRoute<'a> {
+    exchange_a: &'a str,
+    exchange_b: &'a str,
+    pair: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct RecordedRow<'a> {
+    book_a: RecordedBook<'a>,
+    book_b: RecordedBook<'a>,
+    build_sha: Option<&'static str>,
+    capture_reason: &'a str,
+    fee_a: f64,
+    fee_a_updated_ms: Option<i64>,
+    fee_b: f64,
+    fee_b_updated_ms: Option<i64>,
+    funding_a: Option<RecordedFunding>,
+    funding_b: Option<RecordedFunding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_spread: Option<&'a SpreadRow>,
+    nomination_ms: Option<i64>,
+    recorded_ms: i64,
+    spec_a: Option<RecordedSpec>,
+    spec_b: Option<RecordedSpec>,
+    spread: &'a SpreadRow,
+}
+
+#[derive(serde::Serialize)]
+struct RecordedFunding {
+    next_ts: i64,
+    rate: f64,
+}
+
+#[derive(serde::Serialize)]
+struct RecordedSpec {
+    fetched_ms: i64,
+    max_quantity: f64,
+    min_notional: f64,
+    min_quantity: f64,
+    price_tick: f64,
+    quantity_step: f64,
+}
+
 #[derive(serde::Serialize)]
 struct RecordedBook<'a> {
-    kucoin_pro: bool,
-    updated_ms: i64,
-    received_ms: i64,
     age_ms: i64,
-    bids: &'a [(f64, f64)],
     asks: &'a [(f64, f64)],
+    bids: &'a [(f64, f64)],
+    kucoin_pro: bool,
+    received_ms: i64,
     requested: bool,
+    updated_ms: i64,
 }
 
 fn book_view(book: &L2Snapshot, now: i64, requested: bool) -> RecordedBook<'_> {
@@ -414,15 +484,21 @@ fn capture_row(
     let key_b = format!("{}:{}", row.exchange_b, row.pair);
     let a = ctx.l2_books.get(&key_a)?.clone();
     let b = ctx.l2_books.get(&key_b)?.clone();
-    let spec_json = |key: &str| {
-        ctx.specifications.get(key).map(|value| serde_json::json!({
-        "fetched_ms":value.fetched_ms,"quantity_step":value.quantity_step,"price_tick":value.price_tick,
-        "min_quantity":value.min_quantity,"max_quantity":value.max_quantity,"min_notional":value.min_notional
-    }))
+    let spec = |key: &str| {
+        ctx.specifications.get(key).map(|value| RecordedSpec {
+            fetched_ms: value.fetched_ms,
+            max_quantity: value.max_quantity,
+            min_notional: value.min_notional,
+            min_quantity: value.min_quantity,
+            price_tick: value.price_tick,
+            quantity_step: value.quantity_step,
+        })
     };
     let funding = |exchange: &str| {
-        super::funding_guard::cached_info(ctx, exchange, &row.pair)
-            .map(|info| serde_json::json!({"rate":info.rate, "next_ts":info.next_ts}))
+        super::funding_guard::cached_info(ctx, exchange, &row.pair).map(|info| RecordedFunding {
+            next_ts: info.next_ts,
+            rate: info.rate,
+        })
     };
     let requested_a = ctx.l2_wanted.contains(&key_a);
     let requested_b = ctx.l2_wanted.contains(&key_b);
@@ -459,24 +535,25 @@ fn capture_row(
     // Demand is the scanner's requested set, not a subscription acknowledgement.
     // A non-requested book can still be streamed by the bounded warm-retention lane.
     // Include age explicitly: stale observations are evidence, never executable quotes.
-    let mut record = serde_json::json!({
-        "recorded_ms":now,
-        "build_sha":option_env!("BUILD_SHA"),
-        "capture_reason":capture_reason,
-        "nomination_ms":nomination_ms,
-        "spread":row,
-        "funding_a":funding(&row.exchange_a),"funding_b":funding(&row.exchange_b),
-        "book_a":book_view(&a, now, requested_a),
-        "book_b":book_view(&b, now, requested_b),
-        "spec_a":spec_json(&key_a),"spec_b":spec_json(&key_b),
-        "fee_a":fee_a, "fee_b":fee_b,
-        "fee_a_updated_ms":ctx.fee_updated_ms.get(&key_a).map(|value|*value),
-        "fee_b_updated_ms":ctx.fee_updated_ms.get(&key_b).map(|value|*value)
-    });
-    if let Some(live) = live_spread {
-        record["live_spread"] = serde_json::json!(live);
-    }
-    Some((record.to_string(), interesting))
+    let record = RecordedRow {
+        recorded_ms: now,
+        build_sha: option_env!("BUILD_SHA"),
+        capture_reason,
+        nomination_ms,
+        spread: row,
+        live_spread,
+        funding_a: funding(&row.exchange_a),
+        funding_b: funding(&row.exchange_b),
+        book_a: book_view(&a, now, requested_a),
+        book_b: book_view(&b, now, requested_b),
+        spec_a: spec(&key_a),
+        spec_b: spec(&key_b),
+        fee_a,
+        fee_b,
+        fee_a_updated_ms: ctx.fee_updated_ms.get(&key_a).map(|value| *value),
+        fee_b_updated_ms: ctx.fee_updated_ms.get(&key_b).map(|value| *value),
+    };
+    Some((encode_record(&record)?, interesting))
 }
 
 #[cfg(test)]
@@ -604,6 +681,81 @@ mod tests {
         let mut candidate = row();
         candidate.pair = pair.into();
         candidate
+    }
+
+    #[test]
+    fn direct_serialization_preserves_followup_and_capture_schemas() {
+        use serde_json::{json, Value};
+
+        let ctx = EngineContext::default();
+        let candidate = requested_pair(&ctx, "TESTUSDT");
+        let a = "kucoin:TESTUSDT";
+        let b = "binance:TESTUSDT";
+        ctx.l2_wanted.remove(b);
+        ctx.l2_books.get_mut(a).unwrap().kucoin_pro = true;
+        ctx.l2_books.get_mut(b).unwrap().transaction_ms = 999;
+        let book_a = json!({
+            "age_ms":7, "asks":[[1.0,10.0]], "bids":[[0.999,10.0]], "kucoin_pro":true,
+            "received_ms":1007, "requested":true, "updated_ms":1003
+        });
+        let book_b = json!({
+            "age_ms":11, "asks":[[1.01 + 0.001,10.0]], "bids":[[1.01,10.0]], "kucoin_pro":false,
+            "received_ms":1007, "requested":false, "updated_ms":999
+        });
+        // Compare parsed payloads: SpreadRow writes fields in declaration order.
+        let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        let mark = Followup::new(&candidate, 1_000).mark(&ctx, 1_010).unwrap();
+        let expected = json!({
+            "recorded_ms":1010, "build_sha":option_env!("BUILD_SHA"),
+            "capture_reason":"outcome_followup", "nomination_ms":1000,
+            "spread":{"exchangeA":"kucoin", "exchangeB":"binance", "pair":"TESTUSDT"},
+            "book_a":book_a, "book_b":book_b
+        });
+        assert_eq!(parse(&mark), parse(&expected.to_string()));
+
+        let stamp = super::super::utils::now_ms();
+        let next_ts = stamp + 300_000;
+        ctx.funding_rates.insert(
+            a.into(),
+            crate::state::FundingInfo { rate: -0.001, next_ts, fetched_at: stamp },
+        );
+        ctx.specifications.insert(
+            b.into(),
+            super::super::specification::Specification {
+                fetched_ms: 990,
+                quantity_step: 0.1,
+                price_tick: 0.001,
+                min_quantity: 1.0,
+                max_quantity: 500.0,
+                min_notional: 5.0,
+            },
+        );
+        ctx.fee_rates.insert(a.into(), 0.0004);
+        ctx.fee_updated_ms.insert(a.into(), stamp);
+        let mut current = candidate.clone();
+        current.spread = 1.23;
+        for (reason, nominated, live) in [
+            ("discovery", None, None),
+            ("unstable_l1_nomination", Some(1_000), None),
+            ("unstable_l1_nomination", Some(1_000), Some(&current)),
+        ] {
+            let (line, _) =
+                capture_row(&candidate, &ctx, 1_010, 0.0005, reason, nominated, live).unwrap();
+            let mut expected = json!({
+                "recorded_ms":1010, "build_sha":option_env!("BUILD_SHA"),
+                "capture_reason":reason, "nomination_ms":nominated, "spread":candidate,
+                "book_a":book_a, "book_b":book_b,
+                "fee_a":0.0004, "fee_b":0.0005, "fee_a_updated_ms":stamp, "fee_b_updated_ms":null,
+                "funding_a":{"rate":-0.001, "next_ts":next_ts}, "funding_b":null,
+                "spec_a":null, "spec_b":{"fetched_ms":990, "quantity_step":0.1, "price_tick":0.001,
+                    "min_quantity":1.0, "max_quantity":500.0, "min_notional":5.0}
+            });
+            if let Some(row) = live {
+                expected["live_spread"] = json!(row);
+            }
+            assert_eq!(parse(&line), parse(&expected.to_string()));
+            assert_eq!(line.len(), expected.to_string().len());
+        }
     }
 
     #[test]
