@@ -285,6 +285,38 @@ def execution_spreads(trade):
     return matches[0] if len(matches) == 1 else None
 
 
+def execution_legs(gaps):
+    """Split the reconciled gross amount. Quote changes are descriptive only."""
+    rows = []
+    for t, (short, _, qty, *_) in gaps:
+        marks = t.get("exit_signal", {}).get("exit_marks", {})
+        runs, polls = marks.get("l2_price_runs"), marks.get("l2_polls")
+        changes = [marks.get("l2_worst_changes_" + leg) for leg in "ab"]
+        valid = (type(runs) is int and type(polls) is int and 0 < runs <= polls < 2**64
+                 and all(type(n) is int and 0 <= n < runs for n in changes))
+        pair = []
+        amounts = []
+        for leg, count in zip("ab", changes):
+            venue = t["exchange_" + leg]
+            sell = venue == short
+            start, end = t["entry_price_" + leg], t["exit_price_" + leg]
+            amount = (start - end if sell else end - start) * qty
+            amounts.append(amount)
+            pair.append(f"| {t['id']} | {venue} | {'шорт' if sell else 'лонг'} | {start:.10g} | "
+                        f"{end:.10g} | {amount or 0:+.8f} | {count if valid else '—'} |")
+        if math.isclose(sum(amounts), t["gross_pnl"], rel_tol=1e-10, abs_tol=1e-9):
+            rows.extend(pair)
+    if not rows:
+        return []
+    return ["", "### Вклад каждой биржи в движение спреда", "",
+            "Результат по ценам исполнения до комиссий и фандинга. Для шорта считаем падение "
+            "цены, для лонга — рост. Умножаем разницу на число монет. "
+            "Последняя колонка показывает, сколько раз менялась худшая цена закрытия всего объёма "
+            "между наблюдениями стакана. Прочерк означает отсутствие данных.", "",
+            "| № | Биржа | Сторона | Вход | Выход | До затрат, USDT | Изменений цены закрытия |",
+            "|---|---|---|---:|---:|---:|---:|", *rows]
+
+
 def entry_exit_depth(checked):
     rows = []
     for t in checked:
@@ -460,6 +492,7 @@ def render(s, now, offline=False):
             for t, (short, long, qty, entry, exit_gap, breakeven) in gaps:
                 lines.append(f"| {t['id']} | {t['pair']} | {short} / {long} | {qty:.10g} | "
                              f"{entry:+.10g} | {exit_gap:+.10g} | {breakeven:+.10g} |")
+            lines += execution_legs(gaps)
         checked = [t for t in live["trades"] if t["verified"] and t.get("entry_check")]
         if checked:
             lines += ["", "### Оценки перед отправкой ордеров", "",

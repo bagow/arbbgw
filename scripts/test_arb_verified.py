@@ -257,6 +257,26 @@ class VerifiedTest(unittest.TestCase):
         self.db.execute("UPDATE execution_events SET detail='broken'")
         self.assertEqual(self.report(), baseline)
 
+    def test_exit_leg_changes_require_two_counters_within_joint_runs(self):
+        self.add_trade()
+        baseline = self.report()
+        self.db.execute("CREATE TABLE execution_events(id INTEGER PRIMARY KEY, trade_id,event,at_ms,detail)")
+        self.db.execute("INSERT INTO execution_events VALUES(NULL,2050,'SEND_STARTED',2510,NULL)")
+        def check(a, b, runs=3):
+            marks = dict(l2_polls=5, l2_price_runs=runs)
+            changes = dict(l2_worst_changes_a=a, l2_worst_changes_b=b)
+            self.db.execute("UPDATE execution_events SET detail=?", (json.dumps(dict(
+                source="L2", exit_marks=dict(marks, **changes))),))
+            report = self.report()
+            got = report["trades"][0].pop("exit_signal")["exit_marks"]
+            self.assertEqual(report, baseline)
+            return {k: v for k, v in got.items() if k not in marks}
+
+        self.assertEqual(check(2, 0), dict(l2_worst_changes_a=2, l2_worst_changes_b=0))
+        for args in [(None, 2), (-1, 0), (False, 1), (2, 3), (0, "private"), (0, 0, 6), (0, 0, 0)]:
+            with self.subTest(args=args):
+                self.assertEqual(check(*args), {})
+
     def test_exit_stop_uses_source_specific_mark_without_changing_receipts(self):
         self.add_trade()
         baseline = self.report()

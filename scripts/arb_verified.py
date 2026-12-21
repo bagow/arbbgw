@@ -395,6 +395,14 @@ def summary(db, after_id, profile_id):
                     v = marks.get(key)
                     if type(v) is int and v >= 0:
                         clean[key] = v
+                # The first full-size valuation is the baseline. Each later
+                # joint price run can change either or both closing limits.
+                runs = clean.get("l2_price_runs", 0)
+                changes = {name: marks.get(name) for name in
+                           ("l2_worst_changes_a", "l2_worst_changes_b")}
+                if (0 < runs <= clean.get("l2_polls", 0) < 2**64
+                        and all(type(n) is int and 0 <= n < runs for n in changes.values())):
+                    clean.update(changes)
                 rejected = marks.get("l2_rejections")
                 if isinstance(rejected, dict):
                     reasons = ("missing_a", "missing_b", "exchange_age_a", "exchange_age_b",

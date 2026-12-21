@@ -678,20 +678,23 @@ fn scan_grids(
     let b = leg(&row.exchange_b)?;
     let floor = a.spec.min_notional.max(b.spec.min_notional).max(ts.binance_min_notional);
     profiles.iter().any(|p| {
-        p.is_active && !p.disabled_exchanges.contains(&row.exchange_a)
-            && !p.disabled_exchanges.contains(&row.exchange_b)
+        turnover_matches(row, p)
             && super::scanner_common::max_entry_notional(p.trade_volume, ts.vol_tolerance_pct) >= floor
     }).then_some([a, b])
 }
 
-fn price_matches(row: &SpreadRow, profile: &TradingSettings) -> bool {
+fn turnover_matches(row: &SpreadRow, profile: &TradingSettings) -> bool {
     profile.is_active
         && !profile.disabled_exchanges.contains(&row.exchange_a)
         && !profile.disabled_exchanges.contains(&row.exchange_b)
-        && row.spread >= profile.min_entry_spread
-        && row.spread <= profile.max_entry_spread
         && row.vol_a >= profile.min_volume_millions * 1_000_000.0
         && row.vol_b >= profile.min_volume_millions * 1_000_000.0
+}
+
+fn price_matches(row: &SpreadRow, profile: &TradingSettings) -> bool {
+    turnover_matches(row, profile)
+        && row.spread >= profile.min_entry_spread
+        && row.spread <= profile.max_entry_spread
 }
 
 fn stable_direction(row: &SpreadRow) -> bool {
@@ -728,8 +731,33 @@ fn ema_entry_reserve(
         .then_some(reserve)
 }
 
+/// Split one group of price rows by the first unmet L1 requirement. Diagnostics
+/// never provide a reserve to an order. Skip fee lookups on unverified rows.
+#[derive(Default)]
+struct EmaWindowCounts {
+    history: u64,
+    regime: u64,
+    cost: u64,
+    eligible: u64,
+}
+
+impl EmaWindowCounts {
+    fn record(&mut self, row: &SpreadRow, eligible: impl FnOnce() -> bool) {
+        if !row.structural_verified {
+            self.history += 1;
+        } else if !stable_direction(row) {
+            self.regime += 1;
+        } else if !eligible() {
+            self.cost += 1;
+        } else {
+            self.eligible += 1;
+        }
+    }
+}
+
 #[derive(Default)]
 struct GridSkips {
+    turnover: u64,
     total: u64,
     price: u64,
     price_lot: u64,
@@ -744,6 +772,13 @@ fn scannable_routes<'a>(
     skipped: &'a mut GridSkips,
 ) -> impl Iterator<Item = (&'a SpreadRow, [ScanLeg; 2])> + 'a {
     spreads.iter().filter_map(move |row| {
+        // Discovery includes low-volume markets for public history. Neither
+        // EMA nor funding can use a row below every enabled venue profile's
+        // turnover floor. Do not spend a confirmation slot on that row.
+        if !profiles.iter().any(|p| turnover_matches(row, p)) {
+            skipped.turnover += 1;
+            return None;
+        }
         let Some(grids) = scan_grids(row, profiles, ctx, ts, now) else {
             skipped.total += 1;
             skipped.price += u64::from(profiles.iter().any(|p| price_matches(row, p)));
@@ -756,9 +791,7 @@ fn scannable_routes<'a>(
             let prices = l1_entry_prices(row);
             let legs = grids.each_ref().map(|g| (&g.spec, g.step, g.tick));
             let feasible = profiles.iter().any(|p| {
-                p.is_active
-                    && !p.disabled_exchanges.contains(&row.exchange_a)
-                    && !p.disabled_exchanges.contains(&row.exchange_b)
+                turnover_matches(row, p)
                     && discovery_quantity(prices, p, legs, ts, now).is_some()
             });
             if !feasible {
@@ -828,10 +861,9 @@ pub(crate) fn generate_signals(
     let mut window_health = 0u64;
     let mut window_ticker = 0u64;
     let mut window_unrequested = 0u64;
-    let mut window_pending_history = 0u64;
-    let mut window_pending_regime = 0u64;
-    let mut window_pending_cost = 0u64;
-    let mut window_pending_ema = 0u64;
+    let mut pending = EmaWindowCounts::default();
+    let mut unrequested = EmaWindowCounts::default();
+    let mut evaluated = EmaWindowCounts::default();
     let mut window_listing = 0u64;
     let mut window_cost = 0u64;
     let mut window_evaluated = 0u64;
@@ -929,12 +961,8 @@ pub(crate) fn generate_signals(
                 return None;
             }
             profiles.iter().find(|profile| {
-                profile.is_active
-                    && !profile.disabled_exchanges.contains(&row.exchange_a)
-                    && !profile.disabled_exchanges.contains(&row.exchange_b)
+                turnover_matches(row, profile)
                     && row.spread.abs() <= profile.max_entry_spread
-                    && row.vol_a >= profile.min_volume_millions * 1_000_000.0
-                    && row.vol_b >= profile.min_volume_millions * 1_000_000.0
             })
         });
         let worth_diag = log_diag && in_profile_window;
@@ -991,7 +1019,7 @@ pub(crate) fn generate_signals(
                 let wanted_a = e_ctx.l2_wanted.contains(&key_a);
                 let wanted_b = e_ctx.l2_wanted.contains(&key_b);
                 if price_profile.is_some() {
-                    if !wanted_a && !wanted_b {
+                    let counts = if !wanted_a && !wanted_b {
                         window_unrequested += 1;
                         let route = format!("unrequested:{}:{}:{}", profile.id, row.pair, row.direction);
                         if should_log_l2_pending(&route, now) {
@@ -1001,25 +1029,21 @@ pub(crate) fn generate_signals(
                                 row.structural_verified, stable_direction(row), checked.at_ms,
                             );
                         }
-                    } else if !row.structural_verified {
-                        window_pending_history += 1;
-                    } else if !stable_direction(row) {
-                        window_pending_regime += 1;
+                        &mut unrequested
                     } else {
+                        &mut pending
+                    };
+                    counts.record(row, || {
                         let fee = |exchange| {
                             get_exchange_fee(exchange, &row.pair, ts.default_fee_rate, e_ctx)
                         };
                         let cost = super::scanner_common::directional_ioc_break_even_pct(
                             fee(&row.exchange_a), fee(&row.exchange_b), is_a_higher, row.spread,
                         );
-                        if profiles.iter().any(|p| {
+                        profiles.iter().any(|p| {
                             price_matches(row, p) && ema_entry_reserve(row, p, ts, cost).is_some()
-                        }) {
-                            window_pending_ema += 1;
-                        } else {
-                            window_pending_cost += 1;
-                        }
-                    }
+                        })
+                    });
                 }
                 // A funding-only wait must not suppress a brief price excursion.
                 let source = if price_profile.is_some() { "price" } else { "funding" };
@@ -1103,28 +1127,17 @@ pub(crate) fn generate_signals(
         }
 
         window_evaluated += price_row;
+        let mut any_ema_reserve = false;
 
         // ── PROFILE EVALUATION ──
         for profile in profiles {
-            if !profile.is_active {
-                continue;
-            }
-            if profile.disabled_exchanges.contains(&row.exchange_a)
-                || profile.disabled_exchanges.contains(&row.exchange_b)
-            {
+            if !turnover_matches(row, profile) {
                 continue;
             }
             let ema_window = row.spread >= profile.min_entry_spread
                 && row.spread <= profile.max_entry_spread;
             let capture_context = funding_capture_context(row, profile, e_ctx, now);
             if !ema_window && capture_context.is_none() {
-                continue;
-            }
-            // Intentional product rule: listing age is treated as token age from the
-            // oldest known listing venue, but liquidity threshold is profile-specific.
-            if row.vol_a < profile.min_volume_millions * 1_000_000.0
-                || row.vol_b < profile.min_volume_millions * 1_000_000.0
-            {
                 continue;
             }
 
@@ -1140,6 +1153,7 @@ pub(crate) fn generate_signals(
             let ema_structural_reserve = ema_window
                 .then(|| ema_entry_reserve(row, profile, ts, l1_break_even_pct))
                 .flatten();
+            any_ema_reserve |= ema_structural_reserve.is_some();
             if capture_context.is_none() && ema_structural_reserve.is_none() {
                 structural_rejections += 1;
                 if let Some(p) = &diag_prefix {
@@ -1375,6 +1389,11 @@ pub(crate) fn generate_signals(
                 mult_b,
             }));
         }
+        // Reuse the real decisions across all matching profiles. A later
+        // lot, L2, or risk rejection does not undo a successful L1 check.
+        if price_profile.is_some() {
+            evaluated.record(row, || any_ema_reserve);
+        }
     }
     let signals_before_pair_dedupe = ranked.len() as u64;
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1473,10 +1492,11 @@ pub(crate) fn generate_signals(
                 || key.ends_with("_observations_total")
                 || key.ends_with("_total")
         });
-    // filter_map(...).take(limit) consumes exactly these three groups. Look
+    // filter_map(...).take(limit) consumes exactly these four groups. Look
     // only at the unvisited suffix, without touching any more venue state.
     let specification_skips = skipped.total;
-    let visited = considered + specification_skips as usize + skipped.price_lot as usize;
+    let visited = considered + skipped.turnover as usize
+        + specification_skips as usize + skipped.price_lot as usize;
     let skipped_by_limit = spreads[visited..].iter()
         .filter(|row| profiles.iter().any(|p| price_matches(row, p)))
         .count() as u64;
@@ -1520,6 +1540,7 @@ pub(crate) fn generate_signals(
     }
     for (key, value) in [
         ("profile_window_rows", profile_window_rows),
+        ("scan_skipped_turnover", skipped.turnover),
         ("spread_skipped_grid", skipped.price),
         ("spread_skipped_lot", skipped.price_lot),
         ("spread_skipped_limit", skipped_by_limit),
@@ -1528,10 +1549,18 @@ pub(crate) fn generate_signals(
         ("spread_window_health", window_health),
         ("spread_window_ticker", window_ticker),
         ("spread_window_unrequested", window_unrequested),
-        ("spread_window_pending_history", window_pending_history),
-        ("spread_window_pending_regime", window_pending_regime),
-        ("spread_window_pending_cost", window_pending_cost),
-        ("spread_window_pending_ema", window_pending_ema),
+        ("spread_window_pending_history", pending.history),
+        ("spread_window_pending_regime", pending.regime),
+        ("spread_window_pending_cost", pending.cost),
+        ("spread_window_pending_ema", pending.eligible),
+        ("ema_unrequested_history", unrequested.history),
+        ("ema_unrequested_regime", unrequested.regime),
+        ("ema_unrequested_cost", unrequested.cost),
+        ("ema_unrequested_eligible", unrequested.eligible),
+        ("ema_evaluated_history", evaluated.history),
+        ("ema_evaluated_regime", evaluated.regime),
+        ("ema_evaluated_cost", evaluated.cost),
+        ("ema_evaluated_eligible", evaluated.eligible),
         ("spread_window_listing", window_listing),
         ("spread_window_cost", window_cost),
         ("spread_window_evaluated", window_evaluated),
@@ -1859,7 +1888,7 @@ mod l2_gate_tests {
         let profiles = [profile, other];
         let ts = TechnicalSettings {
             default_fee_rate: 0.0005,
-            max_spreads_per_cycle: 6,
+            max_spreads_per_cycle: 5,
             vol_tolerance_pct: 15.0,
             binance_min_notional: 5.05,
             ..Default::default()
@@ -1884,12 +1913,12 @@ mod l2_gate_tests {
             SpreadRow { pair: "MISSING".into(), ..row.clone() },
             // Same grid, but two steps cost under $5 and three exceed $6.90.
             SpreadRow { bid_a: 2371.0, ask_a: 2372.0, bid_b: 2346.0, ask_b: 2347.0, ..row.clone() },
+            SpreadRow { vol_b: 1.0, ..row.clone() }, // must not spend a scan slot
             SpreadRow { spread: 0.1, ..row.clone() }, // funding watch only
             SpreadRow { structural_verified: false, ..row.clone() },
             SpreadRow { has_structural_spread: false, ..row.clone() },
             row.clone(), // cost floor
             SpreadRow { spread: 2.0, ..row.clone() },
-            SpreadRow { vol_b: 1.0, ..row.clone() }, // too little turnover
             row,
         ];
         let count = |key: &str| ctx.scanner_status
@@ -1899,6 +1928,7 @@ mod l2_gate_tests {
             assert_eq!(count("profile_window_rows"), 4 * n);
             assert_eq!(count("profile_l2_pending_rows"), 5 * n);
             for name in [
+                "scan_skipped_turnover",
                 "spread_skipped_grid",
                 "spread_skipped_lot",
                 "spread_skipped_limit",
@@ -1914,12 +1944,77 @@ mod l2_gate_tests {
                 .map(|item| *item.value()).sum();
             assert_eq!(sum, 4 * n);
         }
-        let off = TechnicalSettings { max_spreads_per_cycle: 0, ..ts };
+        let off = TechnicalSettings { max_spreads_per_cycle: 0, ..ts.clone() };
         assert!(generate_signals(&rows, &prices, &profiles, &keys, &ctx, &off).is_empty());
         assert_eq!(count("spread_skipped_limit"), 9);
         assert_eq!(count("spread_skipped_lot"), 2);
         assert_eq!(count("spread_skipped_grid"), 2);
         assert_eq!(count("profile_window_rows"), 8);
+
+        // The same four price rows, with neither book requested and then
+        // both books present. The funding-only row must never be counted.
+        ctx.l2_wanted.clear();
+        let mut profiles = profiles;
+        profiles[0].min_structural_deviation = 3.0;
+        assert!(generate_signals(&rows, &prices, &profiles, &keys, &ctx, &ts).is_empty());
+        assert_eq!(count("spread_window_unrequested"), 4);
+        for venue in ["binance", "kucoin"] {
+            let key = format!("{venue}:WINDOWUSDT");
+            ctx.launch_times.insert(key.clone(), 1);
+            ctx.l2_books.insert(key, L2Snapshot {
+                kucoin_pro: venue == "kucoin", ..book(now_ms())
+            });
+        }
+        assert!(generate_signals(&rows, &prices, &profiles, &keys, &ctx, &ts).is_empty());
+        assert_eq!(count("spread_window_evaluated"), 4);
+        for group in ["unrequested", "evaluated"] {
+            for kind in ["history", "regime", "cost", "eligible"] {
+                assert_eq!(count(&format!("ema_{group}_{kind}")), 1, "{group} {kind}");
+            }
+        }
+        assert_eq!(count("profile_window_rows"), 16);
+        assert_eq!(count("structural_rejections"), 7);
+    }
+
+    #[test]
+    fn turnover_below_one_venue_floor_cannot_displace_the_only_confirmation_slot() {
+        use crate::engine::specification::Specification;
+        let ctx = EngineContext::default();
+        let now = 900_000;
+        let ts = TechnicalSettings {
+            max_spreads_per_cycle: 1, vol_tolerance_pct: 15.0, binance_min_notional: 5.05,
+            ..Default::default()
+        };
+        let p = TradingSettings {
+            is_active: true, min_volume_millions: 0.5, trade_volume: 6.0,
+            min_entry_spread: 1.0, max_entry_spread: 5.0, ..Default::default()
+        };
+        let mut lower = TradingSettings { min_volume_millions: 0.4, ..p.clone() };
+        let rows = [
+            SpreadRow { pair: "THIN".into(), spread: 2.0, vol_b: 499_999.0, ..test_route(now) },
+            SpreadRow { pair: "VALID".into(), spread: 1.5, vol_a: 500_000.0, ..test_route(now) },
+        ];
+        for row in &rows {
+            for venue in ["binance", "kucoin"] {
+                let key = format!("{venue}:{}", row.pair);
+                ctx.multipliers.insert(key.clone(), 0.001);
+                ctx.tick_sizes.insert(key.clone(), 0.01);
+                ctx.specifications.insert(key, Specification {
+                    fetched_ms: now, quantity_step: 0.001, price_tick: 0.01,
+                    min_quantity: 0.001, max_quantity: 1.0, min_notional: 5.0,
+                });
+            }
+        }
+        let selected = |profiles: &[TradingSettings]| {
+            let mut skipped = GridSkips::default();
+            let pair = scannable_routes(&rows, profiles, &ctx, &ts, now, &mut skipped)
+                .next().unwrap().0.pair.clone();
+            (pair, skipped.turnover)
+        };
+        assert_eq!(selected(std::slice::from_ref(&p)), ("VALID".into(), 1));
+        assert_eq!(selected(&[p.clone(), lower.clone()]), ("THIN".into(), 0));
+        lower.disabled_exchanges.push("kucoin".into());
+        assert_eq!(selected(&[p, lower]), ("VALID".into(), 1));
     }
 
     #[test]
@@ -1966,6 +2061,9 @@ mod l2_gate_tests {
         assert_eq!(selected(std::slice::from_ref(&p)), (vec!["NEXTUSDT".to_owned()], 1));
         let mut other = TradingSettings { trade_volume: 7.0, min_entry_spread: 1.5, ..p.clone() };
         assert_eq!(selected(&[p.clone(), other.clone()]), (vec!["FOLKSUSDT".to_owned()], 0));
+        other.min_volume_millions = 1.1;
+        assert_eq!(selected(&[p.clone(), other.clone()]), (vec!["NEXTUSDT".to_owned()], 1));
+        other.min_volume_millions = 0.5;
         other.disabled_exchanges = vec!["kucoin".into()];
         assert_eq!(selected(&[p, other]), (vec!["NEXTUSDT".to_owned()], 1));
     }
@@ -2003,7 +2101,7 @@ mod l2_gate_tests {
         let ctx = EngineContext::default();
         let now = 900_000;
         let profile = TradingSettings {
-            is_active: true, trade_volume: 6.0, ..Default::default()
+            is_active: true, trade_volume: 6.0, min_volume_millions: 0.5, ..Default::default()
         };
         let mut ts = TechnicalSettings {
             max_spreads_per_cycle: 1, vol_tolerance_pct: 15.0, ..Default::default()

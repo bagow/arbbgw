@@ -301,7 +301,17 @@ class ResultsTests(unittest.TestCase):
         table = report.split("### Разница цен по исполнениям, USDT за монету")[1].split("## Проверка")[0]
         self.assertIn("14 | EXAMPLEUSDT | binance / kucoin | 3 | +0.01 | -0.002 | +0.005 |", table)
         self.assertIn("15 | EXAMPLEUSDT | kucoin / binance | 3 | -0.01 | +0.002 | -0.008 |", table)
+        self.assertIn("| 14 | binance | шорт | 2.01 | 1.998 | +0.03600000 | — |", table)
+        self.assertIn("| 15 | binance | лонг | 2.01 | 1.998 | -0.03600000 | — |", table)
         self.assertNotIn("| 16 |", table)
+        marks = dict(l2_price_runs=4, l2_polls=5, l2_worst_changes_a=0, l2_worst_changes_b=3)
+        row["exit_signal"]["exit_marks"] = marks
+        fresh = results.render(self.state, self.state["as_of_ms"])
+        self.assertIn("| 14 | binance | шорт | 2.01 | 1.998 | +0.03600000 | 0 |", fresh)
+        self.assertIn("| 15 | kucoin | шорт | 2 | 2 | +0.00000000 | 3 |", fresh)
+        marks["l2_worst_changes_b"] = 4
+        self.assertIn("| 14 | binance | шорт | 2.01 | 1.998 | +0.03600000 | — |",
+                      results.render(self.state, self.state["as_of_ms"]))
 
     def test_old_gap_requires_a_unique_side_and_all_four_balanced_quantities(self):
         row = dict(status="CLOSED", accounting_status="VERIFIED", verified=True, balanced=True,

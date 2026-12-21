@@ -108,6 +108,8 @@ pub(super) struct Marks {
     max_l2_gap_ms: i64,
     l2_polls: u64,
     l2_price_runs: u64,
+    l2_worst_changes_a: u64,
+    l2_worst_changes_b: u64,
     l1_polls: u64,
     missing_polls: u64,
     l2_rejections: L2Rejections,
@@ -167,6 +169,12 @@ impl Marks {
         self.last_l2_ms = Some(ms);
         let prices = [a.vwap, b.vwap, a.worst_price, b.worst_price];
         if self.last_prices != Some(prices) {
+            // The first paired mark is the baseline. Compare only observed
+            // full-size limits, leaving any unseen movement in gaps unknown.
+            if let Some([_, _, worst_a, worst_b]) = self.last_prices {
+                self.l2_worst_changes_a += u64::from(a.worst_price != worst_a);
+                self.l2_worst_changes_b += u64::from(b.worst_price != worst_b);
+            }
             self.last_prices = Some(prices);
             self.l2_price_runs += 1;
         }
@@ -252,6 +260,7 @@ mod tests {
         assert_eq!((m.first_l2_ms, m.last_l2_ms), (Some(120), Some(150)));
         assert_eq!(m.max_l2_gap_ms, 40);
         assert_eq!((m.l2_polls, m.l2_price_runs), (4, 2));
+        assert_eq!((m.l2_worst_changes_a, m.l2_worst_changes_b), (1, 0));
         assert_eq!((m.l1_polls, m.missing_polls), (2, 1));
         assert_eq!(json["l2_rejections"]["changed"], 2);
         assert_eq!(json["l2_rejections"]["skew"], 1);
@@ -269,6 +278,7 @@ mod tests {
         assert!(json["worst_limit_ms"].is_null());
         assert!(json["first_l2_ms"].is_null());
         assert_eq!((m.l2_polls, m.l1_polls, m.missing_polls), (0, 1, 2));
+        assert_eq!((m.l2_worst_changes_a, m.l2_worst_changes_b), (0, 0));
         assert_eq!(json["l2_rejections"]["missing_a"], 2);
         assert_eq!(json["l2_rejections"].as_object().unwrap().values()
             .map(|v| v.as_u64().unwrap()).sum::<u64>(), 2);
@@ -289,6 +299,38 @@ mod tests {
         assert_eq!(m.last_l2_ms, Some(410));
         assert_eq!(m.best_vwap_ms, Some(200));
         assert_eq!((m.l2_polls, m.l2_price_runs), (4, 2));
+    }
+
+    #[test]
+    fn decision_counts_only_observed_changes_in_each_full_size_limit() {
+        let history = Trackers::new(0).for_open_trade(1, 1).unwrap();
+        let mut decision = serde_json::json!({"worst_a": 9.9, "worst_b": 10.1});
+        {
+            let mut m = history.lock().unwrap();
+            m.observe(100, prices(10.0, 10.0), Some(0.0), Some(0.0));
+            m.observe(110, prices(10.0, 10.0), Some(0.0), Some(0.0));
+            m.observe(120, prices(10.1, 10.0), Some(0.1), Some(0.0));
+            m.observe(130, Err(ExitRejection::Changed), Some(-0.2), None);
+            m.observe(140, prices(10.1, 10.0), Some(0.1), Some(0.0));
+            assert_eq!((m.l2_worst_changes_a, m.l2_worst_changes_b), (0, 0));
+
+            m.observe(150, prices(10.1, 9.9), Some(0.1), Some(-0.1));
+            let (a, mut b) = prices(10.1, 9.9).unwrap();
+            b.worst_price = 10.1;
+            m.observe(160, Ok((a, b)), Some(0.1), Some(-0.2));
+            m.observe(170, prices(10.1, 9.9), Some(0.1), Some(-0.1));
+            m.observe(180, Ok((a, b)), Some(0.1), Some(-0.2));
+        }
+        attach_to_decision(Some(&history), &mut decision);
+        assert_eq!(decision["worst_a"], 9.9);
+        assert_eq!(decision["worst_b"], 10.1);
+        let marks = &decision["exit_marks"];
+        assert_eq!(marks["l2_worst_changes_a"], 1);
+        assert_eq!(marks["l2_worst_changes_b"], 3);
+        assert_eq!(marks["l2_price_runs"], 6);
+        assert_eq!(marks["l2_polls"], 8);
+        assert_eq!(marks["l1_polls"], 1);
+        assert!(marks.get("last_prices").is_none());
     }
 
     #[test]
